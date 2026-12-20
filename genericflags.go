@@ -57,6 +57,8 @@ type genericFlags struct {
 	factsFlag         *string
 	urgencyFlag       *string
 	keyFlag           *string
+	fullFlag          *bool
+	plainFlag         *bool
 }
 
 // newGenericFlags is the shared flag set, named cmd for its usage text.
@@ -111,6 +113,8 @@ func newGenericFlags(cmd string) (*genericFlags, *flag.FlagSet) {
 	g.factsFlag = fs.String("facts-valid-until", "", "tell: RFC 3339 time the message's facts hold until, shown in its header")
 	g.urgencyFlag = fs.String("urgency", "", "tell: next_turn (the default) or interrupt (steer the running turn of a native-RPC worker, or of a pi worker whose control socket offers it)")
 	g.keyFlag = fs.String("key", "", "tell: idempotency key; the same key and message is sent once")
+	g.fullFlag = fs.Bool("full", false, "show: the full record, markers and hashes included (the default when piped)")
+	g.plainFlag = fs.Bool("plain", false, "show: plain words, routine steps folded away (the default in a terminal)")
 	return g, fs
 }
 

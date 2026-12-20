@@ -2473,11 +2473,12 @@ var tapInboxFuncs = template.FuncMap{
 			return ""
 		}
 	},
+	"statusWords": statusWords,
 	"fmtStamp": func(t time.Time) string {
 		if t.IsZero() {
 			return ""
 		}
-		return t.Local().Format("2006-01-02 15:04:05 MST")
+		return humanTime(t, time.Now())
 	},
 	"milestoneTone": func(status string) string {
 		switch strings.ToLower(strings.TrimSpace(status)) {

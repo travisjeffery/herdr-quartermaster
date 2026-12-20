@@ -97,6 +97,7 @@
     armed: null, // {id, verb}: the operator's own pick, over the default
     settleUntil: 0, // Enter confirms nothing before this time
     full: false,
+    openHistory: new Set(), // history folds the operator opened, by task and step
     details: new Map(), // task -> {data, sig, at, error, loading}
     prompt: null, // the open strip: {kind, abort, busy}
     busy: false,
@@ -365,7 +366,7 @@
 
   // ---- task detail ----
 
-  const detailSig = (d) => JSON.stringify([d?.task, d?.relations, d?.execution, d?.profile_text, d?.breaker, list(d?.pending_plans).map((p) => [p.digest, p.status]), d?.delegations, d?.milestones, d?.notes, d?.can_close, d?.can_add_note, d?.warnings]);
+  const detailSig = (d) => JSON.stringify([d?.task, d?.relations, d?.execution, d?.profile_text, d?.breaker, list(d?.pending_plans).map((p) => [p.digest, p.status]), d?.delegations, d?.milestones, d?.notes, d?.history, d?.can_close, d?.can_add_note, d?.warnings]);
   let detailTimer = 0;
   function wantDetail(id, force = false) {
     if (!id || !links?.isValidTaskId?.(id)) return;
@@ -986,17 +987,17 @@
       if (r.type === 'decision') {
         const a = r.action;
         appendKids(el,
-          h('div', { class: 'row-top' }, h('span', { class: `chip k-${text(a.kind)}`, text: a.kind }), a.stop ? h('span', { class: 'cls', text: 'stop line', title: a.stop }) : null,
+          h('div', { class: 'row-top' }, h('span', { class: `chip k-${text(a.kind)}`, text: M.kindWords(a.kind) }), a.stop ? h('span', { class: 'cls', text: 'stop line', title: a.stop }) : null,
             h('span', { class: 'row-title', text: a.title || a.task }), h('span', { class: 'row-end', text: r.later ? 'later' : M.ago(when(a.updated_at)) })),
-          h('div', { class: 'row-sub', text: [a.task, firstLine(a.question)].filter(Boolean).join(' · ') }));
+          h('div', { class: 'row-sub', text: firstLine(a.question) || a.task }));
       } else if (r.type === 'task') {
         const t = r.row;
         appendKids(el,
           h('div', { class: 'row-top' }, t.state === 'checks failing' ? h('span', { class: 'chip s-bad', text: 'failing' }) : null, h('span', { class: 'row-title', text: t.title }), h('span', { class: 'row-end', text: t.age })),
-          h('div', { class: 'row-sub' }, t.live ? h('span', { class: 'live', text: t.live }) : `${t.id} · ${M.subline(t)}`));
+          h('div', { class: 'row-sub' }, t.live ? h('span', { class: 'live', text: t.live }) : M.subline(t)));
       } else {
         appendKids(el,
-          h('div', { class: 'row-top' }, r.kind === 'auto' ? h('span', { class: 'chip auto', text: 'auto' }) : null, h('span', { class: 'row-title', text: r.text }), h('span', { class: 'row-end', text: r.at ? clock(r.at) : '' })),
+          h('div', { class: 'row-top' }, r.kind === 'auto' ? h('span', { class: 'chip auto', text: 'ran itself' }) : null, h('span', { class: 'row-title', text: r.text }), h('span', { class: 'row-end', text: r.at ? clock(r.at) : '' })),
           r.task ? h('div', { class: 'row-sub', text: r.task }) : null);
       }
       out.push(el);
@@ -1030,7 +1031,7 @@
     const card = h('article', { class: `card k-${text(action.kind)}` });
     const expires = when(action.expires);
     appendKids(card, h('div', { class: 'card-meta' },
-      h('span', { class: `chip k-${text(action.kind)}`, text: action.kind }),
+      h('span', { class: `chip k-${text(action.kind)}`, text: M.kindWords(action.kind) }),
       action.stop ? h('span', { class: 'cls', text: `stop line: ${action.stop}` }) : null,
       taskChip(action.task),
       expires ? h('span', { text: expires > Date.now() ? `expires ${clock(expires)}` : 'expired' }) : null,
@@ -1076,7 +1077,7 @@
 
   const section = (title, ...kids) => h('section', { class: 'section' }, h('h3', { text: title }), kids);
   const fact = (dl, label, value) => { if (value) appendKids(dl, h('dt', { text: label }), h('dd', {}, value)); };
-  const relList = (items) => h('ul', { class: 'rel' }, items.map(([kind, t]) => h('li', {}, h('span', { class: 'rel-kind', text: kind }), taskChip(t.id), h('span', { class: 'rel-title', text: [t.status, t.title].filter(Boolean).join(' · ') }))));
+  const relList = (items) => h('ul', { class: 'rel' }, items.map(([kind, t]) => h('li', {}, h('span', { class: 'rel-kind', text: kind }), taskChip(t.id), h('span', { class: 'rel-title', text: [M.statusWords(t.status), t.title].filter(Boolean).join(' · ') }))));
 
   function taskDetail(id, underDecision) {
     const out = [];
@@ -1092,12 +1093,12 @@
     const live = M.sessionsByTask(state.sessions)[id];
     const closed = text(t.status) === 'closed';
     out.push(h('div', { class: 'task-head' },
-      taskChip(id), h('span', { class: `chip${closed ? '' : ' k-plan'}`, text: text(t.status).replace('_', ' ') }),
+      taskChip(id), h('span', { class: `chip${closed ? '' : ' k-plan'}`, text: M.statusWords(t.status) }),
       Number.isInteger(t.priority) ? h('span', { class: 'cls', text: `P${t.priority}` }) : null,
-      t.issue_type ? h('span', { text: t.issue_type }) : null,
+      t.issue_type && t.issue_type !== 'task' ? h('span', { text: t.issue_type }) : null,
       t.repo ? h('span', { text: t.repo }) : null,
       t.profile ? h('span', { class: 'chip auto', title: text(d.profile_text), text: `${t.profile} profile` }) : null,
-      list(t.labels).filter((l) => !/^(repo:|autonomy:|autonomous$|supervised$|gate:strict$)/.test(l)).map((l) => h('span', { class: 'chip', text: l }))));
+      list(t.label_words).map((l) => h('span', { class: 'chip', text: l }))));
     if (!underDecision) out.push(h('h2', { class: 'title', text: t.title || id }));
     if (d.breaker) out.push(h('div', { class: 'banner tone-warn', text: `Paused by a circuit breaker: ${d.breaker}. Reset it with quartermaster breaker reset ${id}.` }));
     for (const w of list(d.warnings)) out.push(h('div', { class: 'banner tone-warn', text: w }));
@@ -1112,12 +1113,12 @@
     out.push(acts);
 
     const now = h('dl', { class: 'facts' });
-    fact(now, 'State', [x.group, x.stage, x.waiting && `waiting on ${x.waiting}`, x.gate && `gate ${x.gate}`, x.rolling_out && 'rolling out', x.stale && 'stale'].filter(Boolean).join(' · '));
-    fact(now, 'Worker', x.has_worker || x.agent_kind ? [x.agent_kind, x.agent_status, x.worker_model, x.agent_host, x.agent_backend].filter(Boolean).join(' · ') : '');
+    const waiting = { user: 'waiting on you', prompt: 'waiting on your approval', command: 'waiting on you to run a command' }[text(x.waiting)] || '';
+    fact(now, 'State', [...new Set([x.group, x.stage, waiting, x.rolling_out && 'rolling out', x.stale && 'gone quiet'].filter(Boolean))].join(' · '));
+    fact(now, 'Worker', x.has_worker || x.agent_kind ? [x.agent_kind, x.agent_status, x.worker_model, x.agent_host && x.agent_host !== 'local' ? `on ${x.agent_host}` : ''].filter(Boolean).join(' · ') : '');
     fact(now, 'Doing', live && live.state === 'working' ? (live.summary || live.tool) : text(x.worker_summary));
     fact(now, 'Quota', text(x.quota_wait?.label));
     fact(now, 'Progress', t.child_progress ? text(t.child_progress.label) || `${t.child_progress.done}/${t.child_progress.total}` : '');
-    fact(now, 'Assignee', text(t.assignee));
     fact(now, 'Updated', [t.age && `${t.age} ago`, stamp(when(t.updated_at))].filter(Boolean).join(' · '));
     fact(now, 'Opened', [t.open_age, stamp(when(t.created_at))].filter(Boolean).join(' · '));
     fact(now, 'Age', text(t.aging));
@@ -1130,7 +1131,7 @@
         const url = safeURL(p.url);
         const name = `#${p.number || '?'} ${text(p.title || p.name)}`.trim();
         return h('div', { class: 'pr' }, url ? h('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, `${name} ↗`) : h('span', { text: name }),
-          h('span', { class: 'pr-sub', text: [p.draft ? 'draft' : p.state, p.checks_summary, list(p.checks_failing).length ? `failing: ${p.checks_failing.join(', ')}` : '', p.review_state || p.review_decision, p.auto_merge ? 'auto-merge on' : '', p.short_sha].filter(Boolean).join(' · ') }));
+          h('span', { class: 'pr-sub', text: [p.draft ? 'draft' : p.state, p.checks_summary, list(p.checks_failing).length ? `failing: ${p.checks_failing.join(', ')}` : '', p.review_state || p.review_decision, p.auto_merge ? 'auto-merge on' : '' ].filter(Boolean).join(' · ') }));
       })));
     }
     const r = d.relations || {};
@@ -1141,24 +1142,48 @@
     ].filter(([, v]) => v?.id);
     if (rel.length) out.push(section('Related tasks', relList(rel)));
     for (const p of list(d.pending_plans)) {
-      out.push(section(`Plan ${text(p.short_digest)}${p.stop ? ` · stops for you: ${p.stop}` : ''} · ${text(p.status)}`, p.why ? h('p', { class: 'evidence', text: p.why }) : null,
+      out.push(section(`Plan${p.stop ? ` · stops for you: ${p.stop}` : ''} · ${text(p.status)}`, p.why ? h('p', { class: 'evidence', text: p.why }) : null,
         h('ol', { class: 'md-ol' }, list(p.steps).map((s) => h('li', { text: [s.op, s.target, s.text, s.iac?.summary].filter(Boolean).join(' ') })))));
     }
     const dlg = list(d.delegations);
-    if (dlg.length) out.push(section('Delegations', dlg.map((g) => h('div', { class: 'pr' }, h('span', { class: 'id', text: g.id }), h('span', { class: 'chip', text: g.state }), h('span', { class: 'pr-sub', text: firstLine(g.summary || g.error || g.goal) })))));
+    if (dlg.length) out.push(section('Delegations', dlg.map((g) => h('div', { class: 'pr' }, h('span', { class: 'chip', text: M.statusWords(g.state) }), h('span', { class: 'pr-sub', text: firstLine(g.summary || g.error || g.goal) })))));
     const miles = list(d.milestones);
-    if (miles.length) out.push(section('Milestones', h('ul', { class: 'rel' }, miles.slice(-8).reverse().map((m) => h('li', {}, h('span', { class: 'rel-kind', text: text(m.phase) || 'milestone' }), h('span', { class: 'rel-title', text: [m.status, m.summary].filter(Boolean).join(' · ') }))))));
+    if (miles.length) out.push(section('Milestones', h('ul', { class: 'rel' }, miles.slice(-8).reverse().map((m) => h('li', {}, h('span', { class: 'rel-title', text: m.summary }))))));
     if (t.description) out.push(section('Description', mdBlock(t.description)));
     if (t.acceptance_criteria) out.push(section('Acceptance', mdBlock(t.acceptance_criteria)));
     if (t.design) out.push(section('Design', mdBlock(t.design)));
-    const notes = list(d.notes);
-    if (notes.length) {
-      const shown = notes.slice(-40).reverse();
-      out.push(section(`Notes · ${notes.length}${notes.length > shown.length ? ` (latest ${shown.length})` : ''}`, h('ul', { class: 'notes' }, shown.map((n) => {
-        const body = text(n.body);
-        const cls = /^AUTO:/.test(body) ? ' auto' : /^NOTE \[/.test(body) ? ' human' : '';
-        return h('li', { class: `note-item${cls}` }, h('div', { class: 'note-meta', text: [n.actor, stamp(when(n.created_at))].filter(Boolean).join(' · ') }), mdBlock(body));
+    const history = list(d.history);
+    const fold = (key, summary, body) => {
+      const el = h('details', { class: 'more', open: state.openHistory.has(key),
+        ontoggle: (e) => { if (e.currentTarget.open) state.openHistory.add(key); else state.openHistory.delete(key); } });
+      appendKids(el, h('summary', { text: summary }), body);
+      return el;
+    };
+    if (history.length) {
+      // Newest first, a sentence per step. Routine runs stay folded where
+      // they happened, and the detail behind a headline opens in place, so
+      // reading a task doesn't mean reading its log.
+      const shown = history.slice(-60).reverse();
+      out.push(section(`History${history.length > shown.length ? ` · latest ${shown.length} steps` : ''}`, h('ul', { class: 'notes' }, shown.map((e, i) => {
+        const key = `${id}:${history.length - i}`;
+        if (e.routine) {
+          return h('li', { class: 'note-item routine' }, fold(key, [e.text, e.when].filter(Boolean).join(' · '),
+            h('div', { class: 'note-detail', text: e.detail })));
+        }
+        const url = safeURL(e.link);
+        return h('li', { class: `note-item k-${text(e.kind)}` },
+          e.when ? h('div', { class: 'note-meta', text: e.when, title: text(e.at) }) : null,
+          url ? h('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, `${e.text} ↗`) : linked(h('div', { class: 'note-text' }), text(e.text)),
+          e.detail ? fold(key, 'Detail', mdBlock(e.detail)) : null);
       }))));
+    }
+    // The raw record stands on its own: a task whose notes are all
+    // bookkeeping the plain view drops still has notes to inspect.
+    const raw = list(d.notes);
+    if (raw.length) {
+      out.push(fold(`${id}:raw`, `Raw notes (${raw.length}) — the markers and hashes agents read`,
+        h('ul', { class: 'notes' }, raw.slice(-40).reverse().map((n) => h('li', { class: 'note-item' },
+          h('div', { class: 'note-meta', text: [n.actor, stamp(when(n.created_at))].filter(Boolean).join(' · ') }), mdBlock(text(n.body)))))));
     }
     return out;
   }

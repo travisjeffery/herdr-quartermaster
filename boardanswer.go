@@ -554,7 +554,7 @@ func (m *board) confirmPromptOption(id string, p ApprovalPrompt, o PromptOption,
 			keys.WriteByte(byte('0' + opt.Number))
 		}
 	}
-	prompt := fmt.Sprintf("answer %s prompt [%s]: %d. %s%s?  y/n · ↵ send", id, p.Hash, o.Number, shortTitle(o.Label, 42), warn)
+	prompt := fmt.Sprintf("answer %s: %d. %s%s?  y/n · ↵ send", id, o.Number, shortTitle(o.Label, 42), warn)
 	m.ask = &ask{prompt: prompt, keys: keys.String(), then: func(k string) []cmd {
 		if len(k) == 1 && k[0] >= '1' && k[0] <= '9' {
 			n := int(k[0] - '0')
@@ -574,7 +574,7 @@ func (m *board) confirmPromptOption(id string, p ApprovalPrompt, o PromptOption,
 			option: o.Number,
 			label:  fmt.Sprintf("%d. %s", o.Number, shortTitle(o.Label, 34)),
 		})
-		m.status = fmt.Sprintf("answering %s [%s]…", id, p.Hash)
+		m.status = fmt.Sprintf("answering %s…", id)
 		return []cmd{func() msg {
 			if m.env.answerPrompt == nil {
 				return doneMsg{err: fmt.Errorf("prompt answering is unavailable"), answeredID: id}
@@ -719,7 +719,7 @@ func (m *board) answerLines(w, body, rowOffset int) []string {
 		para(ansiBold, "  ", "d / ↵   Report outcome (tap)")
 		raw[action].report = true
 		if q := a.run.question; q != nil {
-			para(ansiYellow, "  ", "Still pending: "+q.Summary()+" ["+q.Hash+"] — reporting does not answer this question or resume the worker.")
+			para(ansiYellow, "  ", "Still pending: "+questionSummaryWords(*q)+" — reporting does not answer this question or resume the worker.")
 		}
 		para("", "  ", "z       snooze this task for later")
 
@@ -729,7 +729,7 @@ func (m *board) answerLines(w, body, rowOffset int) []string {
 			break
 		}
 		p := a.prompt
-		meta := fmt.Sprintf("%s · approval prompt · hash %s · --by %s", a.taskID, p.Hash, m.cfg.operatorName())
+		meta := fmt.Sprintf("%s · approval prompt", a.taskID)
 		para(ansiCyan+ansiBold, "", meta)
 		if a.taskTitle != "" {
 			para(ansiBold, "", a.taskTitle)

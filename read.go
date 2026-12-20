@@ -44,8 +44,14 @@ type memoryOutput struct {
 }
 
 func showCmd(show func(string) (Task, error), pos []string, asJSON bool, out io.Writer) error {
+	return showCmdView(show, nil, pos, asJSON, viewFull, out)
+}
+
+// showCmdView is showCmd with the view chosen and, where the caller can reach
+// the store, the notes with their times.
+func showCmdView(show func(string) (Task, error), notes func(string) []noteSource, pos []string, asJSON bool, view taskView, out io.Writer) error {
 	if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" {
-		return errors.New("usage: quartermaster show <task> [--json]")
+		return errors.New("usage: quartermaster show <task> [--json] [--full] [--plain]")
 	}
 	b, err := show(pos[0])
 	if err != nil {
@@ -58,6 +64,14 @@ func showCmd(show func(string) (Task, error), pos []string, asJSON bool, out io.
 			return err
 		}
 		_, err = fmt.Fprintf(out, "%s\n", data)
+		return err
+	}
+	if view == viewPlain {
+		var sources []noteSource
+		if notes != nil {
+			sources = notes(b.ID)
+		}
+		_, err = io.WriteString(out, formatTaskPlain(b, sources, loadBacklogNotices(), time.Now(), "quartermaster show "+b.ID+" --full"))
 		return err
 	}
 	_, err = io.WriteString(out, formatTaskShow(b))
@@ -202,6 +216,6 @@ func init() {
 		if err != nil {
 			return err
 		}
-		return showCmd(cfg.readTasks().Show, pos, *g.jsonFlag, os.Stdout)
+		return showCmdView(cfg.readTasks().Show, cfg.readTasks().noteSources, pos, *g.jsonFlag, chooseTaskView(os.Stdout, *g.fullFlag, *g.plainFlag), os.Stdout)
 	}})
 }

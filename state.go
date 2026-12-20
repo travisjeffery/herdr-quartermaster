@@ -137,7 +137,7 @@ func stateLine(t Thread) string {
 	g := state.group()
 	s := sectionName(g)
 	if state.ActiveTurn {
-		s += " · needs_me"
+		s += " · needs you"
 	}
 	if state.Command != "" {
 		s += " · run command"

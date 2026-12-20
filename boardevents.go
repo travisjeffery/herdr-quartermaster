@@ -117,9 +117,9 @@ func buildEventRows(inbox []InboxItem, feed []NotifyFeedEvent, journal []journal
 		if r.Kind != journalAuto {
 			continue
 		}
-		summary := autoWhat(r.Text)
-		if summary == "" {
-			summary = oneLine(r.Text)
+		summary := oneLine(r.Text)
+		if entries := plainHistoryText(r.Text); len(entries) > 0 {
+			summary = entries[0].Text
 		}
 		recent = append(recent, eventRow{
 			source:  "auto",
@@ -324,15 +324,15 @@ func (m *board) eventsLines(w, body, rowOffset int) []string {
 		if r.header != "" {
 			continue
 		}
-		if n := len([]rune(r.task)); n > taskW {
+		if n := len([]rune(shortTaskID(r.task))); n > taskW {
 			taskW = n
 		}
-		if n := len([]rune(r.kind)); n > kindW {
+		if n := len([]rune(eventKindWords(r.kind))); n > kindW {
 			kindW = n
 		}
 	}
-	taskW = min(taskW, 18)
-	kindW = min(kindW, 16)
+	taskW = min(taskW, 12)
+	kindW = min(kindW, 18)
 
 	var out []string
 	for i := start; i < len(m.evRows) && len(out) < body; i++ {
@@ -352,10 +352,7 @@ func (m *board) eventsLines(w, body, rowOffset int) []string {
 		}
 		tag := ""
 		if r.stop != "" {
-			tag = " [stop line: " + r.stop + "]"
-		}
-		if r.seq > 0 {
-			tag = fmt.Sprintf(" #%d%s", r.seq, tag)
+			tag = " · stop line: " + r.stop
 		}
 		summary := r.summary + tag
 		// Fixed width: marker(2) + age(3) + " " + kind(kindW) + " " + task(taskW) + " "
@@ -363,7 +360,7 @@ func (m *board) eventsLines(w, body, rowOffset int) []string {
 		sumW := max(0, w-fixed)
 		m.hits.recordRow(rowOffset+len(out), i)
 		if i == m.evCur {
-			line := "▌ " + when + " " + fit(r.kind, kindW) + " " + fit(task, taskW)
+			line := "▌ " + when + " " + fit(eventKindWords(r.kind), kindW) + " " + fit(shortTaskID(task), taskW)
 			if sumW > 0 {
 				line += " " + rpcViewFit(summary, sumW)
 			}
@@ -371,7 +368,7 @@ func (m *board) eventsLines(w, body, rowOffset int) []string {
 			continue
 		}
 		kColor := eventKindColor(r.kind)
-		line := "  " + ansiDim + when + ansiReset + " " + kColor + fit(r.kind, kindW) + ansiReset + " " + fit(task, taskW)
+		line := "  " + ansiDim + when + ansiReset + " " + kColor + fit(eventKindWords(r.kind), kindW) + ansiReset + " " + fit(shortTaskID(task), taskW)
 		if sumW > 0 {
 			line += " " + rpcViewFit(summary, sumW)
 		}

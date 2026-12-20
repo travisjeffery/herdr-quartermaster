@@ -679,26 +679,29 @@ func buildWorkerSummary(th Thread) string {
 }
 
 func buildRecentNoteSnippets(notes string, limit int) []string {
-	lines := noteLines(notes)
-	if len(lines) == 0 || limit <= 0 {
+	if limit <= 0 {
 		return nil
 	}
-	var filtered []string
-	for _, l := range lines {
-		if strings.EqualFold(l, "OPTIONS:") || isNonAnswerHousekeepingNote(l) {
+	// Only the tail can be recent, and rows are built for the whole fleet.
+	lines := noteLines(notes)
+	if len(lines) > 60 {
+		lines = lines[len(lines)-60:]
+	}
+	// Redact before rendering, never after: cleaning a headline can strip
+	// exactly the context the redactor needs to recognize a credential.
+	var out []string
+	for _, e := range plainHistoryText(redactDeskFullText(strings.Join(lines, "\n"))) {
+		if e.Routine {
 			continue
 		}
-		if clean := sanitizeDeskSnippet(l, inboxRowNoteMaxRunes); clean != "" {
-			filtered = append(filtered, clean)
+		if clean := sanitizeDeskSnippet(e.Text, inboxRowNoteMaxRunes); clean != "" {
+			out = append(out, clean)
 		}
 	}
-	if len(filtered) == 0 {
-		return nil
+	if len(out) > limit {
+		out = out[len(out)-limit:]
 	}
-	if len(filtered) > limit {
-		filtered = filtered[len(filtered)-limit:]
-	}
-	return filtered
+	return out
 }
 
 func buildRowMilestones(taskID string, limit int) []inboxRowMilestone {

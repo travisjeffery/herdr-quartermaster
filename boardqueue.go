@@ -21,15 +21,15 @@ const (
 func (k queueKind) badge() string {
 	switch k {
 	case queueKindPrompt:
-		return "PROMPT"
+		return "approval"
 	case queueKindCritical:
-		return "CRITICAL"
+		return "urgent"
 	case queueKindQuestion:
-		return "DECIDE"
+		return "decide"
 	case queueKindRun:
-		return "RUN"
+		return "run"
 	default:
-		return "QUESTION"
+		return "question"
 	}
 }
 
@@ -138,7 +138,7 @@ func classifyQueueRow(r boardRow) queueItem {
 		it.runCmd, it.question = run.command, run.question
 		it.summary = run.problem
 		if run.command != "" {
-			it.summary = "RUN: " + run.command
+			it.summary = "Run: " + run.command
 		}
 		if run.question != nil {
 			it.stop = run.question.stopReason()
@@ -160,7 +160,7 @@ func classifyQueueRow(r boardRow) queueItem {
 		} else {
 			it.kind = queueKindQuestion
 		}
-		it.summary = q.Summary()
+		it.summary = questionSummaryWords(q)
 		return it
 	}
 	if q, ok := parseFreeTextNeedsMeQuestion(notes); ok {
@@ -172,12 +172,12 @@ func classifyQueueRow(r boardRow) queueItem {
 		} else {
 			it.kind = queueKindFreeText
 		}
-		it.summary = q.Summary()
+		it.summary = questionSummaryWords(q)
 		return it
 	}
 	it.kind = queueKindFreeText
-	if latest, _ := notesSplit(notes); latest != "" {
-		it.summary = latest
+	if entries := plainHistoryText(notes); len(entries) > 0 {
+		it.summary = entries[len(entries)-1].Text
 	} else {
 		it.summary = r.line
 	}
@@ -619,7 +619,7 @@ func (m *board) queueLines(w, body, rowOffset int) []string {
 		if !it.heldUntil.IsZero() {
 			tags = append(tags, heldUntilLabel(it.heldUntil, now))
 		}
-		meta := fmt.Sprintf("%s P%d %s [%s]", r.task.ID, r.task.Priority, when, strings.Join(tags, " "))
+		meta := fmt.Sprintf("%s P%d %s · %s", shortTaskID(r.task.ID), r.task.Priority, when, strings.Join(tags, " · "))
 		sub := it.summary
 		if sub == "" {
 			sub = r.task.Title
@@ -635,7 +635,7 @@ func (m *board) queueLines(w, body, rowOffset int) []string {
 		if i == m.queueCur {
 			out = append(out, ansiInvert+rpcViewFit("▌ "+meta, w)+ansiReset)
 		} else {
-			out = append(out, "  "+badgeColor+fit(badge, 8)+ansiReset+" "+ansiBold+r.task.ID+ansiReset+" "+ansiDim+fmt.Sprintf("P%d %s", r.task.Priority, when)+ansiReset+queueTagSuffix(it, w))
+			out = append(out, "  "+badgeColor+fit(badge, 8)+ansiReset+" "+ansiBold+shortTaskID(r.task.ID)+ansiReset+" "+ansiDim+fmt.Sprintf("P%d %s", r.task.Priority, when)+ansiReset+queueTagSuffix(it, w))
 			out[len(out)-1] = clampStyledLine(out[len(out)-1], "  "+meta, w)
 		}
 		if len(out) < body {

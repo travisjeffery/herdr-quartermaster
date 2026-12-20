@@ -79,7 +79,7 @@ func renderBoard(m *board, w, hgt int) string {
 				if r.task.ID != m.scrolledOn {
 					m.scroll, m.scrolledOn = 0, r.task.ID
 				}
-				detail = append(rpcBoardDetail(*r, m.now()), detailLines(*r, m.details[r.task.ID], w)...)
+				detail = append(rpcBoardDetail(*r, m.now()), detailLinesWithOpts(*r, m.details[r.task.ID], w, detailOpts{now: m.now()})...)
 				m.scroll = min(m.scroll, max(0, len(detail)-1))
 				detail = detail[m.scroll:]
 			}
@@ -95,9 +95,9 @@ func renderBoard(m *board, w, hgt int) string {
 		if r.pending != nil {
 			preview = r.pending.bannerLine()
 		} else if r.run != "" {
-			preview = "RUN: " + r.run
-		} else if latest, _ := notesSplit(r.task.Notes); latest != "" {
-			preview = latest
+			preview = "Run: " + r.run
+		} else if entries := plainHistoryText(r.task.Notes); len(entries) > 0 {
+			preview = entries[len(entries)-1].Text
 		}
 	} else if it := m.queueSel(); it != nil && m.view == viewQueue {
 		if it.row.pending != nil {
@@ -105,7 +105,7 @@ func renderBoard(m *board, w, hgt int) string {
 		} else if it.rec != nil && it.recLabel != "" {
 			preview = fmt.Sprintf("★ rec %d: %s  (f follow · ↵ open · z snooze)", *it.rec, it.recLabel)
 		} else if it.runCmd != "" {
-			preview = "RUN: " + it.runCmd + "  (↵ copy/complete · p copy · z snooze)"
+			preview = "Run: " + it.runCmd + "  (↵ copy/complete · p copy · z snooze)"
 		} else if it.summary != "" {
 			preview = it.summary
 		}
@@ -239,13 +239,10 @@ func (m *board) titleLine() string {
 			switch m.ans.kind {
 			case answerKindPrompt:
 				parts = append(parts, "approval prompt")
-				if m.ans.prompt != nil {
-					parts = append(parts, "["+m.ans.prompt.Hash+"]")
-				}
 			case answerKindRun:
-				parts = append(parts, "RUN command")
+				parts = append(parts, "a command to run")
 			default:
-				parts = append(parts, "needs_me")
+				parts = append(parts, "needs you")
 				if m.ans.question != nil {
 					if why := m.ans.question.stopReason(); why != "" {
 						parts = append(parts, "stop line: "+why)
@@ -407,11 +404,14 @@ func listLinesAt(rows []boardRow, cur, start int, marked map[string]bool, detail
 		listH = min(len(rows), max(3, body/3))
 	}
 	start = clampListScroll(rows, cur, start, listH)
+	// Enough of the id to tell rows apart. The column used to truncate the
+	// whole thing, which spent eighteen columns on a prefix nobody could
+	// paste anywhere; the detail pane and the copy key carry it whole.
 	idW := 6
 	for _, r := range rows {
-		idW = max(idW, len([]rune(r.task.ID)))
+		idW = max(idW, len([]rune(shortTaskID(r.task.ID))))
 	}
-	idW = min(idW, 18)
+	idW = min(idW, 12)
 	// marker, id, priority, agent, age: "  backend-ab12 P1 ● 12m "
 	fixed := 2 + idW + 1 + 2 + 1 + 1 + 1 + 3 + 1
 	stateW := min(40, max(14, (w-fixed)/2))
@@ -455,7 +455,7 @@ func listLinesAt(rows []boardRow, cur, start int, marked map[string]bool, detail
 		if titleW > 0 {
 			title = " " + rpcViewFit(r.task.Title, titleW)
 		}
-		head := fit(r.task.ID, idW) + " " + fmt.Sprintf("P%d", r.task.Priority) + " "
+		head := fit(shortTaskID(r.task.ID), idW) + " " + fmt.Sprintf("P%d", r.task.Priority) + " "
 		isMarked := marked[r.task.ID]
 		if i == cur {
 			prefix := "▌ "
@@ -585,7 +585,7 @@ func helpLinesFor(v boardView) []string {
 		}
 	case viewEvents:
 		return []string{
-			"Events / Inbox: unread inbox/ files and recent notify/events.json + AUTO: steps.",
+			"Events: what needs you, and what ran without you.",
 			"",
 			"  j/k ↑/↓      move                 ^d/^u   page        g/G  top/bottom",
 			"  ↵            jump to the event's task on the main board",

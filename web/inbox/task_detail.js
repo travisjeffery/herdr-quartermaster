@@ -192,6 +192,7 @@
       formatRawBtn: doc.getElementById?.('task-format-raw-btn'),
       notesList: doc.getElementById?.('task-notes-list'),
       notesCount: doc.getElementById?.('task-notes-count'),
+      rawNotes: doc.getElementById?.('task-raw-notes'),
       noteForm: doc.getElementById?.('task-add-note-form'),
       noteInput: doc.getElementById?.('task-note-input'),
       noteSubmit: doc.getElementById?.('task-note-submit'),
@@ -319,40 +320,101 @@
       renderRichContent();
     };
 
-    const renderNotesList = (notes) => {
+    // History arrives in plain words from the server (plainnotes.go): a
+    // sentence per step, routine runs folded, detail on request. The raw
+    // notes keep their own folded section, which a refresh leaves alone.
+    const renderNotesList = (history, noteCount) => {
       if (!dom.notesList) return;
-      const list = Array.isArray(notes) ? notes : [];
-      if (dom.notesCount) dom.notesCount.textContent = String(list.length);
+      const list = Array.isArray(history) ? history : [];
+      if (dom.notesCount && noteCount !== undefined) dom.notesCount.textContent = String(noteCount);
       clearChildren(dom.notesList);
       if (list.length === 0) {
-        dom.notesList.appendChild(el(doc, 'div', 'sec-empty', 'No notes recorded yet.'));
+        dom.notesList.appendChild(el(doc, 'div', 'sec-empty', 'Nothing has happened yet.'));
         return;
       }
-      for (const note of list) {
-        if (!note || typeof note !== 'object') continue;
-        const body = String(note.body ?? '');
-        if (!body.trim()) continue;
-        const card = el(doc, 'article', 'task-note-card');
-        if (note.seq !== undefined) card.setAttribute('data-note-seq', String(note.seq));
-        const actor = cleanText(note.actor);
-        const createdAt = cleanText(note.created_at);
-        if (actor || createdAt) {
+      for (const e of list) {
+        if (!e || typeof e !== 'object' || !cleanText(e.text)) continue;
+        if (e.routine) {
+          const fold = el(doc, 'details', 'task-history-routine');
+          fold.appendChild(el(doc, 'summary', '', [e.text, e.when].filter(Boolean).join(' · ')));
+          fold.appendChild(el(doc, 'div', 'task-history-detail', String(e.detail ?? '')));
+          dom.notesList.appendChild(fold);
+          continue;
+        }
+        const card = el(doc, 'article', `task-note-card task-history-${cleanText(e.kind) || 'note'}`);
+        if (e.when) {
           const meta = el(doc, 'div', 'task-note-meta');
-          if (actor) meta.appendChild(el(doc, 'span', 'tag mono', actor));
-          if (createdAt) {
-            const t = el(doc, 'time', '', createdAt);
-            t.setAttribute('datetime', createdAt);
+          const t = el(doc, 'time', '', e.when);
+          if (e.at) t.setAttribute('datetime', e.at);
+          meta.appendChild(t);
+          card.appendChild(meta);
+        }
+        const bodyEl = el(doc, 'div', 'task-note-body');
+        if (e.link) {
+          const a = el(doc, 'a', '', `${e.text} ↗`);
+          a.setAttribute('href', e.link);
+          a.setAttribute('target', '_blank');
+          a.setAttribute('rel', 'noopener noreferrer');
+          bodyEl.appendChild(a);
+        } else {
+          renderMarkdownOrRawNode(bodyEl, e.text, false);
+        }
+        card.appendChild(bodyEl);
+        if (e.detail) {
+          const more = el(doc, 'details', 'task-history-more');
+          more.appendChild(el(doc, 'summary', '', 'Detail'));
+          more.appendChild(el(doc, 'div', 'task-history-detail', String(e.detail)));
+          card.appendChild(more);
+        }
+        dom.notesList.appendChild(card);
+      }
+    };
+
+    // The raw section refreshes with the history, so its count never
+    // promises a record that isn't there. Whether the operator had it
+    // open is theirs to keep.
+    const renderRawNotes = (notes) => {
+      const list = (Array.isArray(notes) ? notes : []).filter((n) => n && String(n.body ?? '').trim());
+      let box = dom.rawNotes;
+      if (!list.length) { box?.remove?.(); dom.rawNotes = null; return; }
+      if (!box) {
+        if (!dom.notesList?.parentNode) return;
+        box = el(doc, 'details', 'task-raw-notes');
+        box.id = 'task-raw-notes';
+        dom.notesList.parentNode.appendChild(box);
+        dom.rawNotes = box;
+      }
+      const wasOpen = Boolean(box.open);
+      clearChildren(box);
+      const summary = el(doc, 'summary');
+      summary.appendChild(doc.createTextNode ? doc.createTextNode('Raw notes (') : el(doc, 'span', '', 'Raw notes ('));
+      const count = el(doc, 'span', '', String(list.length));
+      count.id = 'task-notes-count';
+      dom.notesCount = count;
+      summary.appendChild(count);
+      summary.appendChild(doc.createTextNode ? doc.createTextNode(') — the markers and hashes agents read') : el(doc, 'span', '', ') — the markers and hashes agents read'));
+      box.appendChild(summary);
+      for (const n of list) {
+        const card = el(doc, 'article', 'task-note-card');
+        if (n.seq !== undefined) card.setAttribute('data-note-seq', String(n.seq));
+        if (n.actor || n.created_at) {
+          const meta = el(doc, 'div', 'task-note-meta');
+          if (n.actor) meta.appendChild(el(doc, 'span', 'tag mono', n.actor));
+          if (n.created_at) {
+            const t = el(doc, 'time', '', n.created_at);
+            t.setAttribute('datetime', n.created_at);
             meta.appendChild(t);
           }
           card.appendChild(meta);
         }
         const bodyEl = el(doc, 'div', 'task-note-body task-md-block');
         bodyEl.setAttribute('data-task-md', 'note');
-        bodyEl.setAttribute('data-task-raw', body);
-        renderMarkdownOrRawNode(bodyEl, body, true);
+        bodyEl.setAttribute('data-task-raw', String(n.body));
+        renderMarkdownOrRawNode(bodyEl, String(n.body), true);
         card.appendChild(bodyEl);
-        dom.notesList.appendChild(card);
+        box.appendChild(card);
       }
+      box.open = wasOpen;
     };
 
     let closed = false;
@@ -364,7 +426,7 @@
         if (dom.statusBadge && cleanText(t.status)) {
           const st = cleanText(t.status);
           const tone = taskStatusTone(st);
-          dom.statusBadge.textContent = st;
+          dom.statusBadge.textContent = st === 'needs_me' ? 'needs you' : st.replace(/_/g, ' ');
           dom.statusBadge.className = tone ? `tag ${tone}` : 'tag';
         }
         if (cleanText(t.close_reason)) {
@@ -398,9 +460,10 @@
           }
         }
       }
-      if (Array.isArray(snap.notes)) {
-        renderNotesList(snap.notes);
+      if (Array.isArray(snap.history)) {
+        renderNotesList(snap.history, Array.isArray(snap.notes) ? snap.notes.length : undefined);
       }
+      if (Array.isArray(snap.notes)) renderRawNotes(snap.notes);
     };
 
     const refreshTaskSnapshot = async (manual = false) => {
@@ -549,17 +612,12 @@
         showNotice(res.body.message || `Added note to ${taskId}.`, '');
         const refreshed = await refreshTaskSnapshot();
         if (!refreshed && res.body.note && dom.notesList) {
-          const empty = findByAttr(dom.notesList, 'data-note-seq');
-          if (empty.length === 0) clearChildren(dom.notesList);
-          const card = el(doc, 'article', 'task-note-card');
-          card.setAttribute('data-note-seq', String(empty.length + 1));
-          const bodyEl = el(doc, 'div', 'task-note-body task-md-block');
-          bodyEl.setAttribute('data-task-md', 'note');
-          bodyEl.setAttribute('data-task-raw', res.body.note);
-          renderMarkdownOrRawNode(bodyEl, res.body.note, true);
-          card.appendChild(bodyEl);
+          // The refresh didn't answer, so show the note in the operator's
+          // own words rather than the stored marker line.
+          if (dom.notesList.firstChild?.className === 'sec-empty') clearChildren(dom.notesList);
+          const card = el(doc, 'article', 'task-note-card task-history-operator');
+          card.appendChild(el(doc, 'div', 'task-note-body', `You noted: ${check.text}`));
           dom.notesList.appendChild(card);
-          if (dom.notesCount) dom.notesCount.textContent = String(empty.length + 1);
         }
         return true;
       } catch (err) {

@@ -190,8 +190,8 @@ func threadRow(st TickerState, th Thread) boardRow {
 	state := th.derived()
 	g := state.group()
 	line := stateLine(th)
-	if role, err := taskRole(th.Task); err == nil && role != "" && role != roleImplementer {
-		line += " · role:" + role
+	if words := rowLabelWords(th.Task.Labels); len(words) > 0 {
+		line += " · " + strings.Join(words, " · ")
 	}
 	r := boardRow{state: &state, task: th.Task, agent: th.Agent, group: g, line: line, color: groupColor(g), run: runCommand(th),
 		prs: linkedPRs(st, th.Task), linear: th.Linear, moves: linearMoves([]Thread{th}), runs: th.Runs}
@@ -211,7 +211,9 @@ func threadRow(st TickerState, th Thread) boardRow {
 	if th.PR != nil {
 		pr = fmt.Sprintf("#%d %s", th.PR.Number, th.PR.URL)
 	}
-	r.search = searchText(sectionName(g), th.Task.ID, th.Task.Title, th.Task.Status, agent, r.line, pr, th.Linear, labelText(th.Task))
+	// The filter still matches every label and the profile, even though the
+	// row only says the ones that stand out.
+	r.search = searchText(sectionName(g), th.Task.ID, th.Task.Title, th.Task.Status, agent, r.line, pr, th.Linear, labelText(th.Task), th.Profile)
 	return r
 }
 
@@ -231,7 +233,10 @@ func queuedRow(st TickerState, th Thread) boardRow {
 	} else if g == GroupBlocked {
 		color = groupColor(g)
 	}
-	parts := []string{orDash(b.Type)}
+	var parts []string
+	if b.Type != "" && b.Type != "task" {
+		parts = append(parts, b.Type)
+	}
 	if len(state.Blockers) > 0 {
 		parts = append(parts, "waits on "+strings.Join(state.Blockers, ", "))
 	}
@@ -246,11 +251,9 @@ func queuedRow(st TickerState, th Thread) boardRow {
 	if key != "" {
 		parts = append(parts, key)
 	}
-	if role, err := taskRole(b); err == nil && role != "" && role != roleImplementer {
-		parts = append(parts, "role:"+role)
-	}
-	if th.Profile != "" && th.Profile != "default" {
-		parts = append(parts, th.Profile+" profile")
+	parts = append(parts, rowLabelWords(b.Labels)...)
+	if len(parts) == 0 {
+		parts = append(parts, "not started")
 	}
 	line := strings.Join(parts, " · ")
 	var urls []string
@@ -258,7 +261,7 @@ func queuedRow(st TickerState, th Thread) boardRow {
 		urls = append(urls, pr.URL)
 	}
 	return boardRow{state: &state, task: b, agent: th.Agent, group: g, line: line, color: color, prs: prs, linear: key,
-		search: searchText(sectionName(g), b.ID, b.Title, b.Status, line, strings.Join(urls, " "), labelText(b))}
+		search: searchText(sectionName(g), b.ID, b.Title, b.Status, line, strings.Join(urls, " "), labelText(b), th.Profile, b.Type)}
 }
 
 // waitsOn is the tasks b's "blocks" dependencies name that aren't closed yet:

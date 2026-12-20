@@ -287,6 +287,25 @@ func taskFilterFromListArgs(args []string) (store.TaskFilter, error) {
 	return filterFrom(a)
 }
 
+// noteSources is a task's notes with the time and actor the store recorded,
+// nil where there's no store to ask. Only the human views want them: the
+// joined notes string is what every parser reads, and it carries neither.
+func (b Tasks) noteSources(id string) []noteSource {
+	rt, pg, err := openRuntimePG(context.Background())
+	if !pg || err != nil {
+		return nil
+	}
+	notes, err := rt.tasks.ListNotes(context.Background(), id)
+	if err != nil {
+		return nil
+	}
+	out := make([]noteSource, 0, len(notes))
+	for _, n := range notes {
+		out = append(out, noteSource{Body: n.Body, At: n.CreatedAt, Actor: n.Actor})
+	}
+	return out
+}
+
 // resolvedDir and invalidateTasksCache are retired no-op compatibility shims
 // retained until untouched board.go removes its cache invalidation call.
 func (b Tasks) resolvedDir() string { return "" }

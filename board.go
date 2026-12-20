@@ -2099,14 +2099,14 @@ func (m *board) pickCreateRole(title, repo string) {
 func (m *board) confirmCreate(title, repo, role string) {
 	var tags []string
 	if repo != "" {
-		tags = append(tags, "repo:"+repo)
+		tags = append(tags, "in "+repo)
 	}
 	if role != "" {
-		tags = append(tags, "role:"+role)
+		tags = append(tags, roleWords(role))
 	}
 	suffix := ""
 	if len(tags) > 0 {
-		suffix = " [" + strings.Join(tags, ", ") + "]"
+		suffix = " (" + strings.Join(tags, ", ") + ")"
 	}
 	prompt := fmt.Sprintf("create %q%s?  y create · d create+dispatch · n cancel", shortTitle(title, 36), suffix)
 	m.ask = &ask{prompt: prompt, keys: "yd", then: func(k string) []cmd {
