@@ -9,17 +9,17 @@ import (
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
-// Memories are lessons about many unrelated systems, so prime no longer
-// inlines them: inlining any fixed slice spends context on lessons that rarely
-// match the work at hand, and prime is re-injected after every compaction.
-// Agents search for what they need instead, and a worker's prime names only
-// the keys of the few memories that match its own task.
+// Memories are lessons about many unrelated systems, so prime doesn't inline
+// a fixed slice of them: that spends context on lessons that rarely match the
+// work at hand, and prime is re-injected after every compaction. Agents
+// search for what they need, and a worker's prime offers the few lessons that
+// look like they apply to its own task (memory_retrieval.go).
 
 const (
 	// defaultMemorySearchLimit is how many matches `memory search` prints.
 	defaultMemorySearchLimit = 5
-	// primeTaskMemoryLimit bounds the memory keys a worker's prime names for
-	// its task.
+	// primeTaskMemoryLimit is how many keys the title-only rule named. Only
+	// the replay still reads it, to measure that rule as it was.
 	primeTaskMemoryLimit = 3
 	// keyMatchWeight favours a term that appears in a memory's key, which
 	// names its topic, over one that only appears in the body.

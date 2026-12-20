@@ -93,6 +93,7 @@ Usage:
   quartermaster show <task> [--json]                   show one task from the store (read-only)
   quartermaster memory get <key> [--json]              read one stored memory by key (read-only)
   quartermaster memory set <key> <value>|list|delete <key> [--json]
+  quartermaster memory report [--since 7d] | replay   what prime offered workers and what they fetched; replay both retrieval rules over the store
                                                        write, list, or delete memories in the Postgres store
   quartermaster catchup [--peek] [--json]              what needs you (decidable in place), what was decided
                                                        without you, what changed since your last check, what runs

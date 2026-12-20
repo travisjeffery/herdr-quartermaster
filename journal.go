@@ -74,6 +74,10 @@ const (
 	// journalDistill is an approval, apply, or dismissal by the retired distill
 	// command; nothing records new ones, and old records still read.
 	journalDistill = "distill"
+	// journalMemory is a prime's memory offer or a `memory get` fetch
+	// (memory_retrieval.go). The text is JSON with keys and counts, never a
+	// body, and `memory report` reads the rates back out of it.
+	journalMemory = "memory"
 )
 
 type journalRecord struct {

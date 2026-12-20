@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -60,6 +61,14 @@ type taskEnv struct {
 	// CloseTask closes a task through the same checks as `quartermaster
 	// close` (gates, verifier in strict mode, notes).
 	CloseTask func(id, reason, by string, out io.Writer) error
+	// Journal and ReadJournal record and read back what prime offered a
+	// worker and what it fetched. Only the live environment sets them, so a
+	// test harness doesn't reach for a store it never opened, and a prime
+	// without them still primes.
+	Journal     func(journalRecord) error
+	ReadJournal func(time.Time) ([]journalRecord, error)
+	// Now is the clock the journal records carry.
+	Now func() time.Time
 }
 
 func liveTaskEnv(env commandEnv) taskEnv {
@@ -78,7 +87,10 @@ func liveTaskEnv(env commandEnv) taskEnv {
 		Open: func(ctx context.Context, backend, actor string) (store.TaskStore, func(), error) {
 			return openTaskStore(ctx, cfg, getenv, backend, actor)
 		},
-		User: defaultStoreCurrentUser,
+		User:        defaultStoreCurrentUser,
+		Journal:     appendJournal,
+		ReadJournal: readJournal,
+		Now:         time.Now,
 	}
 }
 
@@ -357,7 +369,27 @@ type taskRun struct {
 	cfg      Config
 	readonly bool
 	// closeTask is taskEnv.CloseTask.
-	closeTask func(id, reason, by string, out io.Writer) error
+	closeTask   func(id, reason, by string, out io.Writer) error
+	journal     func(journalRecord) error
+	readJournal func(time.Time) ([]journalRecord, error)
+	now         func() time.Time
+	getenv      func(string) string
+}
+
+func (r taskRun) clock() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
+}
+
+// record journals best effort. A worker whose prime can't reach the journal
+// still needs its prime, and a lost offer record costs the report one task
+// rather than costing the worker its session.
+func (r taskRun) record(rec journalRecord) {
+	if r.journal != nil {
+		_ = r.journal(rec)
+	}
 }
 
 func taskFromStore(t store.Task) Task {
@@ -1067,10 +1099,11 @@ func (r taskRun) dep(a cliArgs) error {
 }
 
 // prime renders the session-start task workflow and says how to search the
-// stored memories. It inlines no memory bodies; for a worker on task task it
-// names the keys of the few that match that task (see memory_search.go).
-// Prime is re-injected after every pi compaction, so everything here is paid
-// for again on each one.
+// stored memories. For a worker on a task it also offers the lessons that
+// look like they apply, the strong matches with their bodies and the rest as
+// keys (see memory_retrieval.go). Prime is re-injected after every pi
+// compaction, so everything here is paid for again on each one, which is why
+// the bodies carry a bound rather than arriving whole however long they are.
 func (r taskRun) prime(task string) error {
 	const cmd = "quartermaster task"
 	mems, err := r.ts.ListMemories(r.ctx)
@@ -1090,13 +1123,11 @@ func (r taskRun) prime(task string) error {
 	return err
 }
 
-// primeTaskMemories names the keys of the memories that best match task
-// task's title and contain at least two of its terms. Keys, not bodies: keys
-// describe their lesson, so the worker can fetch the ones that apply, and a
-// match that doesn't apply costs a few words rather than a paragraph. Only the
-// title is used, since a description's common words match unrelated lessons.
-// It writes nothing when there is no task or the task can't be read: prime
-// must still work.
+// primeTaskMemories offers a worker the lessons that look like they apply to
+// its task, matched on the title, the repository the task names, and its
+// topical labels, and journals the offer so the hit rate is a measurement
+// rather than an impression. It writes nothing when there is no task or the
+// task can't be read: prime must still work.
 func (r taskRun) primeTaskMemories(b *strings.Builder, mems []store.Memory, task string) {
 	task = strings.TrimSpace(task)
 	if task == "" {
@@ -1106,15 +1137,9 @@ func (r taskRun) primeTaskMemories(b *strings.Builder, mems []store.Memory, task
 	if err != nil {
 		return
 	}
-	var keys []string
-	for _, h := range searchMemories(mems, t.Title, primeTaskMemoryLimit) {
-		if h.matched >= 2 {
-			keys = append(keys, "`"+h.mem.Key+"`")
-		}
-	}
-	if len(keys) > 0 {
-		fmt.Fprintf(b, "- Memories that may apply to %s: %s.\n", task, strings.Join(keys, ", "))
-	}
+	offer := indexMemories(mems).offerTaskMemories(t.Title, t.Labels)
+	r.record(memoryOfferJournal(task, offer, len(mems), t.Labels, t.Title, r.clock()))
+	renderTaskMemories(b, task, offer)
 }
 
 // ---------------------------------------------------------------------------
@@ -1200,7 +1225,7 @@ func taskCmd(e taskEnv, args []string) error {
 		return err
 	}
 	defer release()
-	r := taskRun{ctx: e.Ctx, ts: ts, out: e.Stdout, json: a.bools["json"], actor: actor, cfg: e.Cfg, closeTask: e.CloseTask}
+	r := taskRun{ctx: e.Ctx, ts: ts, out: e.Stdout, json: a.bools["json"], actor: actor, cfg: e.Cfg, closeTask: e.CloseTask, journal: e.Journal, readJournal: e.ReadJournal, now: e.Now, getenv: e.Getenv}
 	switch verb {
 	case "list":
 		return r.list(a, "")
@@ -1251,11 +1276,19 @@ func taskCmd(e taskEnv, args []string) error {
 // quartermaster memory get|set|list|delete
 // ---------------------------------------------------------------------------
 
-const memoryUsage = "usage: quartermaster memory get <key> | search <words...> | set <key> <value> | list | delete <key> [--json]"
+const memoryUsage = "usage: quartermaster memory get <key> | search <words...> | set <key> <value> | list | delete <key> | report [--since 7d] | replay [--json]"
+
+// memoryReportWindow is `memory report`'s default window. A day of dispatch
+// is a handful of tasks, which is too few to read a rate off.
+const memoryReportWindow = "7d"
 
 // memoryCLI is `quartermaster memory`. It reads and writes qm_core.memories in
 // the PostgreSQL store as qm_worker.
 func memoryCLI(cfg Config, e taskEnv, pos []string, asJSON bool) error {
+	return memoryCLIWindow(cfg, e, pos, asJSON, memoryReportWindow)
+}
+
+func memoryCLIWindow(cfg Config, e taskEnv, pos []string, asJSON bool, since string) error {
 	e = e.withDefaults()
 	backend, err := e.Backend()
 	if err != nil {
@@ -1270,13 +1303,19 @@ func memoryCLI(cfg Config, e taskEnv, pos []string, asJSON bool) error {
 		return err
 	}
 	defer release()
-	r := taskRun{ctx: e.Ctx, ts: ts, out: e.Stdout, json: asJSON, actor: actor, cfg: cfg}
+	r := taskRun{ctx: e.Ctx, ts: ts, out: e.Stdout, json: asJSON, actor: actor, cfg: cfg, journal: e.Journal, readJournal: e.ReadJournal, now: e.Now, getenv: e.Getenv}
 	switch pos[0] {
 	case "get":
 		if len(pos) != 2 {
 			return errors.New(memoryUsage)
 		}
-		return memoryCmd(func(k string) (string, error) { return ts.RecallMemory(e.Ctx, k) }, pos, asJSON, e.Stdout)
+		if err := memoryCmd(func(k string) (string, error) { return ts.RecallMemory(e.Ctx, k) }, pos, asJSON, e.Stdout); err != nil {
+			return err
+		}
+		// Only a fetch that returned a lesson counts. A mistyped key isn't
+		// a worker reading what prime offered it.
+		r.record(memoryFetchJournal(workerTaskEnv(e.Getenv), strings.TrimSpace(pos[1]), r.clock()))
+		return nil
 	case "set":
 		if len(pos) < 3 {
 			return errors.New(memoryUsage)
@@ -1297,6 +1336,16 @@ func memoryCLI(cfg Config, e taskEnv, pos []string, asJSON bool) error {
 			return errors.New(memoryUsage)
 		}
 		return r.forget(pos[1])
+	case "report":
+		if len(pos) != 1 {
+			return errors.New(memoryUsage)
+		}
+		return r.memoryReport(since)
+	case "replay":
+		if len(pos) != 1 {
+			return errors.New(memoryUsage)
+		}
+		return r.memoryReplay()
 	}
 	return fmt.Errorf("unknown memory command %q\n%s", pos[0], memoryUsage)
 }
@@ -1367,6 +1416,53 @@ func (r taskRun) memories() error {
 	return nil
 }
 
+// memoryReport reads the journal back: how often a dispatched task surfaced
+// anything, and how often a worker fetched what prime offered it.
+func (r taskRun) memoryReport(sinceArg string) error {
+	if r.readJournal == nil {
+		return errors.New("memory report: no journal is wired in this environment")
+	}
+	since, err := parseSince(sinceArg, r.clock())
+	if err != nil {
+		return err
+	}
+	recs, err := r.readJournal(since)
+	if err != nil {
+		return err
+	}
+	rep := summarizeMemoryJournal(recs, since)
+	if r.json {
+		return r.writeJSON(rep)
+	}
+	var b strings.Builder
+	renderMemoryReport(&b, rep)
+	_, err = io.WriteString(r.out, b.String())
+	return err
+}
+
+// memoryReplay measures the current retrieval rule against the title-only
+// rule it replaced, over the tasks and lessons already in the store. It reads
+// only, and it prints counts rather than titles or bodies, so the numbers can
+// go in a pull request without the store going with them.
+func (r taskRun) memoryReplay() error {
+	mems, err := r.ts.ListMemories(r.ctx)
+	if err != nil {
+		return err
+	}
+	tasks, err := r.ts.List(r.ctx, store.TaskFilter{IncludeClosed: true})
+	if err != nil {
+		return err
+	}
+	rep := replayMemoryRetrieval(tasks, mems)
+	if r.json {
+		return r.writeJSON(rep)
+	}
+	var b strings.Builder
+	renderMemoryReplay(&b, rep)
+	_, err = io.WriteString(r.out, b.String())
+	return err
+}
+
 func (r taskRun) forget(key string) error {
 	if err := r.writable(); err != nil {
 		return err
@@ -1382,10 +1478,16 @@ func (r taskRun) forget(key string) error {
 func init() {
 	registerCommand(registeredCommand{Name: "memory", documented: true, Run: func(env commandEnv, args []string) error {
 		cfg := env.Cfg
-		g, _, pos, err := parseGenericFlags(env.Name, args)
+		g, fs, pos, err := parseGenericFlags(env.Name, args)
 		if err != nil {
 			return err
 		}
-		return memoryCLI(cfg, liveTaskEnv(commandEnv{Cfg: cfg, Stdout: os.Stdout, Stderr: os.Stderr, Getenv: os.Getenv}), pos, *g.jsonFlag) // task_cmd.go
+		since := memoryReportWindow
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "since" {
+				since = *g.sinceFlag
+			}
+		})
+		return memoryCLIWindow(cfg, liveTaskEnv(commandEnv{Cfg: cfg, Stdout: os.Stdout, Stderr: os.Stderr, Getenv: os.Getenv}), pos, *g.jsonFlag, since) // task_cmd.go
 	}})
 }
