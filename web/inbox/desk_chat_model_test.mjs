@@ -293,3 +293,79 @@ test('run alongside is offered only while busy on another task', () => {
   c.applyEvent(m, ev(3, 'turn_end', { turn_id: 'turn-main' }));
   assert.equal(c.offerAlongside(m, 't-b'), false, 'idle again');
 });
+
+// 2026-12-20: pi retried a spend limit three times and the desk showed a red
+// card per attempt, the failed ones still "Working…", under a Working header.
+test('a retried limit is one turn, retrying between attempts and failed at the end', () => {
+  const c = load();
+  const m = c.createModel();
+  const limit = "You've hit your individual spend limit";
+  let seq = 0;
+  const apply = (kind, extra = {}) => c.applyEvent(m, ev(++seq, kind, { turn_id: 'turn-1', input_id: 'web-1', ...extra }));
+  c.applyEvent(m, ev(++seq, 'input_admitted', { input_id: 'web-1', text: 'clean up the docs' }));
+  apply('turn_start');
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    apply('assistant_text_delta', { delta: limit });
+    apply('assistant_message', { text: limit, error: true });
+    apply('turn_retry', { attempt, max_attempts: 3, notice: `Internal error: ${limit}` });
+    const turn = m.byKey.get('turn:turn-1');
+    assert.deepEqual(plain(turn.retry), { attempt, max: 3 });
+    assert.equal(c.entryText(turn), limit, 'the limit once, however many attempts');
+    assert.equal(turn.streaming, true);
+    assert.equal(m.status.busy, true);
+    assert.equal(c.mainRetrying(m), true);
+  }
+  // The last attempt runs, so the turn is working again rather than retrying.
+  apply('assistant_text_delta', { delta: limit });
+  assert.equal(c.mainRetrying(m), false);
+  assert.equal(c.entryText(m.byKey.get('turn:turn-1')), limit);
+  apply('assistant_message', { text: limit, error: true });
+  apply('turn_end');
+  const turn = m.byKey.get('turn:turn-1');
+  assert.equal(turn.streaming, false, 'no Working… on a failed turn');
+  assert.equal(turn.retry, null);
+  assert.equal(turn.error, true);
+  assert.equal(c.entryText(turn), limit);
+  assert.equal(m.status.busy, false, 'the header stops claiming work');
+  assert.deepEqual(plain(c.visibleEntries(m).map((e) => e.key)), ['in:web-1', 'turn:turn-1']);
+});
+
+test('a retry that succeeds leaves the answer, not the error', () => {
+  const c = load();
+  const m = c.createModel();
+  let seq = 0;
+  const apply = (kind, extra = {}) => c.applyEvent(m, ev(++seq, kind, { turn_id: 'turn-1', input_id: 'web-1', ...extra }));
+  apply('turn_start');
+  apply('assistant_message', { text: '529 overloaded', error: true });
+  apply('turn_retry', { attempt: 1, max_attempts: 3, notice: '529 overloaded' });
+  apply('tool_start', { tool_name: 'bash', tool_summary: 'quartermaster show t-a' });
+  assert.equal(c.entryText(m.byKey.get('turn:turn-1')), '', 'tool work clears the failed attempt');
+  apply('tool_end');
+  apply('assistant_message', { text: 'It is working.' });
+  apply('turn_end');
+  const turn = m.byKey.get('turn:turn-1');
+  assert.equal(turn.error, false);
+  assert.equal(c.entryText(turn), 'It is working.');
+  assert.equal(m.status.busy, false);
+});
+
+test('a new turn for the same input settles an attempt an old daemon left streaming', () => {
+  const c = load();
+  const m = c.createModel();
+  // The stored 2026-12-20 shape: a turn per attempt, turn_end only for the last.
+  let seq = 0;
+  for (const turn of ['turn-a', 'turn-b', 'turn-c', 'turn-d']) {
+    c.applyEvent(m, ev(++seq, 'turn_start', { turn_id: turn, input_id: 'web-1' }));
+    if (turn === 'turn-a') c.applyEvent(m, ev(++seq, 'assistant_message', { turn_id: turn, input_id: 'web-1', text: 'Checking the docs.' }));
+    c.applyEvent(m, ev(++seq, 'assistant_message', { turn_id: turn, input_id: 'web-1', text: 'spend limit\nInternal error: spend limit', error: true }));
+  }
+  c.applyEvent(m, ev(++seq, 'turn_end', { turn_id: 'turn-d', input_id: 'web-1' }));
+  assert.deepEqual(plain(m.entries.map((e) => e.key)), ['turn:turn-d'], 'one card for the whole turn');
+  assert.equal(c.entryText(m.entries[0]), 'Checking the docs.\n\nspend limit');
+  assert.equal(m.entries.some((e) => e.streaming), false);
+  assert.equal(m.status.busy, false);
+  // A lane beside the main turn has its own input, so nothing settles it early.
+  c.applyEvent(m, ev(++seq, 'turn_start', { turn_id: 'turn-lane', input_id: 'web-2', lane: 'lane-1' }));
+  c.applyEvent(m, ev(++seq, 'turn_start', { turn_id: 'turn-main', input_id: 'web-3' }));
+  assert.equal(m.byKey.get('turn:turn-lane').streaming, true);
+});

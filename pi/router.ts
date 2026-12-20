@@ -165,6 +165,24 @@ export function providerOf(ref) {
   return i > 0 ? ref.slice(0, i).toLowerCase() : "";
 }
 
+// poolOf is the subscription pool a model spends from, which is what
+// cooldowns and quota readings key on. It isn't always pi's provider: the
+// ACP bridge serves Claude and Muse under one "acp" provider, so keying on
+// the provider would let a Claude spend limit cool Muse down with it (and
+// never match Claude's quota reading at all).
+export function poolOf(ref) {
+  const prov = providerOf(ref);
+  if (!prov) return "";
+  if (prov === "acp") {
+    const id = String(ref).slice(String(ref).indexOf("/") + 1).toLowerCase();
+    if (id.startsWith("claude")) return "claude";
+    if (id.startsWith("muse")) return "meta";
+    return "acp";
+  }
+  if (prov === "anthropic") return "claude";
+  return prov;
+}
+
 function quotaKeyForProvider(p) {
   if (!p) return null;
   if (p === "antigravity") return "antigravity";
@@ -174,7 +192,7 @@ function quotaKeyForProvider(p) {
 }
 
 export function quotaKeyForModel(ref) {
-  return quotaKeyForProvider(providerOf(ref));
+  return quotaKeyForProvider(poolOf(ref));
 }
 
 function sideOf(ref) {
@@ -422,19 +440,59 @@ export function parseResetDurationMs(errorText) {
   return Math.min(Math.round(total), MAX_RESET_DURATION_MS);
 }
 
+// parseResetAtMs extracts an absolute reset moment: Muse's "your weekly
+// limit resets Dec 23, 12am (America/Toronto)", an ISO "resets at
+// 2026-12-21T00:00:00Z", or an epoch "resets_at":1797811200. Without this a
+// limit that names its reset day still cooled down for only 15 minutes, so
+// the router walked back into the same wall all week. A month-day without a
+// year reads in local time (the desktop's zone is the one Claude names) and
+// rolls to next year when it already passed.
+export function parseResetAtMs(errorText, nowMs) {
+  if (typeof errorText !== "string" || errorText === "") return null;
+  const epoch = /"resets?_at"\s*:\s*(\d{10,13})/i.exec(errorText);
+  if (epoch) {
+    const n = Number(epoch[1]);
+    const ms = epoch[1].length > 10 ? n : n * 1000;
+    if (ms > nowMs) return Math.min(ms, nowMs + MAX_RESET_DURATION_MS);
+  }
+  const iso = /\bresets?\s+(?:at\s+)?(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)/i.exec(errorText);
+  if (iso) {
+    const ms = Date.parse(iso[1]);
+    if (Number.isFinite(ms) && ms > nowMs) return Math.min(ms, nowMs + MAX_RESET_DURATION_MS);
+  }
+  const months = { jan:0, feb:1, mar:2, apr:3, may:4, jun:5, jul:6, aug:7, sep:8, oct:9, nov:10, dec:11 };
+  const m = /\bresets?\s+(?:at\s+|on\s+)?(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?(?:,?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?)?/i.exec(errorText);
+  if (!m) return null;
+  let hour = m[4] ? Number(m[4]) : 0;
+  const minute = m[5] ? Number(m[5]) : 0;
+  if (m[6]) {
+    const ap = m[6].toLowerCase();
+    if (ap === "pm" && hour < 12) hour += 12;
+    if (ap === "am" && hour === 12) hour = 0;
+  }
+  const now = new Date(nowMs);
+  let year = m[3] ? Number(m[3]) : now.getFullYear();
+  let ms = new Date(year, months[m[1].toLowerCase()], Number(m[2]), hour, minute).getTime();
+  if (!m[3] && ms <= nowMs) {
+    year += 1;
+    ms = new Date(year, months[m[1].toLowerCase()], Number(m[2]), hour, minute).getTime();
+  }
+  return ms > nowMs ? Math.min(ms, nowMs + MAX_RESET_DURATION_MS) : null;
+}
+
 function normalizeLowQuota(state) {
   const out = {};
   if (state?.low_quota && typeof state.low_quota === "object") {
     for (const [prov, entry] of Object.entries(state.low_quota)) {
       if (entry && typeof entry === "object") {
-        out[prov] = {
+        out[prov === "anthropic" ? "claude" : prov] = {
           tight_resets_at: typeof entry.tight_resets_at === "string" ? entry.tight_resets_at : null,
         };
       }
     }
   } else if (state?.side === "openai") {
     // Backward compatibility with 2-provider router branch state.
-    out.anthropic = {
+    out.claude = {
       tight_resets_at: typeof state.tight_resets_at === "string" ? state.tight_resets_at : null,
     };
   }
@@ -446,7 +504,7 @@ function normalizeCooldowns(state) {
   if (state?.cooldowns && typeof state.cooldowns === "object") {
     for (const [prov, entry] of Object.entries(state.cooldowns)) {
       if (entry && typeof entry === "object" && typeof entry.until === "string") {
-        out[prov] = {
+        out[prov === "anthropic" ? "claude" : prov] = {
           until: entry.until,
           at: typeof entry.at === "string" ? entry.at : entry.until,
           kind: entry.kind === "auth" ? "auth" : "quota",
@@ -522,7 +580,7 @@ function freshReadingForProvider(quota, prov) {
 }
 
 function freshReadingFor(quota, ref) {
-  return freshReadingForProvider(quota, providerOf(ref));
+  return freshReadingForProvider(quota, poolOf(ref));
 }
 
 function buildState(chosen, why, nowMs, quota, lowQuota, cooldowns) {
@@ -571,7 +629,8 @@ export function decideRoute(input) {
   const seat = input.seat === "routine" ? "routine" : "frontier";
   const fullEntries = roleChain(cfg, input.role, seat)
     .map((spec) => parseModelSpec(spec))
-    .filter((e) => e !== null);
+    .filter((e) => e !== null)
+    .map((e) => ({ ...e, provider: poolOf(e.ref) }));
   const usableSet =
     Array.isArray(input.usable) && input.usable.length > 0
       ? new Set(input.usable.map((u) => stripThinkingLevel(u) || u).filter(Boolean))
@@ -678,11 +737,14 @@ export function decideRoute(input) {
     if (!kind) {
       return { model: failedRef, thinkingLevel: entryThinkingFor(failedRef), why: "sticky:retry" };
     }
-    const failedProv = providerOf(failedRef);
+    const failedProv = poolOf(failedRef);
     const failedTh = thresholdsFor(cfg, failedRef);
     const parsedResetMs = parseResetDurationMs(input.failedError);
+    const resetAtMs = kind === "quota" ? parseResetAtMs(input.failedError, nowMs) : null;
     let untilMs;
-    if (parsedResetMs != null) {
+    if (resetAtMs != null) {
+      untilMs = resetAtMs;
+    } else if (parsedResetMs != null) {
       untilMs = nowMs + parsedResetMs;
     } else if (kind === "quota") {
       const r = freshReadingFor(quota, failedRef);

@@ -287,7 +287,8 @@ func findDeskReplyMessage(events []DeskUIEvent, reply DeskReplyTo) (deskReplyMes
 	m := deskReplyMessage{who: deskReplyWhoDesk}
 	found := false
 	var parts []string
-	live := ""
+	live, failed := "", ""
+	retrying := false
 	for _, ev := range events {
 		if ev.TurnID != reply.TurnID {
 			continue
@@ -300,22 +301,45 @@ func findDeskReplyMessage(events []DeskUIEvent, reply DeskReplyTo) (deskReplyMes
 		}
 		switch ev.Kind {
 		case DeskUIEventAssistantTextDelta:
+			if retrying {
+				retrying, failed = false, "" // the next attempt is running
+			}
 			live += ev.Delta
 		case DeskUIEventAssistantMessage:
-			if body := strings.TrimSpace(deskAttachStripToolCallLines(ev.Text)); body != "" {
-				parts = append(parts, body)
+			// A failure is held apart from the parts, as the web model holds
+			// it: pi may retry it away, and a quote says it once either way.
+			retrying = false
+			body := strings.TrimSpace(deskAttachStripToolCallLines(ev.Text))
+			if ev.Error {
+				if body != "" {
+					failed = body
+				}
+			} else {
+				failed = ""
+				if body != "" {
+					parts = append(parts, body)
+				}
 			}
 			live = ""
+		case DeskUIEventTurnRetry:
+			retrying, live = true, ""
+			if failed == "" {
+				failed = strings.TrimSpace(ev.Notice)
+			}
 		case DeskUIEventTurnEnd:
+			retrying = false
 			// A settled turn keeps unfinished text only when it has no
 			// finished message.
-			if len(parts) > 0 {
+			if len(parts) > 0 || failed != "" {
 				live = ""
 			}
 		}
 	}
 	if tail := strings.TrimSpace(deskAttachStripToolCallLines(live)); tail != "" {
 		parts = append(parts, tail)
+	}
+	if failed != "" {
+		parts = append(parts, failed)
 	}
 	m.text = strings.Join(parts, "\n\n")
 	return m, found

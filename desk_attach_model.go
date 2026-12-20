@@ -88,6 +88,12 @@ type deskAttachItem struct {
 	Streaming bool
 	Segments  []deskAttachSegment
 	toolsByID map[string]int
+	// A turn pi is retrying: the failed attempt's error, held out of the
+	// segments until the turn settles or the next attempt replaces it.
+	Retrying     bool
+	RetryAttempt int
+	RetryMax     int
+	RetryError   string
 
 	// Handoff card fields (strictly render-only).
 	Refs        []DeskHandoffRef
@@ -691,6 +697,14 @@ func (m *deskAttachModel) ensureTurnItem(turnID string, ev DeskUIEvent) *deskAtt
 
 func closeTurnOpenSegments(turn *deskAttachItem, markToolsStopped bool) {
 	turn.Streaming = false
+	if turn.Retrying {
+		// Settled while a retry was pending: the error is the outcome.
+		turn.Retrying = false
+		if turn.RetryError != "" {
+			turn.Segments = append(turn.Segments, deskAttachSegment{Kind: deskAttachSegText, Text: turn.RetryError, Error: true})
+			turn.RetryError = ""
+		}
+	}
 	for i := range turn.Segments {
 		seg := &turn.Segments[i]
 		switch seg.Kind {
@@ -972,19 +986,40 @@ func (m *deskAttachModel) applyEvent(ev DeskUIEvent, fromSnapshot bool) {
 
 	case DeskUIEventAssistantThinkingDelta:
 		turn := m.ensureTurnItem(ev.TurnID, ev)
+		turn.Retrying, turn.RetryError = false, ""
 		appendTurnThinkingDelta(turn, ev.Delta, ev.Truncated)
 
 	case DeskUIEventAssistantTextDelta:
 		turn := m.ensureTurnItem(ev.TurnID, ev)
+		turn.Retrying, turn.RetryError = false, ""
 		appendTurnTextDelta(turn, ev.Delta, ev.Truncated)
 
 	case DeskUIEventAssistantMessage:
 		turn := m.ensureTurnItem(ev.TurnID, ev)
+		turn.Retrying, turn.RetryError = false, ""
 		finalizeTurnAssistantMessage(turn, ev)
 
 	case DeskUIEventToolStart, DeskUIEventToolUpdate, DeskUIEventToolEnd:
 		turn := m.ensureTurnItem(ev.TurnID, ev)
+		turn.Retrying, turn.RetryError = false, ""
 		applyTurnToolEvent(turn, ev)
+
+	case DeskUIEventTurnRetry:
+		turn := m.ensureTurnItem(ev.TurnID, ev)
+		turn.Streaming = true
+		turn.Retrying, turn.RetryAttempt, turn.RetryMax = true, ev.Attempt, ev.MaxAttempts
+		turn.RetryError = ev.Notice
+		// The failed attempt's error leaves the segments, so four attempts
+		// at one limit don't stack up as four errors in the turn.
+		if n := len(turn.Segments); n > 0 && turn.Segments[n-1].Kind == deskAttachSegText && turn.Segments[n-1].Error {
+			turn.RetryError = turn.Segments[n-1].Text
+			turn.Segments = turn.Segments[:n-1]
+		}
+		closeStreamingNonToolSegments(turn)
+		if !fromSnapshot && ev.Lane == "" {
+			m.busy = true
+			m.phase = deskDaemonPhaseBusy
+		}
 
 	case DeskUIEventTurnEnd:
 		if !fromSnapshot && ev.Lane == "" {

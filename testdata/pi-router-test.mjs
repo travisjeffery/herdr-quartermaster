@@ -16,7 +16,9 @@ const {
   isValidThinkingLevel,
   parseModelSpec,
   parseQuotaSnapshot,
+  parseResetAtMs,
   parseResetDurationMs,
+  poolOf,
   parseRouterConfig,
   quotaFailure,
   quotaKeyForModel,
@@ -222,8 +224,8 @@ const r2 = route({
   state: r1.state,
 });
 check("retry 2: claude 429 steps to openai", r2.model, OPENAI);
-check("retry 2: preserves agy cooldown and adds anthropic cooldown", Object.keys(r2.state?.cooldowns || {}).sort(), ["anthropic", "antigravity"]);
-check("retry 2: anthropic default cooldown 15m", r2.state?.cooldowns?.anthropic?.until, new Date(now + DEFAULT_QUOTA_COOLDOWN_MS).toISOString());
+check("retry 2: preserves agy cooldown and adds anthropic cooldown", Object.keys(r2.state?.cooldowns || {}).sort(), ["antigravity", "claude"]);
+check("retry 2: anthropic default cooldown 15m", r2.state?.cooldowns?.claude?.until, new Date(now + DEFAULT_QUOTA_COOLDOWN_MS).toISOString());
 
 // Retry 3: OpenAI fails with expired auth token -> all 3 cooled down.
 const r3 = route({
@@ -760,5 +762,39 @@ try {
 } finally {
   rmSync(tmpDir, { recursive: true, force: true });
 }
+
+
+// The ACP bridge serves Claude and Muse under one provider; cooldowns key
+// on the subscription pool, so a Claude spend limit doesn't take Muse with
+// it, and Claude matches its own quota reading.
+check("poolOf acp claude", poolOf("acp/claude-sub/opus"), "claude");
+check("poolOf acp muse", poolOf("acp/muse"), "meta");
+check("poolOf anthropic", poolOf(CLAUDE_W), "claude");
+check("poolOf antigravity", poolOf(AGY), "antigravity");
+check("quota key for acp claude", quotaKeyForModel("acp/claude-sub/opus"), "claude");
+{
+  const acpCfg = parseRouterConfig(JSON.stringify({
+    worker_models: ["acp/claude-sub/opus", "acp/muse", OPENAI],
+    coordinator_models: ["acp/claude-sub/opus", "acp/muse", OPENAI],
+  }));
+  const r = decideRoute({ ...base, config: acpCfg, role: "coordinator", quota: quota(null, null, null),
+    reason: "retry", failed: "acp/claude-sub/opus",
+    failedError: "You've hit your individual spend limit \u00b7 your weekly limit resets Dec 23, 12am (America/Toronto)" });
+  check("claude spend limit fails over to muse, not past it", r.model, "acp/muse");
+  check("cooldown keys on claude pool", Object.keys(r.state.cooldowns), ["claude"]);
+  const until = Date.parse(r.state.cooldowns.claude.until);
+  check("cooldown runs to the named reset, not 15 minutes", until > now + 24 * 3600_000, true);
+  // A fresh Claude reading at the wall steps past ACP Claude before it fails.
+  const low = decideRoute({ ...base, config: acpCfg, role: "coordinator", quota: quota(null, 0, 97) });
+  check("fresh claude quota gates acp claude", low.model, "acp/muse");
+}
+// Absolute reset moments the providers actually send.
+check("parseResetAtMs iso", parseResetAtMs("Subscription quota exhausted. Your usage window resets at 2026-12-21T00:00:00Z.", now), Date.parse("2026-12-21T00:00:00Z"));
+check("parseResetAtMs epoch", parseResetAtMs('{"resets_at":1797811200}', now), 1797811200000);
+check("parseResetAtMs month day", parseResetAtMs("your weekly limit resets Dec 23, 12am (America/Toronto)", Date.parse("2026-12-20T13:47:00Z")),
+  new Date(2026, 11, 23, 0, 0).getTime());
+check("parseResetAtMs rolls year", parseResetAtMs("resets Jan 5, 12am", Date.parse("2026-12-20T13:47:00Z")),
+  new Date(2027, 0, 5, 0, 0).getTime());
+check("parseResetAtMs none", parseResetAtMs("429 Too Many Requests", now), null);
 
 console.log("pi-router: " + passed + " passed");

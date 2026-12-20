@@ -142,6 +142,39 @@ func runFakeDeskDaemonPi() int {
 			})
 			os.Exit(9)
 		}
+		if strings.Contains(msg, "SPEND-LIMIT-RETRIES") {
+			// The shape of 2026-12-20: pi retried a spend limit three times,
+			// starting the agent again per attempt and settling only at the
+			// end, with the limit in both the content and the error message.
+			limit := "You've hit your individual spend limit · run /usage-credits to raise it"
+			for attempt := 0; attempt <= 3; attempt++ {
+				if attempt > 0 {
+					emit(map[string]any{"type": "agent_start"})
+				}
+				emit(map[string]any{
+					"type":                  "message_update",
+					"assistantMessageEvent": map[string]any{"type": "text_delta", "delta": limit},
+				})
+				emit(map[string]any{
+					"type": "message_end",
+					"message": map[string]any{
+						"role": "assistant", "provider": "fake-provider", "model": "fake-model",
+						"stopReason": "error", "errorMessage": "Internal error: " + limit,
+						"content": []map[string]string{{"type": "text", "text": limit}},
+					},
+				})
+				emit(map[string]any{"type": "agent_end"})
+				if attempt < 3 {
+					emit(map[string]any{"type": "auto_retry_start", "attempt": attempt + 1, "maxAttempts": 3, "delayMs": 2000, "errorMessage": "Internal error: " + limit})
+				}
+			}
+			emit(map[string]any{"type": "auto_retry_end", "attempt": 3, "success": false, "finalError": "Internal error: " + limit})
+			mu.Lock()
+			streaming = false
+			mu.Unlock()
+			emit(map[string]any{"type": "agent_settled", "aborted": false})
+			return
+		}
 		if strings.Contains(msg, "HOLD") {
 			holdFile := os.Getenv("QM_DESK_FAKE_PI_HOLD")
 			for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {

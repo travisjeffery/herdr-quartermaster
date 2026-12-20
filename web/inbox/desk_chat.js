@@ -176,12 +176,15 @@
   }
 
   function buildDesk(e, body) {
-    const item = h('div', `msg desk${e.error ? ' error' : ''}`);
+    // An error pi is retrying is not a failed turn yet, so it isn't red.
+    const item = h('div', `msg desk${e.error && !e.retry ? ' error' : ''}`);
     if (e.lane) item.append(laneBadge(e.lane));
     const b = h('div', 'msg-body md');
     if (body) { if (md?.renderMarkdown) md.renderMarkdown(document, b, body, resolver?.markdownOptions?.() || null); else b.textContent = body; }
     item.append(b);
-    if (e.streaming) item.append(h('div', 'msg-working', e.tool ? `Working: ${e.tool}` : e.thinking ? 'Thinking…' : 'Working…'));
+    if (e.streaming) item.append(h('div', 'msg-working', e.retry
+      ? `Retrying…${e.retry.attempt ? ` (retry ${e.retry.attempt}${e.retry.max ? ` of ${e.retry.max}` : ''})` : ''}`
+      : e.tool ? `Working: ${e.tool}` : e.thinking ? 'Thinking…' : 'Working…'));
     else item.append(h('div', 'msg-meta', [clock(e.at), e.coded ? 'no model call' : ''].filter(Boolean).join(' · ')));
     if (replyable(e)) item.append(replyButton(e));
     return item;
@@ -215,7 +218,7 @@
         want.push(keep(e.key, JSON.stringify(['u', e.text, e.attachments, e.state, e.at, e.origin, e.reply, e.lane]), () => buildUser(e), used));
       } else if (e.role === 'desk') {
         const body = C.entryText(e);
-        want.push(keep(e.key, JSON.stringify(['d', body, !!e.streaming, e.tool || '', !!e.thinking, !!e.error, e.at, e.lane]), () => buildDesk(e, body), used));
+        want.push(keep(e.key, JSON.stringify(['d', body, !!e.streaming, e.tool || '', !!e.thinking, !!e.error, e.retry || null, e.at, e.lane]), () => buildDesk(e, body), used));
       } else {
         want.push(keep(e.key, JSON.stringify(['s', e.text, !!e.error]), () => h('div', `msg system${e.error ? ' error' : ''}`, e.text), used));
       }
@@ -266,7 +269,7 @@
   function renderStatus() {
     const s = model.status;
     const lanes = C.lanesRunning(model);
-    const label = locked ? 'Locked' : !s.alive ? 'Offline' : s.phase === 'rotating' ? 'Starting new context…' : s.busy ? 'Working' : 'Ready';
+    const label = locked ? 'Locked' : !s.alive ? 'Offline' : s.phase === 'rotating' ? 'Starting new context…' : s.busy ? (C.mainRetrying(model) ? 'Retrying' : 'Working') : 'Ready';
     statusEl.textContent = lanes && s.alive && !locked ? `${label} · ${lanes} parallel` : label;
     statusEl.className = `chat-status ${locked || !s.alive ? 'off' : s.busy || lanes ? 'busy' : 'on'}`;
     const empty = !input.value.trim() && !attachments.length;
@@ -443,7 +446,7 @@
     }
   }
 
-  const KINDS = ['input_admitted', 'input_state', 'turn_start', 'assistant_text_delta', 'assistant_thinking_delta', 'assistant_message', 'tool_start', 'tool_update', 'tool_end', 'turn_end', 'handoff_refs', 'desk_ack', 'session_rotated', 'daemon_notice'];
+  const KINDS = ['input_admitted', 'input_state', 'turn_start', 'assistant_text_delta', 'assistant_thinking_delta', 'assistant_message', 'tool_start', 'tool_update', 'tool_end', 'turn_retry', 'turn_end', 'handoff_refs', 'desk_ack', 'session_rotated', 'daemon_notice'];
   let renderQueued = false;
   const queueRender = () => { if (renderQueued) return; renderQueued = true; window.requestAnimationFrame(() => { renderQueued = false; render(); }); };
 

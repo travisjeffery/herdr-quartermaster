@@ -60,6 +60,7 @@ const (
 	DeskUIEventToolUpdate             = "tool_update"
 	DeskUIEventToolEnd                = "tool_end"
 	DeskUIEventTurnEnd                = "turn_end"
+	DeskUIEventTurnRetry              = "turn_retry"
 	DeskUIEventHandoffRefs            = "handoff_refs"
 	DeskUIEventDeskAck                = "desk_ack"
 	DeskUIEventSessionRotated         = "session_rotated"
@@ -224,6 +225,10 @@ type DeskUIEvent struct {
 	// Lane names the parallel lane an event belongs to; empty is the main
 	// lane.
 	Lane string `json:"lane,omitempty"`
+	// Attempt and MaxAttempts say which of pi's automatic retries a
+	// turn_retry is waiting on; its Notice is the error being retried.
+	Attempt     int `json:"attempt,omitempty"`
+	MaxAttempts int `json:"max_attempts,omitempty"`
 }
 
 // FormatDeskUICursor encodes a (stream_id, seq) cursor for SSE Last-Event-ID
