@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -146,10 +147,13 @@ func rpcID() string {
 // Each record is a backend reservation, including when stopped. Dispatching
 // the same task through Herdr must not open a second writer to its worktree.
 type rpcWorker struct {
-	Task     string       `json:"bead"` // compat: phase B (#434)
-	Cwd      string       `json:"cwd"`
-	Branch   string       `json:"branch"`
-	Args     []string     `json:"args"`
+	Task   string   `json:"bead"` // compat: phase B (#434)
+	Cwd    string   `json:"cwd"`
+	Branch string   `json:"branch"`
+	Args   []string `json:"args"`
+	// Role is the worker's role, which its pi learns as QUARTERMASTER_ROLE
+	// (as a pane worker does) for the router's seat; "" is an implementer.
+	Role     string       `json:"role,omitempty"`
 	Adoption *rpcAdoption `json:"adoption,omitempty"`
 	Handoff  *rpcHandoff  `json:"handoff,omitempty"`
 	Fork     *rpcFork     `json:"fork,omitempty"`
@@ -667,6 +671,9 @@ func rpcServe(cfg Config, id string) error {
 	cmd := exec.Command("pi", args...)
 	cmd.Dir = w.Cwd
 	cmd.Env = rpcWorkerEnv(cfg, id)
+	if w.Role != "" && w.Role != roleImplementer && !slices.ContainsFunc(cmd.Env, func(kv string) bool { return strings.HasPrefix(kv, "QUARTERMASTER_ROLE=") }) {
+		cmd.Env = append(cmd.Env, "QUARTERMASTER_ROLE="+w.Role)
+	}
 	if w.Adoption != nil || w.Handoff != nil || w.Fork != nil {
 		cmd.Env = append(cmd.Env, "QUARTERMASTER_RPC_PARK_FILE="+rpcParkPath(id))
 	}

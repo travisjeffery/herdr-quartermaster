@@ -134,21 +134,24 @@ type deskTaskDetailSnapshot struct {
 }
 
 type deskTaskDetail struct {
-	ID                 string         `json:"id"`
-	Title              string         `json:"title"`
-	Status             string         `json:"status"`
-	Priority           int            `json:"priority"`
-	Type               string         `json:"issue_type,omitempty"`
-	Assignee           string         `json:"assignee,omitempty"`
-	Labels             []string       `json:"labels,omitempty"`
-	Repo               string         `json:"repo,omitempty"`
-	Parent             string         `json:"parent,omitempty"`
-	CreatedAt          time.Time      `json:"created_at,omitzero"`
-	UpdatedAt          time.Time      `json:"updated_at,omitzero"`
-	ClosedAt           time.Time      `json:"closed_at,omitzero"`
-	CloseReason        string         `json:"close_reason,omitempty"`
-	Age                string         `json:"age,omitempty"`
-	OpenAge            string         `json:"open_age,omitempty"`
+	ID          string    `json:"id"`
+	Title       string    `json:"title"`
+	Status      string    `json:"status"`
+	Priority    int       `json:"priority"`
+	Type        string    `json:"issue_type,omitempty"`
+	Assignee    string    `json:"assignee,omitempty"`
+	Labels      []string  `json:"labels,omitempty"`
+	Repo        string    `json:"repo,omitempty"`
+	Parent      string    `json:"parent,omitempty"`
+	CreatedAt   time.Time `json:"created_at,omitzero"`
+	UpdatedAt   time.Time `json:"updated_at,omitzero"`
+	ClosedAt    time.Time `json:"closed_at,omitzero"`
+	CloseReason string    `json:"close_reason,omitempty"`
+	Age         string    `json:"age,omitempty"`
+	OpenAge     string    `json:"open_age,omitempty"`
+	// Aging is how long the task has gone untouched, in words, and when it
+	// expires if it is on notice (backlog.go).
+	Aging              string         `json:"aging,omitempty"`
 	Description        string         `json:"description,omitempty"`
 	Design             string         `json:"design,omitempty"`
 	AcceptanceCriteria string         `json:"acceptance_criteria,omitempty"`
@@ -1144,6 +1147,7 @@ func (s *tapServer) buildTaskDetailSnapshot(ctx context.Context, ident tapIdenti
 			CloseReason:        redactDeskFullText(strings.TrimSpace(b.CloseReason)),
 			Age:                ages.Waiting,
 			OpenAge:            ages.Open,
+			Aging:              taskAging(b, loadBacklogNotices(), now),
 			Description:        redactDeskFullText(strings.TrimSpace(b.Description)),
 			Design:             redactDeskFullText(strings.TrimSpace(rec.Design)),
 			AcceptanceCriteria: redactDeskFullText(strings.TrimSpace(rec.AcceptanceCriteria)),
@@ -1792,6 +1796,7 @@ var tapTaskDetailTmpl = template.Must(template.New("task-detail").Funcs(tapTaskD
       {{if not .Task.CreatedAt.IsZero}}<span><strong>Created:</strong> <time datetime="{{.Task.CreatedAt.UTC.Format "2006-01-02T15:04:05Z"}}">{{fmtStamp .Task.CreatedAt}}</time></span>{{end}}
       {{if not .Task.UpdatedAt.IsZero}}<span><strong>Updated:</strong> <time datetime="{{.Task.UpdatedAt.UTC.Format "2006-01-02T15:04:05Z"}}">{{fmtStamp .Task.UpdatedAt}}</time></span>{{end}}
       {{if not .Task.ClosedAt.IsZero}}<span><strong>Closed:</strong> <time datetime="{{.Task.ClosedAt.UTC.Format "2006-01-02T15:04:05Z"}}">{{fmtStamp .Task.ClosedAt}}</time></span>{{end}}
+      {{if .Task.Aging}}<span><strong>Age:</strong> {{.Task.Aging}}</span>{{end}}
     </div>
 
     {{if gt (len .Task.Labels) 0}}

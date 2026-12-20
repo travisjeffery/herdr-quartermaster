@@ -680,3 +680,68 @@ func TestTOMLTextRefusesWhatItCannotRead(t *testing.T) {
 		}
 	}
 }
+
+// A schedule or intake rule can name a repo with a repo: label instead of
+// the repo field or repos list. Retirement reads those too, and it still
+// works when every intake rule goes, which leaves no rules key in the text.
+func TestProfileRetireReadsRepoLabelsAndRemovesTheLastRule(t *testing.T) {
+	body := `repo = "~/src/work-main"
+tasks_dir = "/tmp/qm-retire-test-tasks"
+
+[repos]
+own-a = "~/src/own-a"
+work-b = "~/src/work-b"
+
+[profiles.own]
+repos = ["own-a"]
+text = "Finish it."
+
+[profiles.work]
+repos = ["work-main", "work-b"]
+text = "Work."
+
+[schedules.labeled-kept]
+cron = "0 9 * * *"
+title = "Kept, by label"
+labels = ["repo:own-a"]
+
+[schedules.labeled-retired]
+cron = "0 10 * * *"
+title = "Retired, by label"
+labels = ["repo:work-b"]
+
+[intake]
+enabled = true
+
+[[intake.rules]]
+name = "by-label"
+labels = ["repo:work-b"]
+
+[[intake.rules]]
+name = "adds-the-label"
+labels = ["next"]
+add_labels = ["repo:work-b"]
+`
+	path, cfg := writeRetireFixture(t, body)
+	store := &fakeRetireStore{}
+	plan, err := retireProfile(cfg, path, retireOptions{name: "work", apply: true, defaultRepo: "own-a"}, store.env(), &bytes.Buffer{})
+	if err != nil {
+		t.Fatalf("retire: %v (plan %+v)", err, plan)
+	}
+	if len(plan.Schedules) != 1 || plan.Schedules[0].Name != "labeled-retired" || plan.Schedules[0].ViaDefault {
+		t.Fatalf("schedules = %+v, want only the one whose label names a retired repo", plan.Schedules)
+	}
+	if len(plan.IntakeRules) != 2 {
+		t.Fatalf("intake rules = %+v, want both removed", plan.IntakeRules)
+	}
+	after, err := readConfigFile(path)
+	if err != nil {
+		t.Fatalf("the retired config doesn't load: %v", err)
+	}
+	if _, ok := after.Schedules["labeled-kept"]; !ok || len(after.Schedules) != 1 {
+		t.Errorf("schedules after = %v, want the kept repo's schedule alone", after.Schedules)
+	}
+	if len(after.Intake.Rules) != 0 {
+		t.Errorf("intake rules after = %+v", after.Intake.Rules)
+	}
+}

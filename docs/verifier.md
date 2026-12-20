@@ -1,13 +1,12 @@
 # Read-only live verification (`[verifier]`)
 
-`quartermaster close` runs an independent read-only verifier before closing
-tasks that have post-merge rollout steps (`rolling-out` or Actions runs noted)
-or no authored PR.
-
-The verifier runs only for strict-gated tasks: with the default `[gates] mode
-= "fast"`, a close skips it unless the task is labelled `gate:strict` or
-`[gates] mode = "strict"` is set (see
-[Gate mode](configuration.md#gate-mode)).
+`quartermaster close` runs an independent read-only verifier before every
+close that the operator does not make themselves. The verifier works in a
+fresh context: it gets the task, its `## Acceptance` criteria and pointers to
+evidence (PR and Actions run URLs, `RAN:` results), never the worker's notes
+or close reason. A criterion passes only on evidence the verifier observed
+itself ([Observed evidence](#observed-evidence)); the design is in
+[docs/design/verification.md](design/verification.md).
 
 By default, the verifier runs in **strict** mode (`mode = "strict"`): it checks
 local repository files, `git`, `gh`, read-only `quartermaster task`
@@ -41,9 +40,9 @@ fail spends a round toward `max_rounds`.
 
 | Outcome | Meaning | What `quartermaster close` does |
 |---|---|---|
-| **pass** | Every criterion was confirmed from live evidence. | Records the pass and closes. A pass in the last hour is reused by a retried close. |
+| **pass** | Every criterion was confirmed from evidence the verifier observed itself. | Records the pass and closes. A pass in the last hour is reused by a retried close. |
 | **fail** | At least one criterion failed on live evidence (or the output was malformed). A fail that also has policy-blocked criteria is still a fail. | Records a failed round and returns the findings to the worker; `max_rounds` fails in a row set `needs_me`. |
-| **unverifiable** | Every non-passing criterion is `policy_blocked`: the verifier could not check it, and nothing failed. | Spends no round. Tries the next `fallback` backend; with none left, escalates to the operator at once, or with `on_unverifiable = "coordinator"` hands the close to the coordinator (below). |
+| **unverifiable** | Every non-passing criterion is `policy_blocked`: the verifier could not check it, or passed it only on a report or an inference ([Observed evidence](#observed-evidence)), and nothing failed. | Spends no round. Tries the next `fallback` backend; with none left, escalates to the operator at once, or with `on_unverifiable = "coordinator"` hands the close to the coordinator (below). |
 | **infra** | The verifier produced no verdict: it could not be launched, its provider failed (for example 429 or quota), or it timed out. | Spends no round. Tries the next `fallback` backend; with none left, journals the failure and leaves the task as it was (below). |
 
 ### Fallback chain (`fallback`)
@@ -586,12 +585,93 @@ When running `backend = "agy"` in headless `--sandbox` mode (especially with
 
 ---
 
+## Observed evidence
+
+For every criterion the verifier reports what it is about and where its
+evidence came from:
+
+- `"kind"`: `"live"` for the current state of something running or held by
+  another system (a process, an installed binary, a deployment, a cloud or
+  cluster resource, an endpoint, a PR, CI run or issue on the forge, a
+  record in the task store, an external tracker); `"file"` for the contents
+  of files it can read.
+- `"source"`: `"observed"` when it saw the thing itself, in its system of
+  record, during this run (read the file at its real path, including
+  `/proc` and an installed binary, ran a read-only command, fetched the
+  page); `"reported"` when it saw someone's account of it (a worker's
+  transcript or `rpc/<task>/events.jsonl`, a capture or report of command
+  output, a note, a PR description, a test log the worker produced);
+  `"inferred"` when it reasoned about running state from code or
+  configuration.
+
+A criterion passes only on observed evidence. Quartermaster enforces it
+after the coverage checks: a passing criterion whose `source` is
+`reported` or `inferred` (or anything other than `observed`) counts as
+`policy_blocked`, with `blocked_by` set to `not observed (reported
+evidence)` or `not observed (inferred evidence)`, and a pass with one
+becomes a fail. Policy-blocked rather than failed, because the work may be
+fine and the worker can't fix what the verifier couldn't see: the run is
+unverifiable when nothing else failed, so the next `fallback` backend runs,
+and if none can observe it the coordinator (with `on_unverifiable =
+"coordinator"`) or the operator checks it. No round is spent.
+
+A criterion without a `source` (a custom `command`, or a model that left it
+out) is judged as before. What counts as observed for each kind of task is
+in [docs/design/verification.md](design/verification.md#what-counts-as-observed-by-kind-of-task).
+
+### What close prints
+
+`quartermaster close` prints one line per criterion, tagged `[live]` or
+`[file]` by what it was about, so a person sees what was checked and what
+came back:
+
+```
+backend-ab12: verifier passed (claude):
+  ✓ [live] run green — gh run view 123: conclusion success
+  [verifier backend claude after fallback: pi unverifiable (not observed (reported evidence))]
+```
+
+Passing evidence is shortened there; failing evidence is printed whole. The
+`VERIFY:` note and the journal record keep the full verdict.
+`quartermaster close <task> --reason "..." --json` prints the progress lines
+on stderr and one JSON document on stdout, whether or not the close went
+through (the exit status still says which):
+
+```json
+{
+  "task": "backend-ab12",
+  "by": "worker",
+  "closed": true,
+  "verifier": {
+    "outcome": "pass",
+    "backend": "claude",
+    "criteria": [{"criterion": "run green", "kind": "live", "source": "observed", "pass": true, "evidence": "gh run view 123: conclusion success"}],
+    "attempts": [
+      {"backend": "pi", "outcome": "unverifiable", "reason": "pi unverifiable (not observed (reported evidence))"},
+      {"backend": "claude", "outcome": "pass"}
+    ]
+  }
+}
+```
+
+`verifier.outcome` is `pass`, `fail`, `unverifiable` or `infra` for a run,
+`reused` for a pass recorded within the hour, `refused` when an earlier
+unverifiable run still holds the task, `rejected` when a candidate pass
+failed the coverage checks, and `skipped` when the operator closed it. A
+fail carries `round` and `max_rounds`; an escalation carries
+`escalated_to` (the operator, or `coordinator` for an attested-close
+hand-off); `not_observed` counts the passing criteria counted as
+policy-blocked under the rule above. `quartermaster verifier dry-run` prints
+the same per-criterion lines.
+
+---
+
 ## Policy-blocked vs evidence-failure diagnostics
 
 Verifiers report structured per-criterion status in the terminal `VERDICT` JSON:
 
 ```json
-VERDICT {"verdict":"fail","derived":false,"criteria":[{"criterion":"Live endpoint returns 200","pass":false,"status":"policy_blocked","blocked_by":"command(curl)","evidence":"blocked by verifier policy"}]}
+VERDICT {"verdict":"fail","derived":false,"criteria":[{"criterion":"Live endpoint returns 200","kind":"live","source":"observed","pass":false,"status":"policy_blocked","blocked_by":"command(curl)","evidence":"blocked by verifier policy"}]}
 ```
 
 - `"status": "pass"` (`"pass": true`): confirmed from live evidence.

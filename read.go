@@ -128,6 +128,12 @@ func nonEmptyDeps(deps []Dependency) []Dependency {
 }
 
 func formatTaskShow(b Task) string {
+	return formatTaskShowAt(b, loadBacklogNotices(), time.Now())
+}
+
+// formatTaskShowAt is formatTaskShow with the backlog's notices and the
+// time its age is read at.
+func formatTaskShowAt(b Task, notices map[string]BacklogNotice, now time.Time) string {
 	var s strings.Builder
 	head := []string{b.ID, b.Status, fmt.Sprintf("P%d", b.Priority)}
 	if b.Type != "" {
@@ -158,6 +164,9 @@ func formatTaskShow(b Task) string {
 	}
 	if len(when) > 0 {
 		fmt.Fprintf(&s, "%s\n", strings.Join(when, " · "))
+	}
+	if aging := taskAging(b, notices, now); aging != "" {
+		fmt.Fprintf(&s, "%s\n", aging)
 	}
 	if r := strings.TrimSpace(b.CloseReason); r != "" {
 		fmt.Fprintf(&s, "\nClose reason:\n%s\n", r)

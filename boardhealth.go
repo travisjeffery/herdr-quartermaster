@@ -70,6 +70,10 @@ type routerHealth struct {
 	Applicable bool
 	Stale      bool // no snapshot, an old snapshot, or a stale chain reading
 	Exhausted  bool // every fresh chain reading is at or under its threshold
+	Low        bool // some fresh chain reading is at or under its threshold
+	// OverBudget: some provider runs out before its window resets at this
+	// pace, or is out until it does (quota_budget.go).
+	OverBudget bool
 	Warnings   []string
 }
 
@@ -140,6 +144,10 @@ func (h boardHealth) stripLines() (main, detail string) {
 			parts = append(parts, "router exhausted")
 		case h.Router.Stale:
 			parts = append(parts, "router stale")
+		case h.Router.Low:
+			parts = append(parts, "router low")
+		case h.Router.OverBudget:
+			parts = append(parts, "router over budget")
 		case len(h.Router.Warnings) > 0:
 			parts = append(parts, "router low")
 		default:
@@ -353,6 +361,17 @@ func buildRouterHealth(in boardHealthInputs, now time.Time) routerHealth {
 	// Exhausted means the router has nowhere healthy to go: every fresh
 	// reading on the coordinator chain is at or under its threshold.
 	r.Exhausted = fresh > 0 && low == fresh
+	r.Low = low > 0
+	// The budget, for every provider read fresh: one running out before its
+	// window resets is worth saying while there is still time to act.
+	maxAge := time.Duration(in.router.QuotaMaxAgeSecs) * time.Second
+	if maxAge <= 0 {
+		maxAge = quotaMaxAge
+	}
+	if ws := quotaBudgetWarnings(quotaBudgets(in.quota, maxAge, now, time.Local), now, time.Local); len(ws) > 0 {
+		r.OverBudget = true
+		r.Warnings = append(r.Warnings, ws...)
+	}
 	return r
 }
 

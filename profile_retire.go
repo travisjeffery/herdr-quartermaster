@@ -315,9 +315,26 @@ func askRetireTasks(ask func(string) (string, error), n int) (string, error) {
 }
 
 func actOnRetiredTasks(plan *retirePlan, env retireEnv, warn io.Writer) error {
+	if plan.TasksAction == retireTasksLeave || len(plan.Tasks) == 0 {
+		return nil
+	}
+	// The prompt may have stood a while, and a task closed since the plan was
+	// made must not be held back open.
+	now, err := env.listTasks()
+	if err != nil {
+		return fmt.Errorf("the config is retired, but the open tasks could not be read again, so none was changed: %w", err)
+	}
+	still := map[string]bool{}
+	for _, t := range now {
+		still[t.ID] = t.Status != StatusClosed
+	}
 	var failed []string
 	for i := range plan.Tasks {
 		t := &plan.Tasks[i]
+		if !still[t.ID] {
+			t.Done = "already closed"
+			continue
+		}
 		task := Task{ID: t.ID, Title: t.Title, Status: t.Status}
 		why := fmt.Sprintf("repo %s was retired with profile %s", t.Repo, plan.Profile)
 		var err error
@@ -427,10 +444,15 @@ func planRetireDefault(cfg Config, src string, opts retireOptions, retired map[s
 }
 
 // planRetireSchedules takes the schedules that run in a retired repo,
-// counting one that names no repo as the default repo's.
+// counting one that names no repo as the default repo's. A schedule names
+// its repo with repo = or with a repo: label, and requiredRepo reads both:
+// taking only the field would remove a schedule whose label names a kept
+// repo whenever the default is retired, and keep one whose label names a
+// retired repo, which the edited config would then refuse to load.
 func planRetireSchedules(cfg Config, retired map[string]bool, plan *retirePlan, edit *tomlEdit) {
 	for _, name := range slices.Sorted(maps.Keys(cfg.Schedules)) {
-		s := retireSchedule{Name: name, Repo: cfg.Schedules[name].Repo}
+		repo, _ := cfg.Schedules[name].requiredRepo()
+		s := retireSchedule{Name: name, Repo: repo}
 		if s.Repo == "" {
 			s.Repo, s.ViaDefault = cfg.defaultRepoKey(), true
 		}
@@ -442,14 +464,26 @@ func planRetireSchedules(cfg Config, retired map[string]bool, plan *retirePlan, 
 }
 
 // planRetireIntake removes intake rules that select only retired repos and
-// trims retired repos from the rest.
+// trims retired repos from the rest. A rule can also name a repo with a
+// repo: label it requires or adds, and such a rule goes whole: left behind,
+// it would still match a task carrying the retired label (or put that label
+// on one) and dispatch it into the default repo, since a repo: label naming
+// nothing configured falls back there.
 func planRetireIntake(cfg Config, retired map[string]bool, plan *retirePlan, edit *tomlEdit) {
 	for i, r := range cfg.Intake.Rules {
+		elem := []string{"intake", "rules", fmt.Sprintf("#%d", i)}
+		if slices.ContainsFunc(append(slices.Clone(r.Labels), r.AddLabels...), func(l string) bool {
+			k, ok := strings.CutPrefix(l, repoLabel)
+			return ok && retired[k]
+		}) {
+			plan.IntakeRules = append(plan.IntakeRules, retireIntakeRule{Name: r.Name, Removed: true})
+			edit.remove = append(edit.remove, elem)
+			continue
+		}
 		keeps := slices.DeleteFunc(slices.Clone(r.Repos), func(k string) bool { return retired[k] })
 		if len(keeps) == len(r.Repos) {
 			continue
 		}
-		elem := []string{"intake", "rules", fmt.Sprintf("#%d", i)}
 		if len(keeps) == 0 {
 			// Dropping only its repos would widen the rule to every repo.
 			plan.IntakeRules = append(plan.IntakeRules, retireIntakeRule{Name: r.Name, Removed: true})

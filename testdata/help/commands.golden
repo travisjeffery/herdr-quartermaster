@@ -47,7 +47,7 @@ Usage of action:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -145,7 +145,7 @@ Usage of answer:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -246,7 +246,7 @@ Usage of board:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -344,7 +344,7 @@ Usage of catchup:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -442,7 +442,7 @@ Usage of close:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -540,7 +540,7 @@ Usage of configure:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -638,7 +638,7 @@ Usage of context:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -736,7 +736,7 @@ Usage of coordinator:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -834,7 +834,7 @@ Usage of desk:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -932,7 +932,7 @@ Usage of digest:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -1030,7 +1030,7 @@ Usage of dispatch:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -1128,7 +1128,7 @@ Usage of executor:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -1226,7 +1226,7 @@ Usage of focus:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -1324,7 +1324,7 @@ Usage of headless:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -1422,7 +1422,7 @@ Usage of host:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -1520,7 +1520,7 @@ Usage of inbox:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -1618,7 +1618,7 @@ Usage of memory:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -1716,7 +1716,7 @@ Usage of plan:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -1814,7 +1814,7 @@ Usage of prompt:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -1912,7 +1912,7 @@ Usage of report:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -2010,7 +2010,7 @@ Usage of resolve:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -2108,7 +2108,7 @@ Usage of resume:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -2206,7 +2206,7 @@ Usage of roles:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -2304,7 +2304,7 @@ Usage of router:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -2402,7 +2402,7 @@ Usage of rpc:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -2500,7 +2500,7 @@ Usage of show:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -2598,7 +2598,7 @@ Usage of stale:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -2696,7 +2696,7 @@ Usage of startup:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -2794,7 +2794,7 @@ Usage of sweep:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -2892,7 +2892,7 @@ Usage of tell:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -2990,7 +2990,7 @@ Usage of tick:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -3088,7 +3088,7 @@ Usage of ticker:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -3186,7 +3186,7 @@ Usage of unconfigure:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -3284,7 +3284,7 @@ Usage of verify:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -3431,7 +3431,7 @@ Usage of dispatch:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int
@@ -3530,7 +3530,7 @@ Usage of report:
   -host string
     	dispatch: the worker host to run on
   -json
-    	context, digest, inbox, show, memory, roles: emit JSON output
+    	close, context, digest, inbox, show, memory, roles: emit JSON output
   -key string
     	tell: idempotency key; the same key and message is sent once
   -max-bytes int

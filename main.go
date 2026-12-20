@@ -127,12 +127,14 @@ Usage:
                                                        --decision puts the queue cursor on one exact question
   quartermaster ticker run|start|stop|status|notifications  background loop and desktop delivery receipts
   quartermaster tick                                   one ticker pass in the foreground
-  quartermaster router [status|sync]                   inspect Pi virtual-model router chains, thresholds, sync state
-                                                       and provider headroom; sync router.json from config.toml
-  quartermaster router set worker|coordinator M...     update ordered Pi router models in config.toml and sync router.json
+  quartermaster router [status|sync]                   inspect Pi virtual-model router chains, seats, thresholds, sync state
+                                                       and each provider's budget; sync router.json from config.toml
+  quartermaster router set worker|coordinator|routine M...  update ordered Pi router models in config.toml and sync router.json
+  quartermaster router pin M|unpin                     route every role to one model, over chains, seats and budget
   quartermaster watch add|list|remove|check ...        manage declarative read-only per-task watches evaluated by the ticker
   quartermaster schedule list|check|run ...            manage standing recurring scheduled missions ([schedules.<name>])
   quartermaster intake [run|status] [--json]           preview, run or inspect the ticker's backlog intake ([intake])
+  quartermaster backlog [run|status] [--json]          what expires, what is on notice and what is held open ([backlog])
   quartermaster login [list|check <cmd|name>] [--json] show which RUN: logins a helper completes ([login])
   quartermaster configure [--repo PATH] [--forge M]    first-time setup: auto-detect config, ~/.local/bin link,
                 [--tracker T] [--agent K]              agent view, and summary (M: github|auto|none; T: none|linear;
@@ -146,6 +148,9 @@ Usage:
                 [--default-repo KEY] [--diff]          schedules and intake rules, the default repo's successor;
                 [--tasks leave|hold|close] [--json]    dry run unless --apply (backs config.toml up first); open
                                                        tasks there are listed, and left alone unless you say
+  quartermaster brief <task> | --repo KEY [--role R]   the exact brief a worker dispatched on it would read,
+                [--title T] [--label L] [--agent K]    or on a hypothetical task in repo KEY; same code as
+                [--backend B] [--host H] [--json]      dispatch, and it writes and starts nothing
   quartermaster breaker [reset <task>...] [--json]   tasks whose automated steps are paused after repeated
                                                        failures; only the operator resets one
   quartermaster tell <task> <text>                     prompt the task's worker: a pi worker over its control

@@ -460,7 +460,7 @@ func (c Config) authorityBrief(b Task, kind string, useGitHub bool) string {
 		s.WriteString(mergeBriefLines(b.ID, useGitHub))
 		s.WriteString(applyBriefLines(b.ID))
 		if c.installsSelf(b) {
-			s.WriteString("- Installing a merged pull request here is a local build, not a deploy: in the main checkout the installed binary is built from (`readlink -f \"$(command -v quartermaster)\"` is its `bin/quartermaster`), run `git pull --ff-only` and `go build -o bin/quartermaster .`, then restart what changed. Smoke-test a command your change touched, and put the new HEAD and the result in your note.\n")
+			s.WriteString("- Installing a merged pull request here is a local build, not a deploy: in the main checkout the installed binary is built from (`readlink -f \"$(command -v quartermaster)\"` is its `bin/quartermaster`), run `git pull --ff-only` and `go build -o bin/quartermaster .`, then `quartermaster units restart`, which moves quartermaster-exec, the ticker and the web server onto the new build and names any unit still on the old one (restart those between turns, as it says). Smoke-test a command your change touched, and put the new HEAD and the result in your note.\n")
 		}
 	}
 	s.WriteString("- Note significant steps with `quartermaster task note " + b.ID + " \"AUTO: [worker] <what> — <evidence>\"`: a merge, an apply (the change you expect and its rollback before, the result after), a decision you took for the operator, an attested close. Routine work needs no such note and no check before it.\n")

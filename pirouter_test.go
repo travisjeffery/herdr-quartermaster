@@ -60,7 +60,9 @@ func TestPiRouterDefaultsMatchGo(t *testing.T) {
 	gorc := defaultConfig().routerConfig()
 	if !slices.Equal(ts.WorkerModels, gorc.WorkerModels) || !slices.Equal(ts.CoordinatorModels, gorc.CoordinatorModels) ||
 		ts.WorkerModel != gorc.WorkerModel || ts.CoordinatorModel != gorc.CoordinatorModel || ts.FallbackModel != gorc.FallbackModel ||
-		ts.ThresholdPct != gorc.ThresholdPct || ts.RecoverPct != gorc.RecoverPct {
+		ts.ThresholdPct != gorc.ThresholdPct || ts.RecoverPct != gorc.RecoverPct ||
+		!slices.Equal(ts.RoutineModels, gorc.RoutineModels) || ts.Budget.Enabled != gorc.Budget.Enabled ||
+		!slices.Equal(ts.Budget.FrontierRoles, gorc.Budget.FrontierRoles) || ts.Budget.ReservePct != gorc.Budget.ReservePct {
 		t.Errorf("router.ts defaults %+v, Go defaults %+v", ts, gorc)
 	}
 	if ts.WorkerModels[0] != "antigravity/gemini-4-neon:xhigh" || ts.CoordinatorModels[0] != "antigravity/gemini-4-neon:xhigh" ||
@@ -595,10 +597,10 @@ recover = 25
 	s = out.String()
 	for _, want := range []string{
 		"router.json: in sync",
-		"antigravity: 88.5% left (fresh, 45s ago",
-		"claude:      stale (8h ago)",
-		"openai:      no reading",
-		"google:      64.0% left (fresh, 2m ago)",
+		"antigravity: 88.5% left, read 45s ago",
+		"claude:      unread (stale: last reading 8h ago); not counted as headroom",
+		"openai:      unread (no reading); not counted as headroom",
+		"google:      64% left, read 2m ago",
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("synced status missing %q:\n%s", want, s)
@@ -625,11 +627,19 @@ recover = 25
 	if p := byName["antigravity"]; p.State != "fresh" || p.HeadroomPct == nil || *p.HeadroomPct != 88.5 || p.ThresholdPct != 10 || !p.Available || p.TightResetsAt == nil {
 		t.Errorf("antigravity = %+v", p)
 	}
-	if p := byName["claude"]; p.State != "stale" || p.HeadroomPct != nil || !p.Available {
+	// A stale or missing reading is unread: no headroom, in the budget too.
+	if p := byName["claude"]; p.State != "stale" || p.Reading != "unread" || p.HeadroomPct != nil || !p.Available ||
+		p.Budget.Status != "unread" || p.Budget.UnreadReason != "stale" || p.Budget.HeadroomPct != nil || p.Budget.counted() {
 		t.Errorf("claude = %+v", p)
 	}
-	if p := byName["openai"]; p.State != "no_reading" || !p.Available {
+	if p := byName["openai"]; p.State != "no_reading" || p.Reading != "unread" || !p.Available || p.Budget.UnreadReason != "no_reading" || p.Budget.counted() {
 		t.Errorf("openai = %+v", p)
+	}
+	if p := byName["antigravity"]; p.Reading != "fresh" || !p.Budget.counted() {
+		t.Errorf("antigravity reading = %+v", p)
+	}
+	if !doc.Budget.Enabled || doc.Budget.ReservePct != 40 || len(doc.RoutineModels) == 0 {
+		t.Errorf("router status --json budget = %+v routine %v", doc.Budget, doc.RoutineModels)
 	}
 	if p := byName["google"]; p.State != "fresh" || p.ThresholdPct != 20 || !p.Available {
 		t.Errorf("google = %+v", p)

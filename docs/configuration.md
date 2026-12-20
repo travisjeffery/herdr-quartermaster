@@ -65,6 +65,13 @@ coordinator_args = ["--approve", "--model", "quartermaster/coordinator-auto"]
 router_threshold = 20     # percent provider headroom left: new turns switch to the next model at or below
 router_recover = 30       # percent: switch back at or above (router_*_models accept optional :thinking suffixes;
                           # [agents.pi.router_providers.<provider>] overrides threshold/recover per provider)
+# router_routine_models = ["antigravity/gemini-4-hydrogen:medium", "anthropic/claude-sonnet-5-5:medium"]
+                          # cheaper seats for routine roles, then the worker chain (docs/pi.md, "Budget")
+# router_pin = "anthropic/claude-opus-5-5"  # every role on this one model, over chains, seats and budget
+# [agents.pi.router_budget]
+# enabled = true          # false: every role routes through its worker or coordinator chain
+# frontier_roles = ["coordinator", "desk", "reviewer", "investigator", "rollout"]  # every other role is routine
+# reserve = 40            # percent of each provider routine work leaves for the frontier roles
 ask = []                  # bash commands (JS regexps) a hook would ask about that wait for `quartermaster answer` instead of blocking
 ask_timeout = "10m"       # how long such a command waits before it blocks anyway
 
@@ -188,6 +195,7 @@ pr_green = true           # open non-draft PR checks green & awaiting review
 pr_ready = true           # open PR ready to merge
 needs_me = true           # task enters needs_me or worker hits an approval prompt
 blocked = true            # task enters blocked status
+quota = true              # a provider's quota is projected to run out before its window resets (once per window)
 needs_me_summary = true   # include task ID + 1-line sanitized summary (never tap URLs or secrets)
 cooldown_seconds = 60     # minimum interval between desktop alerts; bursts coalesce (0 disables)
 
@@ -270,6 +278,12 @@ max_reruns = 2            # max auto-reruns per (pr, head_sha) before surfacing 
 # name = "selected"
 # labels = ["next"]       # all must be present; also repos, types, max_priority, min_age, exclude_labels
 # role = "implementer"    # optional; default the task's role: label, else implementer; also agent, add_labels
+
+# [backlog]               # untouched backlog tasks expire on their own, after notice (docs/backlog.md); validated on load
+# expire = true           # default true; false turns expiry off; ages still show and `quartermaster backlog` still dry-runs
+# expire_after = "60d"    # untouched this long, an open or needs_me task with nothing holding it expires (>= 7d)
+# warn_before = "7d"      # on notice this long first (>= 1d, <= half of expire_after); the first pass only warns
+# keep_labels = []        # labels that hold a task open besides hold
 
 # [login]                 # a helper task completes a recognised login RUN: (docs/logins.md); validated on load
 # enabled = false         # the one switch; off, nothing happens whatever else is set
@@ -424,7 +438,7 @@ There is no autonomy dial. What authorizes work is the task you wrote, then a re
 **Advisory, in the same way the dial was.** Workers hold their own credentials (`gh`, cloud roles), so Quartermaster enforces only the commands it owns. The profile and stop lines ride in every brief as words an agent reads; nothing parses the profile prose or checks a step against it, because that check would be the dial again.
 
 - **The task text wins.** Briefs tell workers to do the whole task, not to ask permission for steps it implies, and to settle ambiguity themselves unless it is taste or genuinely conflicting evidence. An explicit instruction in a task beats the profile in either direction.
-- **`[profiles]`** holds a `default` paragraph plus named groups (`[profiles.own]` with `repos` and `text`). Keys are `[repos]` keys, or the default repo's directory name for unlabeled tasks. A repo nobody listed — including a `repo:` label naming nothing configured — gets the default, and the built-in default is careful: open the pull request and stop. `quartermaster profile [<task>] [--repo KEY] [--json]` shows what resolves, without dispatching anything.
+- **`[profiles]`** holds a `default` paragraph plus named groups (`[profiles.own]` with `repos` and `text`). Keys are `[repos]` keys, or the default repo's directory name for unlabeled tasks. A repo nobody listed — including a `repo:` label naming nothing configured — gets the default, and the built-in default is careful: open the pull request and stop. `quartermaster profile [<task>] [--repo KEY] [--json]` shows what resolves, without dispatching anything, and `quartermaster brief <task>` (or `--repo KEY [--role R]` for a task that doesn't exist yet) prints the whole brief a worker would read, rendered by the same code dispatch sends it with.
 - **Retiring a profile.** When a set of repos leaves (a job ends, a client goes), `quartermaster profile retire <name>` takes the profile and everything that exists only for it out in one move. Without `--apply` it is a dry run: it lists the `[profiles.<name>]` block, its `[repos]` entries and every other key naming them (`[repo_prefixes]`, `[repo_needs]`, `[hosts.*.repos]`), the schedules that run in those repos (one that names no `repo` runs in the default repo), intake rules that select only those repos (removed, since dropping just their `repos` would widen them to everything) or share a repo with another profile (trimmed), and the open tasks there; `--diff` prints the exact lines of `config.toml` it would remove or rewrite. When the default repo is one of them, `--default-repo KEY` names the `[repos]` key that takes its place, and tasks with no `repo:` label belong to that repo afterwards. `--apply` checks the edit before writing it — the edited file must decode to the current one less exactly the planned keys, and must load — then backs `config.toml` up beside it (`config.toml.bak-<time>-retire-<name>`) and writes it in place, keeping your comments and order; comments directly above a removed table go with it. Tasks are never deleted: open ones are left as they are unless you say otherwise, either at the prompt `--apply` shows at a terminal or with `--tasks hold` (status `blocked`, label `hold`, and a `BLOCKED:` note) or `--tasks close` (closed by you as not done). Restart the ticker afterwards, since it reads repos, schedules and intake when it starts. Without the Postgres store, the tasks live under the default repo unless `tasks_dir` says where, so retiring the default repo is refused until `tasks_dir` is set.
 - **Stop lines** are the same in every brief: a production delete or stateful replace, a secret, money the task did not authorize, a message to people outside the team, anything irreversible. A worker parks with a `CRITICAL:` question carrying a `STOP:` line. Only you answer it, it pushes at once instead of batching, and a decision deadline never takes its recommendation — the deadline also screens the question text, so a missing marker does not make a stop routine.
 - **Circuit breakers** are the one automated refusal left. A task that repeats a step or keeps failing checks pauses automated steps until you run `quartermaster breaker reset <task>`. There is no global off switch; stop the ticker, hold a task, or edit a profile.
@@ -493,6 +507,7 @@ infra = ["aws"]
 - Declarative watches (`[watches]`): [docs/watches.md](watches.md)
 - Standing scheduled missions (`[schedules.<name>]`): [docs/schedules.md](schedules.md)
 - Backlog intake (`[intake]`): [docs/intake.md](intake.md)
+- Backlog expiry (`[backlog]`): [docs/backlog.md](backlog.md)
 - Login helper (`[login]`, `[[logins]]`): [docs/logins.md](logins.md)
 - Distill skill (post-mortems; `[distill]` is retired): [docs/distill.md](distill.md)
 - PostgreSQL live restore & backup row-parity verification (`[store]`): [docs/store-live-restore.md](store-live-restore.md)

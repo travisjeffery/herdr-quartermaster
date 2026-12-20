@@ -712,14 +712,25 @@ func applyTOMLEditTree(tree map[string]any, e tomlEdit) error {
 			continue
 		}
 		key := el.path[len(el.path)-1]
+		// Removing the last element leaves no key at all in the text, so
+		// the tree drops it too; an empty array the file wrote itself is
+		// untouched by this and still compared.
 		switch arr := parent[key].(type) {
 		case []map[string]any:
 			if el.idx < len(arr) {
-				parent[key] = slices.Delete(slices.Clone(arr), el.idx, el.idx+1)
+				if left := slices.Delete(slices.Clone(arr), el.idx, el.idx+1); len(left) == 0 {
+					delete(parent, key)
+				} else {
+					parent[key] = left
+				}
 			}
 		case []any:
 			if el.idx < len(arr) {
-				parent[key] = slices.Delete(slices.Clone(arr), el.idx, el.idx+1)
+				if left := slices.Delete(slices.Clone(arr), el.idx, el.idx+1); len(left) == 0 {
+					delete(parent, key)
+				} else {
+					parent[key] = left
+				}
 			}
 		}
 	}

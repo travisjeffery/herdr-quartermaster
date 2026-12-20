@@ -69,7 +69,9 @@ matches the profile, because a check like that is the dial again in a
 different coat. The paragraph rides in the worker's brief (every role), in
 the coordinator's context, and `quartermaster profile` prints what a task or
 repo resolves to, so the operator can see the guidance without dispatching
-anything. Validation covers only the shape: known repo keys, one profile per
+anything. `quartermaster brief` prints the whole brief it lands in, for a
+task or a hypothetical one in a named repo and role, rendered by the same
+function dispatch uses. Validation covers only the shape: known repo keys, one profile per
 repo, non-empty text.
 
 Grouping repos under one paragraph is deliberate. A set of repos that share
