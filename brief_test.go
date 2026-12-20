@@ -16,17 +16,78 @@ import (
 )
 
 // briefHerdr is a fake herdr that keeps the text of `agent prompt`, so a test
-// can read the brief dispatch sent, and opens worktrees at $FAKE_WT_PATH.
+// can read the brief dispatch sent. `worktree open --path` opens that path;
+// otherwise a worktree goes where herdr puts one, by herdr's own rule and not
+// quartermaster's: <its [worktrees] directory, $FAKE_HERDR_ROOT>/<repo
+// directory name>/<branch slug>.
 const briefHerdr = `#!/bin/sh
 echo "$*" >> "$LOG/herdr.log"
 case "$1 $2" in
-"agent prompt") printf '%s' "$4" > "$LOG/prompt.txt"; echo '{"result":{}}' ;;
-"agent list") echo '{"result":{"agents":[]}}' ;;
-"worktree create"|"worktree open") echo "{\"result\":{\"workspace\":{\"workspace_id\":\"w9\"},\"worktree\":{\"path\":\"$FAKE_WT_PATH\"},\"root_pane\":{\"pane_id\":\"w9:p1\"}}}" ;;
-"workspace create") echo '{"result":{"workspace":{"workspace_id":"w5"},"root_pane":{"pane_id":"w5:p1"}}}' ;;
-*) echo '{"result":{}}' ;;
+"agent prompt") printf '%s' "$4" > "$LOG/prompt.txt"; echo '{"result":{}}'; exit 0 ;;
+"agent list") echo '{"result":{"agents":[]}}'; exit 0 ;;
+"workspace create") echo '{"result":{"workspace":{"workspace_id":"w5"},"root_pane":{"pane_id":"w5:p1"}}}'; exit 0 ;;
+"worktree create"|"worktree open") ;;
+*) echo '{"result":{}}'; exit 0 ;;
 esac
+shift 2
+cwd= branch= path=
+while [ $# -gt 0 ]; do
+  case "$1" in
+  --cwd) cwd="$2"; shift 2 ;;
+  --branch) branch="$2"; shift 2 ;;
+  --path) path="$2"; shift 2 ;;
+  *) shift ;;
+  esac
+done
+if [ -z "$path" ]; then
+  slug=$(printf '%s' "$branch" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/-/g; s/--*/-/g; s/^-//; s/-$//')
+  path="$FAKE_HERDR_ROOT/$(basename "$cwd")/$slug"
+fi
+echo "{\"result\":{\"workspace\":{\"workspace_id\":\"w9\"},\"worktree\":{\"path\":\"$path\"},\"root_pane\":{\"pane_id\":\"w9:p1\"}}}"
 `
+
+// fakeHerdrWorktreeRoot gives herdr's config a [worktrees] directory, where
+// the fake herdr makes worktrees, and returns it.
+func fakeHerdrWorktreeRoot(t *testing.T) string {
+	t.Helper()
+	base := t.TempDir()
+	root := filepath.Join(base, "herdr-worktrees")
+	conf := filepath.Join(base, "herdr.toml")
+	if err := os.WriteFile(conf, []byte(fmt.Sprintf("[worktrees]\ndirectory = %q\n", root)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HERDR_CONFIG_PATH", conf)
+	t.Setenv("FAKE_HERDR_ROOT", root)
+	return root
+}
+
+// briefJSON is `quartermaster brief args --json`.
+func briefJSON(t *testing.T, cfg Config, args ...string) briefPreview {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	if err := briefCmd(cfg, (Tasks{}).Show, append(args, "--json"), &out, &errOut); err != nil {
+		t.Fatalf("brief %v --json: %v (%s)", args, err, errOut.String())
+	}
+	var p briefPreview
+	if err := json.Unmarshal(out.Bytes(), &p); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// dispatchedBrief dispatches id with o and returns the brief herdr was sent.
+func dispatchedBrief(t *testing.T, cfg Config, logDir, id string, o DispatchOpts) string {
+	t.Helper()
+	_ = os.Remove(filepath.Join(logDir, "prompt.txt"))
+	if _, err := dispatch(cfg, newHerdr(), id, o); err != nil {
+		t.Fatalf("dispatch %s: %v", id, err)
+	}
+	sent, err := os.ReadFile(filepath.Join(logDir, "prompt.txt"))
+	if err != nil {
+		t.Fatalf("dispatch %s sent no brief: %v", id, err)
+	}
+	return string(sent)
+}
 
 // briefTestConfig gives every part of a brief a marker: the repo's profile,
 // a role's instructions and the standing instructions.md.
@@ -109,17 +170,21 @@ func TestBriefPreviewIsTheHerdrDispatchedBrief(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := briefTestConfig(t, hostsConfig(), "herdr-quartermaster")
+	// The repo isn't on this machine, so herdr makes the worktree, under its
+	// own root: quartermaster's [worktrees] directory never reaches it.
+	herdrRoot := fakeHerdrWorktreeRoot(t)
 	cfg.Worktrees.Directory = "/home/u/worktrees"
+	herdrDir := filepath.Join(herdrRoot, "herdr-quartermaster", "tj-b-9-ship-it")
 	for _, c := range []struct {
-		name, id, title, role, wantDir string
-		markers                        []string
+		name, id, title, role string
+		predicted             bool
+		markers               []string
 	}{
-		{"implementer in a worktree", "b-9", "Ship it", "", "/home/u/worktrees/herdr-quartermaster/tj-b-9-ship-it", []string{"PROFILE-MARKER", "STANDING-MARKER", "Stop lines.", "Worktree /home/u/worktrees/herdr-quartermaster/tj-b-9-ship-it on branch tj/b-9-ship-it."}},
-		{"reviewer in its role dir", "b-8", "Review it", roleReviewer, "", []string{"PROFILE-MARKER", "STANDING-MARKER", "ROLE-MARKER", "role: reviewer"}},
+		{"implementer in a worktree herdr makes", "b-9", "Ship it", "", true, []string{"PROFILE-MARKER", "STANDING-MARKER", "Stop lines.", "Worktree " + herdrDir + " on branch tj/b-9-ship-it."}},
+		{"reviewer in its role dir", "b-8", "Review it", roleReviewer, false, []string{"PROFILE-MARKER", "STANDING-MARKER", "ROLE-MARKER", "role: reviewer"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Setenv("FAKE_TASK", fmt.Sprintf(`[{"id":%q,"title":%q,"status":"open"}]`, c.id, c.title))
-			t.Setenv("FAKE_WT_PATH", c.wantDir)
 			args := []string{c.id, "--agent", "codex"}
 			if c.role != "" {
 				args = append(args, "--role", c.role)
@@ -133,15 +198,11 @@ func TestBriefPreviewIsTheHerdrDispatchedBrief(t *testing.T) {
 			if strings.Contains(preview, "Transport: native pi RPC") {
 				t.Errorf("a herdr worker's brief names the RPC transport:\n%s", preview)
 			}
-			_ = os.Remove(filepath.Join(dir, "prompt.txt"))
-			if _, err := dispatch(cfg, newHerdr(), c.id, DispatchOpts{Kind: "codex", Role: c.role, By: "coordinator"}); err != nil {
-				t.Fatalf("dispatch: %v", err)
+			if p := briefJSON(t, cfg, args...); p.Predicted != c.predicted || (c.predicted && !strings.Contains(p.PredictedWhy, "falls back to herdr")) {
+				t.Errorf("predicted = %v (%q), want %v", p.Predicted, p.PredictedWhy, c.predicted)
 			}
-			sent, err := os.ReadFile(filepath.Join(dir, "prompt.txt"))
-			if err != nil {
-				t.Fatalf("dispatch sent no brief: %v", err)
-			}
-			if string(sent) != preview {
+			sent := dispatchedBrief(t, cfg, dir, c.id, DispatchOpts{Kind: "codex", Role: c.role, By: "coordinator"})
+			if sent != preview {
 				t.Fatalf("preview differs from the brief dispatch sent\n--- preview\n%s\n--- sent\n%s", preview, sent)
 			}
 		})
@@ -256,8 +317,12 @@ func TestBriefPreviewHypotheticalAndRefusals(t *testing.T) {
 	if err := briefCmd(cfg, (Tasks{}).Show, []string{"--repo", "herdr-quartermaster", "--backend", "herdr"}, &out, &errOut); err != nil {
 		t.Fatal(err)
 	}
+	// That repo isn't on this machine, so herdr would make the worktree, under
+	// its default root.
+	t.Setenv("HERDR_CONFIG_PATH", "")
+	herdrDefault := filepath.Join(os.Getenv("HOME"), ".herdr", "worktrees", "herdr-quartermaster", "tj-herdr-quartermaster-preview-hypothetical-task")
 	if !strings.Contains(out.String(), "Standing guidance for herdr-quartermaster (profile: default)") ||
-		!strings.Contains(out.String(), "Worktree /home/u/worktrees/herdr-quartermaster/tj-herdr-quartermaster-preview-hypothetical-task on branch") ||
+		!strings.Contains(out.String(), "Worktree "+herdrDefault+" on branch") ||
 		strings.Contains(out.String(), "Transport: native pi RPC") {
 		t.Errorf("default-repo herdr preview:\n%s", out.String())
 	}
@@ -310,5 +375,153 @@ func TestDispatchBackend(t *testing.T) {
 		if got := c.cfg.dispatchBackend(c.o, c.role, c.haveRole); got != c.want {
 			t.Errorf("dispatchBackend(%s, %+v, %+v, %v) = %q, want %q", c.cfg.WorkerBackend, c.o, c.role, c.haveRole, got, c.want)
 		}
+	}
+}
+
+// The worktree in a brief is the one dispatch gives the worker: exactly
+// where quartermaster makes it, herdr's layout under herdr's own root where
+// herdr does (and said to be a prediction), and the worktree itself once it
+// exists. What dispatch refuses here, the preview refuses.
+func TestBriefPreviewWorktreePathIsDispatchs(t *testing.T) {
+	dir := fakeRoleTools(t)
+	if err := os.WriteFile(filepath.Join(dir, "herdr"), []byte(briefHerdr), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cow := "#!/bin/sh\necho \"$*\" >> \"$LOG/coworktree.log\"\nexec git worktree \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "git-coworktree"), []byte(cow), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	herdrRoot := fakeHerdrWorktreeRoot(t)
+	base := t.TempDir()
+	repo := filepath.Join(base, "my-app")
+	initTempGitRepo(t, repo)
+	// Quartermaster's root is behind a symlink and doesn't exist yet:
+	// dispatch makes it, then resolves the link.
+	if err := os.MkdirAll(filepath.Join(base, "real"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(base, "real"), filepath.Join(base, "link")); err != nil {
+		t.Fatal(err)
+	}
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := briefTestConfig(t, defaultConfig(), "my-app")
+	cfg.Repo, cfg.BranchPrefix = repo, "tj/"
+	cfg.Worktrees = WorktreesConfig{Cow: worktreeCowAuto, Directory: filepath.Join(base, "link", "wt")}
+	roots := []string{stateDir(), configDir(), base, filepath.Dir(herdrRoot)}
+	task := func(id string) {
+		t.Setenv("FAKE_TASK", fmt.Sprintf(`[{"id":%q,"title":"Fix it","status":"open"}]`, id))
+	}
+
+	t.Run("git-coworktree makes it: exact", func(t *testing.T) {
+		task("c-1")
+		want := filepath.Join(realBase, "real", "wt", "my-app", "tj-c-1-fix-it")
+		preview := previewWritesNothing(t, cfg, dir, []string{"c-1", "--agent", "codex"}, roots...)
+		if p := briefJSON(t, cfg, "c-1", "--agent", "codex"); p.Workdir != want || p.Predicted {
+			t.Fatalf("preview workdir = %q predicted=%v (%s), want %q exact", p.Workdir, p.Predicted, p.PredictedWhy, want)
+		}
+		if sent := dispatchedBrief(t, cfg, dir, "c-1", DispatchOpts{Kind: "codex", By: "coordinator"}); sent != preview {
+			t.Fatalf("preview differs from the brief dispatch sent\n--- preview\n%s\n--- sent\n%s", preview, sent)
+		}
+		if len(logLines(t, dir, "coworktree")) != 1 {
+			t.Fatalf("dispatch didn't make the worktree with git-coworktree: %v", logLines(t, dir, "coworktree"))
+		}
+		// Dispatched once, the worktree exists: the preview reads it back.
+		again := previewWritesNothing(t, cfg, dir, []string{"c-1", "--agent", "codex"}, roots...)
+		if again != preview {
+			t.Fatalf("preview after dispatch differs\n--- before\n%s\n--- after\n%s", preview, again)
+		}
+	})
+
+	t.Run("cow off: herdr makes it under its own root, a prediction", func(t *testing.T) {
+		off := cfg
+		off.Worktrees.Cow = worktreeCowOff
+		task("c-2")
+		want := filepath.Join(herdrRoot, "my-app", "tj-c-2-fix-it")
+		preview := previewWritesNothing(t, off, dir, []string{"c-2", "--agent", "codex"}, roots...)
+		if p := briefJSON(t, off, "c-2", "--agent", "codex"); p.Workdir != want || !p.Predicted || !strings.Contains(p.PredictedWhy, `worktrees.cow = "off"`) {
+			t.Fatalf("preview workdir = %q predicted=%v (%s), want %q predicted", p.Workdir, p.Predicted, p.PredictedWhy, want)
+		}
+		var out, errOut bytes.Buffer
+		if err := briefCmd(off, (Tasks{}).Show, []string{"c-2", "--agent", "codex"}, &out, &errOut); err != nil || !strings.Contains(errOut.String(), "is a prediction (herdr creates the worktree") {
+			t.Fatalf("brief c-2 = %v, stderr %q: want the prediction named", err, errOut.String())
+		}
+		if sent := dispatchedBrief(t, off, dir, "c-2", DispatchOpts{Kind: "codex", By: "coordinator"}); sent != preview {
+			t.Fatalf("preview differs from the brief dispatch sent\n--- preview\n%s\n--- sent\n%s", preview, sent)
+		}
+	})
+
+	t.Run("a headless Claude worker's is quartermaster's, whatever cow says", func(t *testing.T) {
+		hl := cfg
+		hl.Worktrees.Cow = worktreeCowOff
+		hl.HerdrWorkers.Workers = herdrWorkersHeadless
+		task("c-3")
+		p := briefJSON(t, hl, "c-3", "--agent", "claude")
+		if want := filepath.Join(realBase, "real", "wt", "my-app", "tj-c-3-fix-it"); p.Workdir != want || p.Predicted || p.Agent != "claude" {
+			t.Fatalf("headless preview = %q predicted=%v agent=%s, want %q exact", p.Workdir, p.Predicted, p.Agent, want)
+		}
+		if p := briefJSON(t, hl, "c-3", "--agent", "codex"); !p.Predicted {
+			t.Fatalf("a codex worker gets a pane, so herdr picks: %+v", p)
+		}
+	})
+
+	t.Run("cow always without git-coworktree is refused, as dispatch refuses it", func(t *testing.T) {
+		always := cfg
+		always.Worktrees.Cow = worktreeCowAlways
+		stubCowLookPath(t, func(string) (string, error) { return "", exec.ErrNotFound })
+		task("c-4")
+		var out, errOut bytes.Buffer
+		if err := briefCmd(always, (Tasks{}).Show, []string{"c-4", "--agent", "codex"}, &out, &errOut); err == nil || !strings.Contains(err.Error(), "git-coworktree not found") {
+			t.Fatalf("preview = %v, want dispatch's refusal", err)
+		}
+		if _, err := dispatch(always, newHerdr(), "c-4", DispatchOpts{Kind: "codex", By: "coordinator"}); err == nil || !strings.Contains(err.Error(), "git-coworktree not found") {
+			t.Fatalf("dispatch = %v, want the same refusal", err)
+		}
+	})
+}
+
+// `quartermaster brief` through run(), startup included, writes nothing under
+// HOME: not even the legacy directory move every other command makes first.
+func TestBriefRunWritesNothing(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	for _, suffix := range []string{"CONFIG_DIR", "STATE_DIR"} {
+		for _, n := range envNames(suffix) {
+			t.Setenv(n, "")
+		}
+	}
+	conf := filepath.Join(home, ".config", toolName, "config.toml")
+	if err := os.MkdirAll(filepath.Dir(conf), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(conf, []byte("repo = \"/home/u/src/app\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	legacy := filepath.Join(stateBase(), legacyNames[0])
+	if err := os.MkdirAll(legacy, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacy, "intake.json"), []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := treeState(t, home)
+	var runErr error
+	out := captureStdout(t, func() { runErr = run([]string{"brief", "--repo", "app", "--role", roleReviewer}) })
+	if runErr != nil {
+		t.Fatalf("run brief: %v", runErr)
+	}
+	if !strings.Contains(out, "reviewer worker (role: reviewer) for task app-preview") {
+		t.Fatalf("run brief printed:\n%s", out)
+	}
+	if after := treeState(t, home); !maps.Equal(before, after) {
+		t.Fatalf("run brief wrote under HOME:\nbefore %v\nafter  %v", before, after)
+	}
+	// The fixture is one migrateDirs would move, so the check above isn't
+	// passing for want of anything to move.
+	if msgs := migrateDirs(); len(msgs) == 0 {
+		t.Fatal("migrateDirs found nothing to move; the fixture tests nothing")
 	}
 }

@@ -237,6 +237,14 @@ func resolveWorktreeRoot(cfg Config) (string, error) {
 	if d := strings.TrimSpace(cfg.Worktrees.Directory); d != "" {
 		return filepath.Clean(expandHome(d)), nil
 	}
+	return herdrWorktreeRoot()
+}
+
+// herdrWorktreeRoot is where herdr's own `worktree create` puts worktrees:
+// its [worktrees] directory, else ~/.herdr/worktrees. Quartermaster's
+// [worktrees] directory never reaches herdr (WorktreeCreate doesn't pass it),
+// so a worktree herdr creates lands here whatever quartermaster configures.
+func herdrWorktreeRoot() (string, error) {
 	if d := readHerdrWorktreesDirectory(); d != "" {
 		return filepath.Clean(d), nil
 	}
@@ -264,6 +272,11 @@ func resolveWorktreeTargetPath(cfg Config, repo, branch string) (string, error) 
 	if err != nil {
 		return "", err
 	}
+	return worktreeLayoutPath(root, repo, branch)
+}
+
+// worktreeLayoutPath is Herdr's <root>/<repo_name>/<sanitized_branch>.
+func worktreeLayoutPath(root, repo, branch string) (string, error) {
 	repoName := filepath.Base(filepath.Clean(repo))
 	if repoName == "" || repoName == "." || repoName == ".." || repoName == string(filepath.Separator) {
 		return "", fmt.Errorf("cannot derive repository directory name from %q", repo)
