@@ -1,18 +1,36 @@
 # Explicit offline native-worker maintenance
 
-Maintenance is **off by default**, per worker, and never run by the ticker,
-`resolve`, `sweep`, startup or shutdown. It does not stop a worker or change a
-task's state. Development/installation does not authorize live cleanup.
+Maintenance is **off by default** and never run by the ticker, `resolve`,
+`sweep`, startup or shutdown. It does not stop a worker or change a task's
+state. Development/installation does not authorize live cleanup.
 
 ```sh
-# Both commands preview by default. Select one closed, stopped native worker.
+# Every form previews by default.
 quartermaster rpc retain <task> --max-bytes 8388608
 quartermaster rpc cleanup <task>
+quartermaster rpc cleanup --all            # every retained native worktree
+quartermaster rpc cleanup --all --json
 
 # Only after reviewing the preview and obtaining lifecycle authorization:
 quartermaster rpc retain <task> --max-bytes 8388608 --yes
 quartermaster rpc cleanup <task> --yes
+quartermaster rpc cleanup --all --yes
 ```
+
+`--all` is the same guarded cleanup run once per retained worktree under
+`rpc/*/worktree`, not a second set of checks. Active tasks are skipped by
+status before any guard or git command runs in their checkout, and ordinary worktrees elsewhere
+are never enumerated. The report gives every worktree either the proof that
+made it eligible or the plain reason it stays, with the disk each side holds;
+`--yes` rechecks each one as it goes, so a preview that has gone stale can't
+authorize a removal.
+
+The closed inbox notice and `resolve` point here rather than at each other.
+Resolve still never runs maintenance, but for a native worker it now says
+what is actually true: a reviewer with no worktree has nothing to remove and
+its state is retained on purpose, a running worker needs `rpc stop` first, and
+a stopped or already-gone supervisor gets the exact cleanup command.
+`--force` doesn't override any of it.
 
 `--yes` applies the operation under the existing `resolve`
 gate. It is not a force flag. `--by TJ` is only for a decision actually made by
@@ -41,18 +59,27 @@ checks the lease, but creates no files and does not claim/release the task.
 Maintenance requires:
 
 - A native-dispatch or completed-fork reservation with the exact private
-  `rpc/<task>/worktree` path and task branch. Adopted, fresh-handoff,
-  incomplete-fork, and worktree-free role reservations are deliberately
-  excluded, even when a source pane is gone. No Herdr operation is invoked.
-- Saved healthy `stopped` state (empty `error`), no child PID, no live saved
-  supervisor PID, and an existing native v3 session whose header matches the
-  saved session ID and worktree (and fork metadata when forked). `failed`,
-  `stopping`, errored, missing/corrupt status, or a disconnected socket alone
-  do not qualify.
+  `rpc/<task>/worktree` path. Adopted, fresh-handoff, incomplete-fork, and
+  worktree-free role reservations are deliberately excluded, even when a
+  source pane is gone. No Herdr operation is invoked.
+- Nobody left owning the worker. The free session lease is the load-bearing
+  proof, because the supervisor and its pi child both inherit it; the saved
+  status adds an empty `error`, no live recorded supervisor or pi process,
+  and an existing native v3 session whose header matches the saved session
+  ID and worktree (and fork metadata when forked). A cleanly `stopped` worker
+  qualifies, and so does one whose supervisor is simply gone, whose saved
+  phase still says `idle`, `working`, `starting`, `blocked` or `parked` and
+  whose socket no longer answers -- `rpc stop` can never reach that one, so
+  requiring `stopped` left it with no cleanup path at all. `failed`,
+  `stopping`, an unconfirmed graceful stop, errored or missing/corrupt
+  status, and a missing session file still do not qualify.
 - A closed task and complete accepted/rejected request receipts. Ambiguous
   intents, malformed/missing receipt storage and unknown artifacts refuse
   maintenance; reconciliation is never replaced with replay.
-- Canonical, regular private artifacts, not symlinks or hard links.
+- Canonical, regular private artifacts, not symlinks or hard links. The
+  configured repository path is the exception: it's the operator's own path
+  and may be a symlink to another disk, so cleanup resolves it. The worktree
+  removal will act on stays strictly canonical.
 
 Never deleted or rewritten: `worker.json`, `status.json`, `lease`, `parked`,
 `requests/`, `sessions/`, external/TUI sessions, inbox archives, or coordinator
@@ -99,16 +126,46 @@ are intentionally not subject to automatic expiry.
 ## Worktree removal and interrupted cleanup
 
 Cleanup additionally checks the configured repository, linked-checkout
-registration, branch, unlocked state, and clean status including **ignored and
-untracked files** and submodules. The exact head must either be an ancestor of
-the configured base or match a merged PR whose merge commit is in that base.
-A merged PR with the same branch name but a different head is insufficient.
-Cleanup does not fetch or mutate base refs: stale evidence requires a separate
-fetch/review before retrying. Git/GitHub lookup errors fail closed.
+registration, unlocked state, and clean status including **ignored and
+untracked files** and submodules.
+
+**The branch name proves nothing, in either direction.** Workers rename the
+local branch to the neutral name they push more often than not, so the
+checked-out branch needn't be the one dispatch created, and the merged pull
+request is found by the exact head commit
+(`repos/{owner}/{repo}/commits/<sha>/pulls`) rather than by any branch name.
+A detached head still stays, because then the worktree's own reflog may be the
+only place some commit is named. What counts as landed:
+
+- the head itself is in the repository's base or in origin's copy of it. The
+  base is resolved per repository the way dispatch resolves it, following
+  `origin/HEAD`, because some repositories call it `master`; and a fetch
+  moves only origin's copy, so checking the local branch alone made "fetch and
+  retry" advice that could not work; or
+- a merged pull request has this exact commit as its head, and its merge
+  commit is in one of those two refs. A pull request that merely contains the
+  commit, or merged at a different head, proves nothing about the commits
+  after it, which is what keeps post-merge work.
+
+Cleanup does not fetch or mutate base refs: a merge commit that hasn't arrived
+yet is reported as exactly that, with the fetch left to the operator. GitHub
+not knowing the commit at all means the head was never pushed there, and the
+report says so; other lookup errors fail closed.
+
+Uncommitted tracked changes and untracked files always keep a checkout, and
+the refusal names them. Ignored files keep it too, unless every one sits under
+known build output -- `node_modules/`, `target/`, `dist/`, `build/`,
+`generated-src/`, the usual tool caches, `.terraform/providers/` and
+`.wrangler/tmp/`, a deliberately short list. Local state under `.wrangler/` or
+`.terraform/` doesn't qualify, and neither do browser snapshots, notes or an
+`.env`. The preview names every build-output directory removal will take, and
+the recheck before removal compares the ignored count as well as the
+directories, so a tree something is still writing to stays.
 
 After verification it durably writes `cleanup.json` with the selected head,
-repository and path, rechecks the closed task, worktree status (including
-ignored files), head and branch, then calls Git's non-force `worktree remove`
+branch, repository and path, rechecks the closed task, worktree status
+(including ignored files), head and branch, then calls Git's non-force
+`worktree remove`
 on that one path and saves completion. Git status uses `--no-optional-locks`
 so previews do not refresh the index. **The branch is never deleted.** Sessions
 and receipts remain viewable after removal. Git's per-worktree administration,

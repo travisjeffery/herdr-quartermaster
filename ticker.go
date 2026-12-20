@@ -1558,8 +1558,13 @@ func (t Ticker) leftActive(st *TickerState, id string, prev Snapshot, agents map
 		if prev.PRState == "MERGED" {
 			summary += fmt.Sprintf(" after PR #%d merged", prev.PRNumber)
 		}
-		// The coordinator may have resolved it before this pass saw it close.
-		if role, rerr := t.cfg.resolveRoleForTask(b, ""); rerr == nil && !role.Worktree {
+		// A native worker comes first, whatever its role: resolve refuses
+		// its reservation by design and the ticker never runs maintenance,
+		// so the notice has to name the explicit cleanup (or say plainly
+		// that there's nothing to clean up) instead.
+		if suffix, native := rpcClosedSuffix(id); native {
+			summary += suffix
+		} else if role, rerr := t.cfg.resolveRoleForTask(b, ""); rerr == nil && !role.Worktree {
 			if _, ok := hasRoleDir(id); ok {
 				summary += fmt.Sprintf("; run `quartermaster resolve %s` to remove its role directory", id)
 			} else {

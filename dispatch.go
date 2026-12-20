@@ -570,9 +570,11 @@ func recordPaneWorker(rec workerSession, kind, host string, opened Opened) {
 // task's branch, never the main checkout or a workspace other agents share.
 // force resolves an open task or a working agent's, and removes a worktree
 // with modified or untracked files; without it, a dirty worktree is kept.
+// A native worker is answered by rpcResolveNative instead: maintenance stays
+// explicit, but the answer names the command that works.
 func resolve(cfg Config, h Herdr, id string, force bool) (_ string, err error) {
-	if rpcExists(id) {
-		return "", fmt.Errorf("native RPC worktree retained for session recovery; stop with quartermaster rpc stop %s before explicit cleanup (docs/pi-rpc.md)", id)
+	if msg, err, native := rpcResolveNative(id); native {
+		return msg, err
 	}
 	b, err := Tasks{}.Show(id)
 	if err != nil {

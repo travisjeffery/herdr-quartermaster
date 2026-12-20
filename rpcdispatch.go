@@ -1024,13 +1024,23 @@ func rpcCmd(cfg Config, pos []string, by string, out io.Writer) error {
 func init() {
 	registerCommand(registeredCommand{Name: "rpc", documented: true, Run: func(env commandEnv, args []string) error {
 		cfg := env.Cfg
+		args, all := rpcExtractAll(args)
 		g, _, pos, err := parseGenericFlags(env.Name, args)
 		if err != nil {
 			return err
 		}
+		if all && (len(pos) != 1 || pos[0] != "cleanup") {
+			return errors.New("usage: rpc cleanup --all [--yes] [--json] (--all takes no task, and no other rpc command has it)")
+		}
 		if len(pos) > 0 && (pos[0] == "retain" || pos[0] == "cleanup") {
 			if *g.force {
 				return errors.New("RPC maintenance has no force override")
+			}
+			if all {
+				if *g.maxBytes != 0 {
+					return errors.New("--max-bytes is only for rpc retain")
+				}
+				return rpcCleanupAllCmd(cfg, *g.by, *g.yes, *g.jsonFlag, os.Stdout)
 			}
 			return rpcMaintenanceCmd(cfg, pos, *g.by, *g.yes, *g.maxBytes, os.Stdout)
 		}
