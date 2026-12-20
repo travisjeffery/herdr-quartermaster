@@ -120,6 +120,13 @@ func classifyQueueRow(r boardRow) queueItem {
 		row:    r,
 		search: searchText(r.task.ID, r.task.Title),
 	}
+	if r.task.ID == layer2Target {
+		// Layer 2's own questions: its row's line says what they are,
+		// orphaned ones included.
+		it.kind = queueKindPrompt
+		it.summary = r.line
+		return it
+	}
 	if r.agent != nil && r.agent.Status == "blocked" {
 		it.kind = queueKindPrompt
 		it.summary = "worker blocked at approval prompt"

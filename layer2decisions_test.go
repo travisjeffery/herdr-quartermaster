@@ -3,7 +3,9 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"log"
 	"net/http"
 	"os/exec"
 	"strings"
@@ -77,11 +79,11 @@ func TestLayer2DialogPrompt(t *testing.T) {
 func TestTakeLayer2DialogLifecycle(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	now := time.Now().UTC()
-	d, replay, err := takeLayer2Dialog(guardAskDialog, now)
+	d, replay, err := takeLayer2Dialog(guardAskDialog, "", now)
 	if err != nil || replay != nil || d.Raised != 1 || d.Answer != nil || d.Hash != guardAskDialog.prompt().Hash {
 		t.Fatalf("first raise = %+v %v %v", d, replay, err)
 	}
-	d, replay, err = takeLayer2Dialog(guardAskDialog, now.Add(time.Minute))
+	d, replay, err = takeLayer2Dialog(guardAskDialog, "", now.Add(time.Minute))
 	if err != nil || replay != nil || d.Raised != 2 || !d.RaisedAt.Equal(now) {
 		t.Fatalf("raised again = %+v %v %v", d, replay, err)
 	}
@@ -89,11 +91,11 @@ func TestTakeLayer2DialogLifecycle(t *testing.T) {
 	if _, err := answerLayer2(env, "1", d.Hash, "alice", ""); err != nil {
 		t.Fatal(err)
 	}
-	_, replay, err = takeLayer2Dialog(guardAskDialog, time.Now().UTC())
+	_, replay, err = takeLayer2Dialog(guardAskDialog, "", time.Now().UTC())
 	if err != nil || replay == nil || replay.Choice != 1 || replay.Label != "Yes, run it" || replay.By != "alice" {
 		t.Fatalf("return after the answer = %+v %v", replay, err)
 	}
-	d, replay, err = takeLayer2Dialog(guardAskDialog, time.Now().UTC())
+	d, replay, err = takeLayer2Dialog(guardAskDialog, "", time.Now().UTC())
 	if err != nil || replay != nil || d.Answer != nil || d.Raised != 1 {
 		t.Fatalf("the answer was given twice: %+v %+v %v", d, replay, err)
 	}
@@ -101,7 +103,7 @@ func TestTakeLayer2DialogLifecycle(t *testing.T) {
 	if _, err := answerLayer2(env, "2", d.Hash, "alice", ""); err != nil {
 		t.Fatal(err)
 	}
-	d, replay, err = takeLayer2Dialog(guardAskDialog, time.Now().Add(layer2AnswerTTL+time.Minute))
+	d, replay, err = takeLayer2Dialog(guardAskDialog, "", time.Now().Add(layer2AnswerTTL+time.Minute))
 	if err != nil || replay != nil || d.Answer != nil {
 		t.Fatalf("an expired answer was given: %+v %+v %v", d, replay, err)
 	}
@@ -114,7 +116,7 @@ func TestAnswerLayer2(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	env := promptEnv{cfg: Config{Operator: "alice"}}
 	now := time.Now().UTC()
-	d, _, err := takeLayer2Dialog(guardAskDialog, now)
+	d, _, err := takeLayer2Dialog(guardAskDialog, "", now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +150,7 @@ func TestAnswerLayer2(t *testing.T) {
 		t.Fatalf("journal = %+v %v", recs, err)
 	}
 
-	input, _, err := takeLayer2Dialog(layer2Dialog{Method: "input", Title: "Branch name?"}, now)
+	input, _, err := takeLayer2Dialog(layer2Dialog{Method: "input", Title: "Branch name?"}, "", now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +170,7 @@ func TestAnswerLayer2(t *testing.T) {
 func TestRaiseLayer2DecisionAndDeskView(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	now := time.Now().UTC()
-	d, _, _ := takeLayer2Dialog(guardAskDialog, now)
+	d, _, _ := takeLayer2Dialog(guardAskDialog, "", now)
 	tapped := 0
 	tap := func(p ApprovalPrompt) []DeskTapLink {
 		tapped++
@@ -225,8 +227,8 @@ func TestLayer2PromptRouting(t *testing.T) {
 		t.Fatalf("no question: err = %v", err)
 	}
 	now := time.Now().UTC()
-	first, _, _ := takeLayer2Dialog(guardAskDialog, now)
-	second, _, _ := takeLayer2Dialog(layer2Dialog{Method: "confirm", Title: "Push?"}, now.Add(time.Second))
+	first, _, _ := takeLayer2Dialog(guardAskDialog, "", now)
+	second, _, _ := takeLayer2Dialog(layer2Dialog{Method: "confirm", Title: "Push?"}, "", now.Add(time.Second))
 	p, host, a, err := workerPrompt(env, layer2Target)
 	if err != nil || p.Hash != first.Hash || host != localHost || a.Name != layer2Target || a.Status != "blocked" {
 		t.Fatalf("workerPrompt = %+v %s %+v %v", p, host, a, err)
@@ -255,7 +257,7 @@ func TestLayer2PromptRouting(t *testing.T) {
 func TestTapAnswersLayer2Question(t *testing.T) {
 	s := testTapServer(t, &fakePane{}, "iphone181")
 	now := time.Now().UTC()
-	d, _, err := takeLayer2Dialog(guardAskDialog, now)
+	d, _, err := takeLayer2Dialog(guardAskDialog, "", now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,8 +312,21 @@ func TestCoordinatorExecRoutesDialogsToTheDesk(t *testing.T) {
 		t.Fatalf("desk event = %+v", e)
 	}
 	execEventually(t, "the delegation runs", func() bool { return delegationState(t, first.ID) == DelegationRunning })
-	if st := execStatus(t); st.Error != "" || !st.Alive {
+	st := execStatus(t)
+	if st.Error != "" || !st.Alive {
 		t.Fatalf("the dialog left the supervisor %+v", st)
+	}
+	// It records the session that asked, which is running, so neither the
+	// view nor the ticker takes it for an orphan.
+	if d, _ := loadLayer2Decision(hash); len(d.Sessions) != 1 || d.Sessions[0] != st.SessionFile || st.SessionFile == "" || readLayer2Liveness().orphaned(d) {
+		t.Fatalf("decision sessions = %q, supervisor's %q, orphaned %v", d.Sessions, st.SessionFile, readLayer2Liveness().orphaned(d))
+	}
+	layer2LastOrphanSweep.Store(0)
+	if err := layer2OrphanTickHook(Ticker{log: log.New(io.Discard, "", 0)}, tickPass{Now: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if d, _ := loadLayer2Decision(hash); d.Answer != nil {
+		t.Fatalf("the ticker retired a running session's question: %+v", d.Answer)
 	}
 
 	// Layer 2 keeps taking delegations, and the same question raised again
@@ -373,7 +388,7 @@ func TestCoordinatorExecRoutesDialogsToTheDesk(t *testing.T) {
 func TestCoordinatorExecAnnouncesAnswersGivenWhileDown(t *testing.T) {
 	h := newExecHarness(t)
 	now := time.Now().UTC()
-	d, _, err := takeLayer2Dialog(guardAskDialog, now)
+	d, _, err := takeLayer2Dialog(guardAskDialog, "", now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -427,8 +442,8 @@ func TestCoordinatorExecDeclinesWhenItCannotRecord(t *testing.T) {
 func TestBoardAnswersLayer2Questions(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	now := time.Now().UTC()
-	first, _, _ := takeLayer2Dialog(guardAskDialog, now)
-	second, _, _ := takeLayer2Dialog(layer2Dialog{Method: "confirm", Title: "Push?"}, now.Add(time.Second))
+	first, _, _ := takeLayer2Dialog(guardAskDialog, "", now)
+	second, _, _ := takeLayer2Dialog(layer2Dialog{Method: "confirm", Title: "Push?"}, "", now.Add(time.Second))
 	pending, _ := pendingLayer2Decisions()
 
 	rows := buildRows(Config{}, boardData{Layer2: pending}, sortPriority)
@@ -479,7 +494,7 @@ func TestLayer2DecisionsPrune(t *testing.T) {
 	if err := withLayer2Decisions(func() error { return errors.Join(saveLayer2Decision(spent), saveLayer2Decision(waiting)) }); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := takeLayer2Dialog(guardAskDialog, time.Now().UTC()); err != nil {
+	if _, _, err := takeLayer2Dialog(guardAskDialog, "", time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := loadLayer2Decision(spent.Hash); !errors.Is(err, fs.ErrNotExist) {
@@ -500,8 +515,8 @@ func TestLayer2TapLinksText(t *testing.T) {
 		t.Fatalf("nothing waiting: err = %v", err)
 	}
 	now := time.Now().UTC()
-	text, _, _ := takeLayer2Dialog(layer2Dialog{Method: "input", Title: "Branch name?"}, now)
-	ask, _, _ := takeLayer2Dialog(guardAskDialog, now.Add(time.Second))
+	text, _, _ := takeLayer2Dialog(layer2Dialog{Method: "input", Title: "Branch name?"}, "", now)
+	ask, _, _ := takeLayer2Dialog(guardAskDialog, "", now.Add(time.Second))
 	out, err := tapLinksText(cfg, promptEnv{cfg: cfg}, layer2Target, time.Now())
 	if err != nil {
 		t.Fatal(err)
@@ -517,8 +532,8 @@ func TestLayer2TapLinksText(t *testing.T) {
 func TestReconcileDeskEventsRetiresAnsweredLayer2Questions(t *testing.T) {
 	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 	now := time.Now().UTC()
-	waiting, _, _ := takeLayer2Dialog(guardAskDialog, now)
-	answered, _, _ := takeLayer2Dialog(layer2Dialog{Method: "confirm", Title: "Push?"}, now)
+	waiting, _, _ := takeLayer2Dialog(guardAskDialog, "", now)
+	answered, _, _ := takeLayer2Dialog(layer2Dialog{Method: "confirm", Title: "Push?"}, "", now)
 	for _, d := range []layer2Decision{waiting, answered} {
 		if _, err := raiseLayer2Decision(d, nil, now); err != nil {
 			t.Fatal(err)

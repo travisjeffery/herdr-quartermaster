@@ -944,6 +944,9 @@ type Layer2Answer struct {
 	Expires   time.Time `json:"expires"`
 	Announced time.Time `json:"announced,omitzero"`
 	Used      time.Time `json:"used,omitzero"`
+	// Retired, when set, makes this no answer: the decision was retired
+	// without one, for this reason.
+	Retired string `json:"retired,omitempty"`
 }
 
 type Layer2Decision struct {
@@ -953,4 +956,7 @@ type Layer2Decision struct {
 	LastRaisedAt time.Time     `json:"last_raised_at"`
 	Raised       int           `json:"raised"`
 	Answer       *Layer2Answer `json:"answer,omitempty"`
+	// Sessions are the session files of the Layer 2 pis that raised it,
+	// latest last.
+	Sessions []string `json:"sessions,omitempty"`
 }

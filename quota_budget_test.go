@@ -36,6 +36,11 @@ func TestEmptyQuotaReadingIsUnreadNotAFreshWindow(t *testing.T) {
 		"claude window without fields": parseClaudeStatusline([]byte(`{"payload":{"rate_limits":{"five_hour":{},"seven_day":{"used_percentage":0}}}}`), now),
 		"codex window without reset":   parseCodexRollout([]byte(`{"timestamp":"2026-09-25T12:01:00Z","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":0,"window_minutes":10080}}}}`)),
 		"agy window without reset":     parseAgyStatusline([]byte(`{"snapshot":{"windows":[{"kind":"weekly","used_percent":0}]}}`), now),
+		// A reset time without usage is no measurement either: reading it as
+		// 0% used would be full headroom nobody measured.
+		"claude window without usage": parseClaudeStatusline([]byte(`{"payload":{"rate_limits":{"five_hour":{"resets_at":1790360000},"seven_day":{"used_percentage":null,"resets_at":1790900000}}}}`), now),
+		"codex window without usage":  parseCodexRollout([]byte(`{"timestamp":"2026-09-25T12:01:00Z","payload":{"type":"token_count","rate_limits":{"primary":{"window_minutes":300,"resets_at":1790360000},"secondary":{"used_percent":null,"window_minutes":10080,"resets_at":1790900000}}}}`)),
+		"agy window without usage":    parseAgyStatusline([]byte(`{"snapshot":{"windows":[{"kind":"weekly","resets_at":1790900000}]}}`), now),
 	} {
 		if r == nil || len(r.Windows) != 0 {
 			t.Errorf("%s: windows = %+v, want none", name, r)
@@ -49,6 +54,15 @@ func TestEmptyQuotaReadingIsUnreadNotAFreshWindow(t *testing.T) {
 		}
 		if b := buildQuotaBudget("claude", snapshotProvider(r, now), quotaMaxAge, now, time.UTC); b.Status != quotaBudgetUnread || b.counted() {
 			t.Errorf("%s: budget = %+v, want unread", name, b)
+		}
+	}
+	// A measured 0% with a reset is a real, fresh window and stays.
+	for name, r := range map[string]*quotaReading{
+		"claude": parseClaudeStatusline([]byte(`{"payload":{"rate_limits":{"five_hour":{"used_percentage":0,"resets_at":1790360000}}}}`), now),
+		"codex":  parseCodexRollout([]byte(`{"timestamp":"2026-09-25T12:01:00Z","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":0,"window_minutes":300,"resets_at":1790360000}}}}`)),
+	} {
+		if r == nil || len(r.Windows) != 1 || r.Windows[0].Used != 0 {
+			t.Errorf("%s measured 0%%: windows = %+v, want one at 0%% used", name, r)
 		}
 	}
 }
