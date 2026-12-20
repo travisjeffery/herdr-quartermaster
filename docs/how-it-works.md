@@ -65,6 +65,8 @@ A PR gets an independent check before it counts: review and required checks. Two
 
 **Criteria at creation.** The coordinator ends every task description it writes with 2-4 checkable acceptance criteria, a bullet list under a `## Acceptance` heading: what a reader could confirm from live evidence once the work is done. Workers do the same for tasks they create for discovered work.
 
+The parser reads that section strictly, because the verifier judges exactly the text it returns. A bullet starts a criterion whatever its indent, so a nested list of gates reads as one criterion per gate. Only an indented line directly under a bullet continues it, which covers wrapped lines and an indented command or code fence. A blank line ends the current criterion, and so do an unindented line and a `###` subheading, so a paragraph after the list ("Tracked in ...") or background between two bullets never joins a criterion; bullets after such prose, or under a subheading, still count. Indent a criterion's continuation lines — an unindented wrap looks exactly like trailing prose, and the parser won't guess.
+
 **Close through quartermaster.** Workers and the coordinator close tasks with `quartermaster close <task> --reason "..." [--by worker|coordinator|<operator>]` (task commands refuse closing). (By default `operator` is `"human"`, and `"human"` / `"operator"` are always accepted; see [docs/configuration.md](configuration.md).) A tripped circuit breaker pauses an automated close; otherwise it sorts the task:
 
 | Task | What close does |

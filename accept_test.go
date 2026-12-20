@@ -25,29 +25,120 @@ import (
 )
 
 func TestAcceptanceCriteria(t *testing.T) {
-	desc := `Do the thing.
-
-## Acceptance
-
-- The flag is on in prod
-  for every tenant.
-* Dashboard shows it
-1. Runbook updated
-
-## Notes
-- not a criterion
-`
-	got := acceptanceCriteria(desc)
-	want := []string{"The flag is on in prod for every tenant.", "Dashboard shows it", "Runbook updated"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("got %q, want %q", got, want)
-	}
-	if got := acceptanceCriteria("## Problem\n- x\n"); got != nil {
-		t.Fatalf("no Acceptance section: got %q", got)
-	}
-	// A ### subheading stays inside the section.
-	if got := acceptanceCriteria("## Acceptance:\n### Must\n- a\n"); !slices.Equal(got, []string{"a"}) {
-		t.Fatalf("got %q", got)
+	for _, tc := range []struct {
+		name string
+		desc string
+		want []string
+	}{
+		{
+			name: "bullets of every marker, up to the next heading",
+			desc: "Do the thing.\n\n## Acceptance\n\n- The flag is on in prod\n  for every tenant.\n* Dashboard shows it\n1. Runbook updated\n\n## Notes\n- not a criterion\n",
+			want: []string{"The flag is on in prod for every tenant.", "Dashboard shows it", "Runbook updated"},
+		},
+		{
+			// The reported case: the verifier had to copy this paragraph back
+			// as criterion text, and the prose was judged with the criterion.
+			name: "a paragraph after the list is not part of the last criterion",
+			desc: "## Acceptance\n- The fix is merged to main with its CI run green.\n- The close and verifier tests pass on that commit.\n\nTracked in https://example.com/issues/1. Finish it under the own profile: review, merge, install, verify live, and close the issue from the pull request.\n",
+			want: []string{"The fix is merged to main with its CI run green.", "The close and verifier tests pass on that commit."},
+		},
+		{
+			name: "trailing prose stays out however it is laid out",
+			desc: "## Acceptance\n- a\n\nClose this task once it passes.\n  An indented line under that prose cannot resume the criterion.\n\nAnd a second paragraph is still prose.\n",
+			want: []string{"a"},
+		},
+		{
+			name: "prose between bullets attaches to neither",
+			desc: "## Acceptance\n- a\n\nOriginal requirement for this same lane:\nSome background the operator added later.\nSize acceptance\n- b\n- c\n",
+			want: []string{"a", "b", "c"},
+		},
+		{
+			name: "prose before the first bullet is not a criterion",
+			desc: "## Acceptance\n\n(Amended after the operator answered; the original criteria asked for more.)\n\n- a\n- b\n",
+			want: []string{"a", "b"},
+		},
+		{
+			name: "blank lines between bullets still read as one list",
+			desc: "## Acceptance\n- a\n\n- b\n\n\n- c\n",
+			want: []string{"a", "b", "c"},
+		},
+		{
+			name: "an indented line after a blank line does not continue a bullet",
+			desc: "## Acceptance\n- a\n\n  indented, but the blank line already ended it\n- b\n",
+			want: []string{"a", "b"},
+		},
+		{
+			// Real descriptions indent their wraps; the one unindented
+			// line directly under a bullet was a parenthetical saying it was
+			// not a criterion. The parser does not guess between the two.
+			name: "an unindented line under a bullet ends it",
+			desc: "## Acceptance\n- a\n(The live checks are recorded in the notes, so they are not acceptance criteria.)\n  and this cannot resume it either\n- b\n",
+			want: []string{"a", "b"},
+		},
+		{
+			name: "indented wraps join, code spans untouched",
+			desc: "## Acceptance\n- `quartermaster ticker status` reports running on the new binary, and the pid from\n  `pgrep -f 'quartermaster coordinator serve-exec'` is the same as before.\n- `grep -n '# heading' docs/x.md` prints nothing;\n\tthe defaults equal `a/b:c`.\n",
+			want: []string{
+				"`quartermaster ticker status` reports running on the new binary, and the pid from `pgrep -f 'quartermaster coordinator serve-exec'` is the same as before.",
+				"`grep -n '# heading' docs/x.md` prints nothing; the defaults equal `a/b:c`.",
+			},
+		},
+		{
+			name: "an indented command under a bullet joins it",
+			desc: "## Acceptance\n- Record the structured verdict via:\n  `quartermaster review verdict x --head abc --verdict can_merge`\n  and close yourself cleanly.\n",
+			want: []string{"Record the structured verdict via: `quartermaster review verdict x --head abc --verdict can_merge` and close yourself cleanly."},
+		},
+		{
+			name: "an indented code fence and its lines join the bullet",
+			desc: "## Acceptance\n- The check is exactly:\n  ```\n  go vet ./...\n  go test ./...\n  ```\n- b\n",
+			want: []string{"The check is exactly: ``` go vet ./... go test ./... ```", "b"},
+		},
+		{
+			name: "nested bullets are criteria of their own",
+			desc: "## Acceptance\n- All gates pass cleanly on main:\n  - `cargo fmt --all -- --check`\n  - `cargo test --locked --workspace`\n    with no test skipped\n",
+			want: []string{"All gates pass cleanly on main:", "`cargo fmt --all -- --check`", "`cargo test --locked --workspace` with no test skipped"},
+		},
+		{
+			name: "checkboxes and ordered items",
+			desc: "## Acceptance\n- [ ] a\n- [x] b\n2) c\n• d\n",
+			want: []string{"a", "b", "c", "d"},
+		},
+		{
+			name: "a subheading stays inside the section",
+			desc: "## Acceptance:\n### Must\n- a\n",
+			want: []string{"a"},
+		},
+		{
+			name: "a subheading after a bullet ends it rather than joining it",
+			desc: "## Acceptance\n- a\n### Later\nProse introducing the next group.\n- b\n",
+			want: []string{"a", "b"},
+		},
+		{
+			name: "a heading of level 2 or above leaves the section",
+			desc: "## Acceptance\n- a\n\n## Boundaries\n- may edit these files\n\n# Title\n- nor this\n",
+			want: []string{"a"},
+		},
+		{
+			name: "crlf descriptions",
+			desc: "## Acceptance\r\n- a\r\n  wrapped\r\n\r\nTracked elsewhere.\r\n",
+			want: []string{"a wrapped"},
+		},
+		{
+			name: "no Acceptance section",
+			desc: "## Problem\n- x\n",
+			want: nil,
+		},
+		{
+			name: "an Acceptance section with only prose",
+			desc: "## Acceptance\n\nDone when the operator says so.\n",
+			want: nil,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := acceptanceCriteria(tc.desc); !slices.Equal(got, tc.want) {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

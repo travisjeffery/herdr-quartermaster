@@ -1988,24 +1988,60 @@ func (v VerifierConfig) timeout() time.Duration {
 }
 
 // acceptanceCriteria are the bullet items under the description's
-// "## Acceptance" heading, up to the next heading of level 2 or above. A
-// bullet's continuation lines join it. None means the task predates criteria.
+// "## Acceptance" heading, up to the next heading of level 2 or above. None
+// means the task predates criteria.
+//
+// The grammar is deliberately the one task descriptions already use, and
+// the verifier judges exactly what it returns, so it is worth stating whole:
+//
+//   - A bullet line starts a criterion, whatever its indent. A nested list
+//     of gates under one bullet therefore reads as one criterion per gate,
+//     as it always has.
+//   - Only a line that is indented (a leading space or tab) and follows the
+//     bullet directly continues it: wrapped lines, an indented command, an
+//     indented code fence and its lines. The lines join with single spaces,
+//     so inline code spans survive untouched.
+//   - Anything else ends the current criterion without joining it. A blank
+//     line ends it, which is what keeps a paragraph after the list ("Tracked
+//     in ... Finish it under ...") out of the last criterion; so do an
+//     unindented line, even directly under a bullet, and a "###" subheading.
+//     Prose between two bullets, or before the first, is not a criterion and
+//     does not attach to the one before it, and an indented line after such
+//     prose cannot resume a criterion that has ended.
+//
+// A "###" subheading stays inside the section, so bullets under it still
+// count; a heading of level 2 or above leaves the section. An unindented
+// wrap is indistinguishable from trailing prose, so the parser does not
+// guess at one: indent a criterion's continuation lines.
 func acceptanceCriteria(desc string) []string {
 	var out []string
 	in := false
+	open := false // the last line was a bullet or one of its continuations
 	for line := range strings.SplitSeq(desc, "\n") {
 		t := strings.TrimSpace(line)
 		if strings.HasPrefix(t, "#") && !strings.HasPrefix(t, "###") {
 			in = strings.EqualFold(strings.TrimRight(t, " :"), acceptHeading)
+			open = false
 			continue
 		}
-		if !in || t == "" {
+		if !in {
+			continue
+		}
+		if t == "" || strings.HasPrefix(t, "###") {
+			open = false
 			continue
 		}
 		if item, ok := bullet(t); ok {
 			out = append(out, item)
-		} else if len(out) > 0 {
-			out[len(out)-1] += " " + t
+			open = true
+		} else if open && (line[0] == ' ' || line[0] == '\t') {
+			if last := out[len(out)-1]; last == "" {
+				out[len(out)-1] = t
+			} else {
+				out[len(out)-1] = last + " " + t
+			}
+		} else {
+			open = false
 		}
 	}
 	return out
