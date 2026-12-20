@@ -47,7 +47,9 @@ import (
 // ping lists the steer capability; a session started before it does not
 // until it reloads quartermaster's extension), and only when the sender
 // passes the steer breaker check; otherwise the message goes next_turn,
-// and tell says why. The ticker never steers on its own.
+// and tell says why. The ticker's delivery pass never steers on its own;
+// the one notice it sends itself, a task or profile changing under a
+// running worker (invalidation.go), steers at send time or is held.
 
 // Message states.
 const (
