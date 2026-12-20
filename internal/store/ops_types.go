@@ -890,6 +890,8 @@ type DesktopReceipt struct {
 	Reason     string    `json:"reason"`
 	PromptHash string    `json:"prompt_hash,omitempty"`
 	Summary    string    `json:"summary,omitempty"`
+	PR         string    `json:"pr,omitempty"`
+	Stop       string    `json:"stop,omitempty"`
 	Detected   time.Time `json:"detected"`
 	Active     bool      `json:"active"`
 	Ended      time.Time `json:"ended,omitempty"`

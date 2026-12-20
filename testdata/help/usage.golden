@@ -100,7 +100,8 @@ Usage:
   quartermaster inbox done [<task>|<file>...]          mark inbox items handled (all if none given)
   quartermaster inbox --questions [--json]             list live approval prompts and needs_me OPTIONS questions
   quartermaster notify status [--json]                 inspect configured outbound notification sinks (redacted) and delivery status
-  quartermaster notify test [--sink <name>] [--json]   send a synthetic test notification to all configured sinks (or one named sink)
+  quartermaster notify test [--sink <name>] [--json]   send a synthetic test notification to all configured sinks (or one named sink);
+                                                       --desktop [--kind needs-you|problem|done] sends one real card to this machine
   quartermaster notify events [--since N] [--limit N] [--event K,...] [--json]
                                                        inspect the durable notification event feed (read-only)
   quartermaster snooze <task> <duration> [--reason R]  park a needs_me task until duration expires or fresh activity

@@ -87,11 +87,13 @@ func TestSupervisedUnitFiles(t *testing.T) {
 				"StartLimitBurst":       "5",
 			},
 			svcs: map[string]string{
-				"Type":           "simple",
-				"ExecStart":      "%h/.local/bin/quartermaster ticker run",
-				"Restart":        "on-failure",
-				"RestartSec":     "5s",
-				"KillMode":       "process",
+				"Type":       "simple",
+				"ExecStart":  "%h/.local/bin/quartermaster ticker run",
+				"Restart":    "on-failure",
+				"RestartSec": "5s",
+				"KillMode":   "process",
+				// Desktop cards need the graphical session bus.
+				"Environment":    "DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus",
 				"TimeoutStopSec": "45s",
 			},
 		},

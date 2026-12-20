@@ -258,7 +258,7 @@ func TestDesktopRealCommandAdapter(t *testing.T) {
 		t.Fatalf("valid notifier: %+v", got)
 	}
 	args, _ := os.ReadFile(logfile)
-	if string(args) != "--app-name\nquartermaster\n--\n"+desktopTitle+"\n"+desktopBody+"\n" {
+	if string(args) != "--app-name\nquartermaster\n--urgency\nnormal\n--\n"+desktopTitle+"\n"+desktopBody+"\n" {
 		t.Fatalf("unsafe argv: %q", args)
 	}
 	os.WriteFile(file, []byte("#!/bin/sh\nexit 1\n"), 0700)

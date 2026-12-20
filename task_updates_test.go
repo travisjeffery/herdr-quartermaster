@@ -89,7 +89,7 @@ func TestTaskUpdatesPrivateDelivery(t *testing.T) {
 	deny := false
 	defaultPlatform = platformEnv{goos: "linux", lookPath: func(string) (string, error) { return "/fixture/notify-send", nil }, runNotify: func(_ context.Context, _ string, args ...string) desktopResult {
 		calls++
-		if !slices.Equal(args, []string{"--app-name", toolName, "--", "Quartermaster Desk", "Attention requested. Open your authenticated Desk to review."}) {
+		if !slices.Equal(args, []string{"--app-name", toolName, "--urgency", "normal", "--", "Quartermaster Desk", "Attention requested. Open your authenticated Desk to review."}) {
 			t.Fatalf("non-generic OS submission %q", args)
 		}
 		if deny {

@@ -2,15 +2,33 @@
 
 The ticker sends local desktop notifications (`notify-send`) for both:
 
-1. **Current blockers:** `needs_me` tasks, `blocked` tasks, and workers waiting
-   at an approval/question prompt, including native pi RPC workers.
-2. **Event-driven PR milestones:**
-   - **PR merged** (`pr_merged`)
-   - **PR green & awaiting review** (`pr_green`) — open, non-draft PR with
-     passing checks, no failing/pending checks, no requested changes, no merge
-     conflicts, and no known open review threads
-   - **PR ready to merge** (`pr_ready`) — open PR satisfying merge readiness
-     (takes precedence over `pr_green` when both occur on the same tick)
+1. **Work that needs you:** questions and stop lines that aren't held for a
+   decision batch, workers waiting for approval, and a decision batch with
+   decisions waiting. These cards are critical and wait until you dismiss them.
+2. **Problems:** blocked tasks and work that stopped and was parked. Quota
+   warnings and backup warnings in the hourly digest keep their existing routes.
+3. **Finished work:** merged PRs, PRs ready to merge, and tasks that close
+   without a merged PR already announced for them. Finished work is quiet,
+   except that ready to merge uses ordinary urgency because a person may be
+   the next move.
+
+Checks going green don't make a desktop or browser card by default. Green
+often lands seconds before ready to merge, so its own card mostly repeats the
+next one. The event feed, Desk updates, digest and configured sinks still carry
+`pr_green`; set `[desktop] pr_green = true` to restore the card. Routine
+progress, heartbeats, worker turns, ordinary red CI that a worker can fix,
+backlog expiries and bulk closes don't interrupt you either. A pass that closes
+more than 12 followed tasks treats that as an operation you just ran, not as a
+pile of individual finishes.
+
+One card covers one coalesced batch. Several tasks pointing at one PR announce
+that PR once, a merge replaces that PR's earlier green or ready line, and a task
+that closes after its merge was announced doesn't announce itself again. Herdr
+doesn't toast a transition the desktop pipeline already has a milestone for; it
+still covers failed runs, human review and unsafe auto-merge. Where the daemon
+supports it, clicking a card opens the Desk, or the relevant task when one task
+is clearly the point. Only a plain HTTP or HTTPS URL without credentials can
+ride that click.
 
 Blocker reconciliation runs independently of transition-event suppression,
 coordinator inbox delivery, and headless enrollment. It never prompts,
@@ -23,25 +41,42 @@ ticker never replays historical PR states.
 
 ## Configuration
 
-All desktop alerts are enabled by default and configurable under `[desktop]` in
+Desktop alerts are configurable under `[desktop]` in
 `~/.config/quartermaster/config.toml`:
 
 ```toml
 [desktop]
 enabled = true             # master switch for ticker notify-send alerts
 pr_merged = true           # notify when a tracked PR merges
-pr_green = true            # notify when an open non-draft PR is green & awaiting review
+pr_green = false          # optional: checks green & awaiting review (feed and digest always carry it)
 pr_ready = true            # notify when an open PR is ready to merge
 needs_me = true            # notify when a task enters needs_me or a worker hits an approval prompt
 blocked = true             # notify when a task enters blocked status
 quota = true               # notify once when a provider's quota is projected to run out before its window resets
-needs_me_summary = true    # include task ID + concise 1-line sanitized question/reason on needs_me
+task_done = true           # notify when followed work finishes without an announced merged PR
+needs_me_summary = true    # include a concise 1-line sanitized question; false also hides the stop-line category
+# quiet_hours = "23:00-07:30" # optional local window; holds cards, doesn't drop them
 cooldown_seconds = 60      # minimum interval between desktop notifications (coalesces bursts; 0 disables)
 ```
 
-Negative `cooldown_seconds` fails closed on config load. Slack delivery in the
-hourly digest is unaffected; ticker milestone alerts use local `notify-send`
-only.
+Negative `cooldown_seconds` and a malformed `quiet_hours` fail closed on config
+load. Quiet hours have no default, because guessing when you sleep would silence
+the feature for someone working late. During the window, desktop and browser
+cards wait rather than disappearing: work still waiting at the end arrives as
+one coalesced card, while an episode resolved meanwhile doesn't arrive at all.
+Webhook and command sinks aren't held, since they feed automation rather than
+your attention. The scheduled decision batch and quota warning still send on the
+desktop. Your notification daemon's Do Not Disturb and fullscreen handling apply
+on top of all of this, and they win.
+
+`quartermaster notify test --desktop [--kind needs-you|problem|done]` sends one
+real card to the local daemon without recording a task, feed event or receipt.
+An explicit test ignores quiet hours; Do Not Disturb still belongs to the daemon.
+Submission isn't proof that you saw it.
+
+Slack delivery in the hourly digest is unaffected; ticker milestone alerts use
+local `notify-send` only. On macOS the adapter still uses `osascript`, which
+can't provide urgency, a card that waits, or a click.
 
 ## Evidence, not task state
 
@@ -78,7 +113,7 @@ inventing task state.
 
 Each current episode or milestone gets at most three **safe** attempts:
 immediate, after one minute, then after five minutes. Every attempt coalesces
-all due episodes and milestones into one concise single-line local notification
+all due episodes and milestones into one concise local notification
 (capped at five entries plus a `+N more` count), globally rate-limited by
 `[desktop] cooldown_seconds` (default one minute). Bursts arriving during the
 cooldown are durably recorded and coalesced into the next notification rather
@@ -100,13 +135,14 @@ visibility/readback must be confirmed separately by the operator.
 ## Delivery, sanitization, and failure recovery
 
 The adapter uses `notify-send`, the same local desktop convention as the digest,
-without requiring a Herdr pane or a headless service. The ticker's environment
-must find the notifier and reach the desktop user session. It has a three-second
+without requiring a Herdr pane or a headless service. The ticker unit sets
+`DBUS_SESSION_BUS_ADDRESS` to the user session bus, matching the digest unit,
+rather than relying on libnotify to guess it. It has a three-second
 timeout, passes `--` before title and body, uses no shell evaluation, and has
 no Slack/email fallback.
 
-- **`needs_me` alerts** include the task ID and a concise, single-line sanitized
-  summary of the live question or `RUN:` reason. Complete values are sanitized
+- **`needs_me` alerts** include a concise, single-line sanitized
+  summary of the live question or `RUN:` reason, plus the stop line in words when one is known. Complete values are sanitized
   before truncation: tap URLs (`/tap/...`, `/tap-links/...`, `/inbox/...`,
   tailnet addresses and `.ts.net` links), generic URLs, signed tokens, bearer
   and basic credentials, API keys, passwords, private keys, cookies, ANSI
@@ -116,8 +152,8 @@ no Slack/email fallback.
 - **`blocked` and `worker_blocked` alerts** keep fixed generic wording: commands
   awaiting approval, subprocess output, and transcripts never appear on the
   desktop.
-- **PR milestone alerts** show the task ID, `owner/repo#N`, milestone status,
-  and (for merged/green PRs) a sanitized short PR title.
+- **PR milestone alerts** name `owner/repo#N`, the milestone, and a sanitized
+  short PR title where one is available. Cards don't lead with internal task IDs.
 
 The ticker log records failed/unknown outcomes and storage errors with the
 report command. For `notifier-unavailable`, restore the executable/PATH and wait

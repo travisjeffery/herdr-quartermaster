@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"embed"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -227,11 +229,51 @@ func (p platformEnv) copyClipboard(text string) error {
 	return lastErr
 }
 
+// desktopNotification is one local notice, with how hard it may push.
+// Urgency is the freedesktop word ("low", "normal", "critical"; empty is
+// normal). Sticky asks the daemon to keep the card until the operator
+// dismisses it, which is only for work that cannot move without them:
+// a card that expires in seconds is no use to someone in another app.
+// Open is a non-secret URL a click should open, when the shell supports
+// click commands; other daemons ignore the hint and the card still shows.
+type desktopNotification struct {
+	Title   string
+	Body    string
+	Urgency string
+	Sticky  bool
+	Open    string
+	Task    string // where a click should land, when one task is the point
+}
+
+func (n desktopNotification) urgency() string {
+	switch n.Urgency {
+	case "low", "critical":
+		return n.Urgency
+	default:
+		return "normal"
+	}
+}
+
+// desktopOpenURL accepts only a plain http(s) URL with no credentials, so a
+// signed or secret link can never ride a notification click.
+func desktopOpenURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || strings.ContainsAny(raw, " \t\r\n") {
+		return ""
+	}
+	return u.String()
+}
+
 // desktopNotificationCommand returns the OS command and argv to display a local
 // desktop notification. On macOS, title and body are passed through osascript's
 // `on run argv` handler after `--` so untrusted text is never interpolated into
-// AppleScript source or a shell command.
+// AppleScript source or a shell command; osascript offers no urgency, sticky
+// card or click, so those fields don't apply there.
 func (p platformEnv) desktopNotificationCommand(title, body string) (string, []string, error) {
+	return p.desktopNotificationCommandFor(desktopNotification{Title: title, Body: body})
+}
+
+func (p platformEnv) desktopNotificationCommandFor(n desktopNotification) (string, []string, error) {
 	p = p.withDefaults()
 	switch p.goos {
 	case "darwin":
@@ -240,11 +282,29 @@ func (p platformEnv) desktopNotificationCommand(title, body string) (string, []s
 			"-e", "display notification (item 2 of argv) with title (item 1 of argv)",
 			"-e", "end run",
 			"--",
-			title,
-			body,
+			n.Title,
+			n.Body,
 		}, nil
 	case "linux":
-		return "notify-send", []string{"--app-name", toolName, "--", title, body}, nil
+		// The app name stays "quartermaster" even for critical cards. Some
+		// shells let a bare notify-send critical alert through Do Not
+		// Disturb; a named app doesn't get that pass, and the operator's
+		// quiet setting should win over ours.
+		args := []string{"--app-name", toolName, "--urgency", n.urgency()}
+		if n.Sticky {
+			// Expire 0 is the freedesktop "never expires". The sticky hint
+			// says the same thing to shells that clamp a requested timeout
+			// to their own maximum; daemons that don't know it ignore it.
+			args = append(args, "--expire-time", "0", "--hint", "boolean:omarchy-sticky:true")
+		}
+		if open := desktopOpenURL(n.Open); open != "" {
+			// A standard action needs notify-send to stay alive waiting for
+			// the click, which a ticker shouldn't do. Shells that accept a
+			// click command as a hint open the desk; the rest ignore it.
+			argv, _ := json.Marshal([]string{"xdg-open", open})
+			args = append(args, "--hint", "string:omarchy-exec-argv:"+string(argv))
+		}
+		return "notify-send", append(args, "--", n.Title, n.Body), nil
 	default:
 		return "", nil, fmt.Errorf("desktop notification: unsupported OS %q", p.goos)
 	}
@@ -281,8 +341,12 @@ func (p platformEnv) sendDesktopNotification(ctx context.Context, title, body st
 // failure to start is retry-safe ("failed"), while timeout or non-zero exit
 // after starting is ambiguous ("unknown").
 func (p platformEnv) sendDesktopNotificationResult(ctx context.Context, title, body string) desktopResult {
+	return p.sendDesktopNoticeResult(ctx, desktopNotification{Title: title, Body: body})
+}
+
+func (p platformEnv) sendDesktopNoticeResult(ctx context.Context, n desktopNotification) desktopResult {
 	p = p.withDefaults()
-	bin, args, err := p.desktopNotificationCommand(title, body)
+	bin, args, err := p.desktopNotificationCommandFor(n)
 	if err != nil {
 		return desktopResult{"failed", "notifier-unavailable"}
 	}

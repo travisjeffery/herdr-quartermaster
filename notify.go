@@ -856,6 +856,10 @@ func formatNotifyItemsMessage(items []notifyPendingItem) (string, string) {
 			return "Quartermaster: PR ready to merge", it.Summary
 		case "pr_green":
 			return "Quartermaster: PR green, awaiting review", it.Summary
+		case notifyReasonTaskDone:
+			return "Quartermaster: done", it.Summary
+		case desktopReasonDelegationStalled:
+			return "Quartermaster: work stopped", it.Summary
 		default:
 			return "Quartermaster: notification", it.Summary
 		}
@@ -1518,7 +1522,39 @@ func runNotifyTest(ctx context.Context, cfg Config, env notifyEnv, sinkFilter st
 	return nil
 }
 
-const notifyUsage = "usage: quartermaster notify status [--json] | quartermaster notify test [--sink <name>] [--json] | quartermaster notify events [--since <seq>] [--limit <N>] [--event <kinds>] [--json]"
+const notifyUsage = "usage: quartermaster notify status [--json] | quartermaster notify test [--sink <name>] [--desktop [--kind needs-you|problem|done]] [--json] | quartermaster notify events [--since <seq>] [--limit <N>] [--event <kinds>] [--json]"
+
+// runNotifyDesktopTest sends one real desktop card of the named kind, so
+// the operator can see whether the daemon, the urgency and the click work
+// on this machine instead of trusting a submitted receipt. It records
+// nothing: no feed event, no receipt, no task. An explicit test also
+// ignores quiet hours, because someone asking to see a card has already
+// decided; Do Not Disturb still belongs to the daemon.
+func runNotifyDesktopTest(cfg Config, kind string, out io.Writer, submit func(desktopNotification) desktopResult) error {
+	var items []noticeItem
+	switch kind {
+	case "", "done":
+		kind = "done"
+		items = []noticeItem{{Reason: notifyReasonTaskDone, Summary: "Desktop notifications work on this machine"}}
+	case "needs-you":
+		items = []noticeItem{{Reason: "needs_me", Summary: "This is a test. A real question waits here until you dismiss it, and a click opens the desk where the shell supports it."}}
+	case "problem":
+		items = []noticeItem{{Reason: desktopReasonDelegationStalled, Summary: "This is a test — work stopped and was parked: no progress for 5m"}}
+	default:
+		return fmt.Errorf("unknown --kind %q: use needs-you, problem or done", kind)
+	}
+	n, _ := formatNotice(items, cfg.Desktop)
+	if submit == nil {
+		submit = desktopSubmitter(cfg)
+	}
+	r := submit(n)
+	if r.State != "submitted" {
+		return fmt.Errorf("desktop notification %s (%s); is a notification daemon running in this session?", r.State, r.Reason)
+	}
+	fmt.Fprintf(out, "sent a %s test card (%s urgency%s). Submitted isn't proof you saw it — if no card appeared, check Do Not Disturb and the daemon's history.\n",
+		kind, n.urgency(), map[bool]string{true: ", waits until dismissed"}[n.Sticky])
+	return nil
+}
 
 func notifyCmd(cfg Config, env notifyEnv, args []string, out io.Writer) error {
 	if len(args) == 0 {
@@ -1546,6 +1582,8 @@ func notifyCmd(cfg Config, env notifyEnv, args []string, out io.Writer) error {
 		fs := flag.NewFlagSet("notify test", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
 		sink := fs.String("sink", "", "target one configured sink by name")
+		desktop := fs.Bool("desktop", false, "send one real desktop card instead of the sinks")
+		kind := fs.String("kind", "", "desktop test kind: needs-you, problem or done")
 		asJSON := fs.Bool("json", false, "emit JSON output")
 		pos, err := interspersed(fs, rest)
 		if err != nil {
@@ -1553,6 +1591,18 @@ func notifyCmd(cfg Config, env notifyEnv, args []string, out io.Writer) error {
 		}
 		if len(pos) != 0 {
 			return errors.New(notifyUsage)
+		}
+		if *desktop {
+			if *sink != "" {
+				return errors.New("--desktop sends to this machine's daemon, so it takes no --sink")
+			}
+			if *asJSON {
+				return errors.New("--desktop has no JSON report; the card itself is the result")
+			}
+			return runNotifyDesktopTest(cfg, *kind, out, nil)
+		}
+		if *kind != "" {
+			return errors.New("--kind names the desktop test card; add --desktop")
 		}
 		return runNotifyTest(context.Background(), cfg, env, *sink, out, *asJSON)
 	case "events":

@@ -25,6 +25,8 @@
   const LENS_KEY = 'qm_desk_lens_v1';
   const FOLD_KEY = 'qm_desk_folded_v1';
   const THEME_KEY = 'qm_desk_theme_v1';
+  const NOTIFY_KEY = 'qm_desk_notify_v1';
+  const NOTIFY_SEQ_KEY = 'qm_desk_notify_seq_v1';
   const FORM_MEDIA = 'application/vnd.quartermaster.backlog-form+json';
   const RESULT_MEDIA = 'application/vnd.quartermaster.backlog-result+json';
   // How often the poll timer looks at whether a poll is due (desk_model.js
@@ -324,6 +326,7 @@
     changeTimer = 0;
     const change = pendingChange;
     if (!change) return;
+    void checkNotifications();
     if (document.hidden) { pendingChange = null; return; } // a hidden page refetches when it is shown again
     // An answer is on its way: its own refresh follows, and a snapshot
     // fetched now could bring the answered item back.
@@ -331,11 +334,12 @@
     pendingChange = null;
     void load();
     void loadUpdates();
+    void checkNotifications(true);
     const task = focusTask();
     if (M.changeTouches(change, task)) wantDetail(task, true);
   }
   function connectChanges() {
-    if (changeES || document.hidden || !window.EventSource) return;
+    if (changeES || (document.hidden && !notifyOn()) || !window.EventSource) return;
     const es = new window.EventSource('/desk/stream');
     changeES = es;
     es.onopen = () => {
@@ -362,6 +366,111 @@
     changeES?.close();
     changeES = null;
     live = false;
+  }
+
+
+  // ---- browser notifications ----
+
+  // Opt-in, per browser, and only while this tab is open. There is no
+  // service worker or push service behind the desk, so a closed tab can't
+  // be woken; what this covers is the operator working in another app or
+  // another tab, which is when the page used to go silent entirely -- it
+  // closed its stream on hide and stopped polling. With notifications on,
+  // the change stream stays up while hidden and a slow poll backs it up,
+  // because browsers throttle timers in hidden tabs and a stream can die
+  // without an error.
+  const NOTIFY_POLL_MS = 30000;
+  let lastNotifyAt = 0;
+  let notifyBusy = false;
+  const notifySupported = () => 'Notification' in window && window.isSecureContext !== false;
+  const notifyOn = () => notifySupported() && storage.get(NOTIFY_KEY) === 'on' && window.Notification.permission === 'granted';
+  const notifyCursor = () => Number(storage.get(NOTIFY_SEQ_KEY)) || 0;
+
+  function renderNotify() {
+    const b = $('btn-notify');
+    if (!b) return;
+    if (!notifySupported()) { b.hidden = true; return; }
+    b.hidden = false;
+    const denied = window.Notification.permission === 'denied';
+    b.textContent = notifyOn() ? 'Notifications on' : 'Notifications';
+    b.title = denied
+      ? 'This browser blocked notifications for the desk; allow them in the site settings'
+      : notifyOn()
+        ? 'Needs you, problems and finished work, while this tab is open and not focused. Click to turn off.'
+        : 'Get a browser notification when work needs you, stops, or finishes while you are in another app';
+    b.setAttribute('aria-pressed', notifyOn() ? 'true' : 'false');
+  }
+
+  function showNotification(card) {
+    let n;
+    try {
+      n = new window.Notification(card.title, {
+        body: card.body,
+        tag: card.tag,
+        renotify: true,
+        // Chrome keeps a question on screen until it's dismissed. Safari
+        // ignores this and uses its own banners, which is its call.
+        requireInteraction: !!card.urgent,
+        icon: '/desk/icon.svg',
+      });
+    } catch { return; }
+    n.onclick = () => {
+      try { window.focus(); } catch { /* the browser decides */ }
+      if (card.task) openTask(card.task);
+      n.close();
+    };
+  }
+
+  async function fetchNotifications(since) {
+    const res = await window.fetch(since == null ? '/desk/notifications.json' : `/desk/notifications.json?since=${encodeURIComponent(since)}`, { credentials: 'same-origin', headers: { Accept: 'application/json' } });
+    if (res.status === 401) { state.locked = true; return null; }
+    if (!res.ok) return null;
+    return res.json();
+  }
+
+  async function checkNotifications(force = false) {
+    if (!notifyOn() || notifyBusy) return;
+    if (!force && Date.now() - lastNotifyAt < 4000) return;
+    notifyBusy = true;
+    lastNotifyAt = Date.now();
+    try {
+      const cursor = notifyCursor();
+      const view = await fetchNotifications(cursor);
+      if (!view) return;
+      const plan = M.notificationPlan({ view, focused: !document.hidden && document.hasFocus(), cursor });
+      if (plan.cursor && plan.cursor !== cursor) storage.set(NOTIFY_SEQ_KEY, String(plan.cursor));
+      if (plan.show) showNotification(plan.show);
+    } catch { /* offline or locked; the next change or poll asks again */ } finally { notifyBusy = false; }
+  }
+
+  async function toggleNotifications() {
+    if (!notifySupported()) return;
+    if (notifyOn()) {
+      storage.set(NOTIFY_KEY, '');
+      renderNotify();
+      toast('Browser notifications off. The desktop and the digest are unchanged.');
+      if (document.hidden) disconnectChanges();
+      return;
+    }
+    if (window.Notification.permission === 'denied') {
+      toast('This browser blocked notifications for the desk. Allow them in the site settings, then try again.', 'warn');
+      return;
+    }
+    // The grant is the operator's, from their own click. Nothing here asks
+    // on page load, which is how a site earns a permanent block.
+    const permission = await window.Notification.requestPermission();
+    if (permission !== 'granted') { renderNotify(); return; }
+    storage.set(NOTIFY_KEY, 'on');
+    // Start from where the feed stands: turning this on shouldn't announce
+    // last night.
+    try {
+      const view = await fetchNotifications(null);
+      storage.set(NOTIFY_SEQ_KEY, String(view?.latest_seq || 0));
+    } catch { /* the first check baselines instead */ }
+    lastNotifyAt = Date.now();
+    renderNotify();
+    connectChanges();
+    showNotification({ title: 'Quartermaster notifications on', body: 'Needs you, problems and finished work, while this tab is open and you are somewhere else.', tag: 'quartermaster', urgent: false, task: '' });
   }
 
   // ---- task detail ----
@@ -1308,6 +1417,7 @@
     add('Start a new desk context', () => void chat?.rotate?.(), '', 'rotate session');
     add('Refresh now', () => void load(true), 'R');
     add('Switch light and dark', toggleTheme, '', 'theme');
+    if (notifySupported()) add(notifyOn() ? 'Turn browser notifications off' : 'Turn browser notifications on', () => void toggleNotifications(), '', 'notify alert ping another app');
     add('Keyboard shortcuts', openHelp, '?', 'help');
     if ($('qm-lock-btn')) add('Lock this session', () => $('qm-lock-btn').click(), '', 'passkey sign out');
     const seen = new Set();
@@ -1462,6 +1572,7 @@
     if (b.dataset.pane === 'chat') setZone('chat', { focus: false }); else { setZone('nav', { focus: false }); setPane(b.dataset.pane); }
   });
   $('btn-palette').addEventListener('click', openPalette);
+  $('btn-notify')?.addEventListener('click', () => void toggleNotifications());
   $('btn-help').addEventListener('click', openHelp);
   navList.addEventListener('focus', () => { if (state.zone !== 'nav') setZone('nav', { focus: false }); });
   for (const type of ['focus', 'blur']) $('chat-input').addEventListener(type, () => window.setTimeout(renderHints, 0));
@@ -1508,15 +1619,22 @@
   if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
   document.body.dataset.lens = state.lens;
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) { sessionsES?.close(); sessionsES = null; disconnectChanges(); return; }
+    if (document.hidden) { sessionsES?.close(); sessionsES = null; if (!notifyOn()) disconnectChanges(); return; }
     void load();
     void loadUpdates();
+    void checkNotifications(true);
     connectSessions();
     connectChanges();
   });
   window.setInterval(() => {
-    if (document.hidden) return;
     const now = Date.now();
+    // The stream is the fast path. This is the one that still works when a
+    // hidden tab's stream died quietly, at a rate a throttled timer keeps.
+    if (notifyOn() && now - lastNotifyAt >= NOTIFY_POLL_MS) void checkNotifications(true);
+    if (document.hidden) {
+      if (changeES && live && M.streamSilent({ now, lastAt: lastStreamAt })) { disconnectChanges(); connectChanges(); }
+      return;
+    }
     // A connection that died without an error (a phone that changed
     // networks) still looks open. The server pings a quiet stream, so one
     // that has said nothing is down: poll at the usual rate and reopen it.
@@ -1528,6 +1646,7 @@
   window.qmDeskApp = { state, openTask, select, load };
 
   applyAskParam();
+  renderNotify();
   render();
   if (state.zone === 'nav' && document.activeElement === document.body) navList.focus({ preventScroll: true });
   void load(true);

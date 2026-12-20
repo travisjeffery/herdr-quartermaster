@@ -532,9 +532,15 @@ func flipStalledDelegations(stalled []stalledDelegation, now time.Time, logf fun
 }
 
 func delegationStalledSummary(d Delegation, reason string) string {
-	text := fmt.Sprintf("delegation %s parked: %s", d.ID, reason)
-	if d.Task != "" {
-		text = fmt.Sprintf("%s: delegation %s parked: %s", d.Task, d.ID, reason)
+	// A person reads this card, so it names the work rather than the
+	// delegation id the journal keeps.
+	what := sanitizeDesktopLine(d.Goal, 80)
+	if what == "" || isOnlyRedacted(what) {
+		what = d.Task
+	}
+	text := "Work stopped and was parked: " + strings.TrimPrefix(reason, "stalled: ")
+	if what != "" {
+		text = what + " — " + strings.ToLower(text[:1]) + text[1:]
 	}
 	return sanitizeDesktopLine(text, desktopMaxSummaryRunes)
 }

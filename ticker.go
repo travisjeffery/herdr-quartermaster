@@ -1079,7 +1079,7 @@ func (t Ticker) once(st *TickerState) error {
 	if err != nil {
 		if threads != nil { // canonical Tasks read succeeded; agents are unknown
 			pushThreads := decisionBatchPushable(t.cfg, threads) // decision_batch.go: held questions wait for their batch
-			if notifyErr := reconcileDesktopWith(pushThreads, nil, t.cfg.Desktop, now, submitDesktopMessage); notifyErr != nil {
+			if notifyErr := reconcileDesktopWith(pushThreads, nil, t.cfg.Desktop, now, desktopSubmitter(t.cfg)); notifyErr != nil {
 				t.log.Printf("desktop notifications: %v", notifyErr)
 			}
 			t.reconcileNotify(pushThreads, nil, now)
@@ -1191,8 +1191,15 @@ func (t Ticker) once(st *TickerState) error {
 			}
 		}
 		alertThreads = append(alertThreads, th)
-		desktopMilestones = append(desktopMilestones, transitionMilestones(th, prev, !seen)...)
-		if out.Notify && desktopReason(th) == "" && classify(th) != GroupNeedsYou {
+		threadMilestones := transitionMilestones(th, prev, !seen)
+		desktopMilestones = append(desktopMilestones, threadMilestones...)
+		// Herdr's own toast is for transitions the notification pipeline
+		// doesn't carry (a failed run, human review, unsafe auto-merge).
+		// A merge or a ready PR already earns a card below, and the same
+		// event arriving twice under two app names teaches the operator
+		// to ignore both.
+		announced := t.cfg.Desktop.enabled() && len(threadMilestones) > 0
+		if out.Notify && !announced && desktopReason(th) == "" && classify(th) != GroupNeedsYou {
 			if err := t.herdr.Notify(fmt.Sprintf("%s: %s", id, classify(th)), shortTitle(th.Task.Title, 60)); err != nil {
 				t.log.Printf("desktop notification submission failed: %v", err)
 			}
@@ -1235,8 +1242,9 @@ func (t Ticker) once(st *TickerState) error {
 	if err := reconcileInbox(alertThreads, t.tasks.Show); err != nil {
 		t.log.Printf("inbox reconciliation: %v", err)
 	}
+	desktopMilestones = append(desktopMilestones, t.closedMilestones(st, current)...)
 	pushThreads := decisionBatchPushable(t.cfg, alertThreads) // decision_batch.go: held questions wait for their batch
-	if err := reconcileDesktopWith(pushThreads, desktopMilestones, t.cfg.Desktop, now, submitDesktopMessage); err != nil {
+	if err := reconcileDesktopWith(pushThreads, desktopMilestones, t.cfg.Desktop, now, desktopSubmitter(t.cfg)); err != nil {
 		t.log.Printf("desktop notifications: %v", err)
 	}
 	t.reconcileNotify(pushThreads, desktopMilestones, now)
@@ -1523,6 +1531,53 @@ func (t Ticker) holdWake(th Thread, prev Snapshot) Thread {
 
 // leftActive handles a task that is no longer in_progress/needs_me/blocked:
 // usually closed by its thread after the PR merged.
+// closedMilestones is the work that finished without a PR to announce
+// it. A task the ticker was following leaves the active set when it
+// closes; if no merged PR was announced for it, that close is the only
+// outcome there is, and it used to pass in silence. An expiry finished
+// nothing, so it doesn't count, and a pass that closes a great many tasks
+// at once is a bulk operation the operator just ran -- a clean slate
+// shouldn't announce hundreds of finishes or evict the whole event feed.
+func (t Ticker) closedMilestones(st *TickerState, current map[string]bool) []desktopMilestone {
+	return closedMilestonesWith(st, current, t.tasks.Show, t.log.Printf)
+}
+
+func closedMilestonesWith(st *TickerState, current map[string]bool, show func(string) (Task, error), logf func(string, ...any)) []desktopMilestone {
+	var departed []string
+	for id := range st.Threads {
+		if !current[id] {
+			departed = append(departed, id)
+		}
+	}
+	sort.Strings(departed)
+	var out []desktopMilestone
+	for _, id := range departed {
+		prev := st.Threads[id]
+		if prev.PRState == "MERGED" || len(prev.Merged) > 0 {
+			continue
+		}
+		b, err := show(id)
+		if err != nil || b.Status != StatusClosed || isExpiredClose(b) {
+			continue
+		}
+		title := sanitizeDesktopLine(b.Title, 100)
+		if title == "" || isOnlyRedacted(title) {
+			title = id
+		}
+		out = append(out, desktopMilestone{
+			Key:     desktopMilestoneKey(notifyReasonTaskDone, id, b.ClosedAt.UTC().Format(time.RFC3339Nano)),
+			Task:    id,
+			Reason:  notifyReasonTaskDone,
+			Summary: title,
+		})
+	}
+	if len(out) > 12 {
+		logf("notifications: %d tasks closed in one pass; not announcing a bulk close task by task", len(out))
+		return nil
+	}
+	return out
+}
+
 func (t Ticker) leftActive(st *TickerState, id string, prev Snapshot, agents map[string]Agent, now time.Time) {
 	if err := clearQueuedOutbox(agentName(id)); err != nil {
 		t.log.Printf("outbox %s: %v", id, err)
@@ -1986,7 +2041,9 @@ func refreshPiRouter(lastGood *Config, load func() (Config, error), now time.Tim
 	// The budget's early warning, once per provider window, from the
 	// snapshot just written.
 	if snap, err := readQuotaSnapshot(); err == nil {
-		fired, aerr := alertQuotaBudget(lastGood.Desktop, snap, now, submitDesktopMessage)
+		fired, aerr := alertQuotaBudget(lastGood.Desktop, snap, now, func(title, body string) desktopResult {
+			return desktopSubmitter(*lastGood)(desktopNotification{Title: title, Body: body})
+		})
 		for _, w := range fired {
 			logf("quota budget: %s", w)
 		}

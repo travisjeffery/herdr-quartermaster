@@ -110,6 +110,7 @@ func TestTapDeskSecurityAuthBoundaries(t *testing.T) {
 		{http.MethodGet, "/desk/activity/sessions", true},
 		{http.MethodGet, "/desk/activity/sessions/stream", true},
 		{http.MethodGet, "/desk/stream", true},
+		{http.MethodGet, "/desk/notifications.json", true},
 		{http.MethodPost, "/desk/messages", true},
 		{http.MethodPost, "/desk/rotate", true},
 		{http.MethodPost, "/desk/ack", true},

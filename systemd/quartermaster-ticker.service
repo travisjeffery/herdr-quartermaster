@@ -20,6 +20,11 @@ RestartSec=5s
 # default KillMode=control-group would kill them all whenever the ticker stops
 # or restarts. Only the ticker itself is signalled.
 KillMode=process
+# Desktop notifications reach the daemon over the session bus. The user
+# manager normally exports this from the graphical session, but a ticker
+# started before that export -- or after a session that never made it --
+# shouldn't have to rely on libnotify guessing the address.
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
 # A pass can sit in a slow bd, gh or herdr call before it sees SIGTERM.
 TimeoutStopSec=45s
 

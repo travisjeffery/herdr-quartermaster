@@ -303,7 +303,8 @@ func TestFlipStalledDelegationsParksAndToastsOnce(t *testing.T) {
 	// however often it is reconciled again.
 	calls := 0
 	var gotTitle, gotBody string
-	submit := func(title, body string) desktopResult {
+	submit := func(n desktopNotification) desktopResult {
+		title, body := n.Title, n.Body
 		calls++
 		gotTitle, gotBody = title, body
 		return desktopResult{"submitted", "notifier-exited-zero"}
@@ -311,7 +312,7 @@ func TestFlipStalledDelegationsParksAndToastsOnce(t *testing.T) {
 	if err := reconcileDesktopWith(nil, milestones[:1], DesktopConfig{}, healthNow, submit); err != nil {
 		t.Fatal(err)
 	}
-	if calls != 1 || gotTitle != "Quartermaster: delegation stalled" || !strings.Contains(gotBody, milestones[0].Summary) {
+	if calls != 1 || gotTitle != "Quartermaster: work stopped" || !strings.Contains(gotBody, milestones[0].Summary) {
 		t.Fatalf("toast = %d %q %q", calls, gotTitle, gotBody)
 	}
 	if err := reconcileDesktopWith(nil, milestones[:1], DesktopConfig{}, healthNow.Add(2*time.Minute), submit); err != nil {

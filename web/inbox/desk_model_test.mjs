@@ -381,3 +381,20 @@ test('a snapshot naming tasks only under the new key reads the same', () => {
   const renamed = JSON.parse(JSON.stringify(snap).replaceAll('"bead":', '"task":'));
   assert.deepEqual(m.workGroups(renamed), m.workGroups(snap));
 });
+
+test('a browser card only interrupts someone who is elsewhere', () => {
+  const m = load();
+  const view = { latest_seq: 9, notification: { title: 'Quartermaster needs you', body: 'Ship it?', urgent: true, task: 't-a' } };
+  // Elsewhere: show it, and the cursor moves so it never repeats.
+  assert.deepEqual(m.notificationPlan({ view, focused: false, cursor: 4 }),
+    { show: { title: 'Quartermaster needs you', body: 'Ship it?', urgent: true, task: 't-a', tag: 'quartermaster-needs-you' }, cursor: 9 });
+  // Looking at the desk: no card, and no replay when they look away.
+  assert.deepEqual(m.notificationPlan({ view, focused: true, cursor: 4 }), { show: null, cursor: 9 });
+  // Quiet hours hold the cursor too, so the work comes back as one card.
+  assert.deepEqual(m.notificationPlan({ view: { ...view, quiet: true }, focused: false, cursor: 4 }), { show: null, cursor: 4 });
+  assert.deepEqual(m.notificationPlan({ view: { ...view, quiet: true }, focused: true, cursor: 4 }), { show: null, cursor: 9 });
+  // A quiet card can't replace a question that's still waiting.
+  assert.equal(m.notificationPlan({ view: { latest_seq: 10, notification: { title: 'Quartermaster: done', body: 'Runbook' } }, cursor: 9 }).show.tag, 'quartermaster');
+  assert.deepEqual(m.notificationPlan({ view: { latest_seq: 9 }, cursor: 4 }), { show: null, cursor: 9 });
+  assert.deepEqual(m.notificationPlan({ view: null, cursor: 4 }), { show: null, cursor: 4 });
+});
