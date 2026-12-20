@@ -47,6 +47,10 @@ const (
 	// evidence for the criteria an unverifiable run could not check
 	// (accept_attest.go). It is never a verifier pass.
 	journalVerifyAttested = "verify_attested"
+	// journalVerifyWeak is a close sent back because the supplied acceptance
+	// criteria were too weak to show the task's goal is met (accept_weak.go).
+	// It spends no round and closes nothing.
+	journalVerifyWeak = "verify_weak"
 	// journalTap is a refused approval tap or a tap-links mint event (tap.go,
 	// taplinks.go): answered prompt taps are journalPrompt, like every prompt answer.
 	journalTap = "tap"

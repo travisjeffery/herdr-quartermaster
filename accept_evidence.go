@@ -160,10 +160,11 @@ type closeAttempt struct {
 // closeVerification is what the verifier did on a close, for --json: the
 // outcome, the verdict it rests on, and every backend tried.
 type closeVerification struct {
-	// Outcome is pass, fail, unverifiable or infra for a run; reused for a
-	// pass recorded within the hour; refused when an earlier unverifiable
-	// run still holds the task; rejected when a candidate pass failed the
-	// coverage boundary; skipped when the operator closed it.
+	// Outcome is pass, fail, weak, unverifiable or infra for a run; reused
+	// for a pass recorded within the hour; refused when an earlier
+	// unverifiable or weak run still holds the task; rejected when a
+	// candidate pass failed the coverage boundary; skipped when the operator
+	// closed it.
 	Outcome string `json:"outcome"`
 	// Backend is the backend whose verdict was recorded.
 	Backend string `json:"backend,omitempty"`
@@ -176,9 +177,10 @@ type closeVerification struct {
 	EscalatedTo string `json:"escalated_to,omitempty"`
 	// NotObserved counts the passing criteria counted as policy-blocked
 	// because their evidence was not observed.
-	NotObserved int               `json:"not_observed,omitempty"`
-	Criteria    []criterionResult `json:"criteria,omitempty"`
-	Attempts    []closeAttempt    `json:"attempts,omitempty"`
+	NotObserved  int               `json:"not_observed,omitempty"`
+	Criteria     []criterionResult `json:"criteria,omitempty"`
+	CriteriaWeak *criteriaWeakness `json:"criteria_weak,omitempty"`
+	Attempts     []closeAttempt    `json:"attempts,omitempty"`
 	Detail      string            `json:"detail,omitempty"`
 }
 
@@ -217,6 +219,7 @@ func verificationReport(outcome string, attempts []verifierAttempt) *closeVerifi
 	v.Backend = last.backend
 	v.Derived = last.res.Derived
 	v.Criteria = last.res.Criteria
+	v.CriteriaWeak = last.res.CriteriaWeak
 	v.NotObserved = last.notObserved
 	return v
 }

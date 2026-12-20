@@ -140,7 +140,7 @@ func latestVerifierRecord(recs []journalRecord, id string) (journalRecord, bool)
 			continue
 		}
 		switch r.Kind {
-		case journalVerify, journalVerifyUnverifiable, journalVerifyAttested:
+		case journalVerify, journalVerifyUnverifiable, journalVerifyAttested, journalVerifyWeak:
 			return r, true
 		}
 	}
@@ -351,6 +351,8 @@ func attestedClose(cfg Config, env closeEnv, getenv func(string) string, id, rea
 		return refuse("%s's latest verifier record is a fail on live evidence, which voids any attestation; the work goes back to its worker", id)
 	case rec.Kind == journalVerifyAttested:
 		return refuse("%s's latest verifier record is an attestation already; run `quartermaster close %s` so the verifier checks it again", id, id)
+	case rec.Kind == journalVerifyWeak:
+		return refuse("%s's latest verifier record found the acceptance criteria too weak; strengthen the criteria and run `quartermaster close %s` instead", id, id)
 	case rec.Action != unverifiableHandoffAction:
 		return refuse("%s's unverifiable run was escalated to %s, not handed to the coordinator", id, op)
 	}

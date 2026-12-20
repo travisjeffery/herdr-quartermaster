@@ -35,13 +35,14 @@ non-`GET`/`HEAD` HTTP methods, and credential/secret reads.
 
 ## Run outcomes
 
-A verifier run ends in one of four ways. Only a pass closes a task, and only a
+A verifier run ends in one of five ways. Only a pass closes a task, and only a
 fail spends a round toward `max_rounds`.
 
 | Outcome | Meaning | What `quartermaster close` does |
 |---|---|---|
 | **pass** | Every criterion was confirmed from evidence the verifier observed itself. | Records the pass and closes. A pass in the last hour is reused by a retried close. |
-| **fail** | At least one criterion failed on live evidence (or the output was malformed). A fail that also has policy-blocked criteria is still a fail. | Records a failed round and returns the findings to the worker; `max_rounds` fails in a row set `needs_me`. |
+| **fail** | At least one criterion failed on live evidence (or the output was malformed). A fail that also has policy-blocked or weak criteria is still a fail. | Records a failed round and returns the findings to the worker; `max_rounds` fails in a row set `needs_me`. |
+| **weak** | The supplied criteria, as a set, could all pass without the task's goal being met (`criteria_weak`), and nothing failed on live evidence. | Spends no round, ends the chain, journals `verify_weak`, notes `VERIFY: weak criteria [verifier]` with suggested criteria, and leaves the task open. A repeated close with unchanged title and description is refused without running. |
 | **unverifiable** | Every non-passing criterion is `policy_blocked`: the verifier could not check it, or passed it only on a report or an inference ([Observed evidence](#observed-evidence)), and nothing failed. | Spends no round. Tries the next `fallback` backend; with none left, escalates to the operator at once, or with `on_unverifiable = "coordinator"` hands the close to the coordinator (below). |
 | **infra** | The verifier produced no verdict: it could not be launched, its provider failed (for example 429 or quota), or it timed out. | Spends no round. Tries the next `fallback` backend; with none left, journals the failure and leaves the task as it was (below). |
 
@@ -55,8 +56,8 @@ fallback = ["claude"]     # ordered; tried only after an infra or unverifiable r
 
 `fallback` is an ordered list of other built-in backends (`claude`, `agy`,
 `pi`). When a run ends **infra** or **unverifiable**, the next backend in the
-chain runs; a pass or a fail from any backend ends the chain, and that verdict
-is the one recorded. For `backend = "pi"` with `model_families`, pi's own model
+chain runs; a **pass**, **fail**, or **weak** verdict from any backend ends
+the chain, and that verdict is the one recorded. For `backend = "pi"` with `model_families`, pi's own model
 chain is exhausted first and counts as one run.
 
 Each fallback runs as that backend's **strict default** with its own prompt:
@@ -654,15 +655,52 @@ through (the exit status still says which):
 }
 ```
 
-`verifier.outcome` is `pass`, `fail`, `unverifiable` or `infra` for a run,
-`reused` for a pass recorded within the hour, `refused` when an earlier
-unverifiable run still holds the task, `rejected` when a candidate pass
-failed the coverage checks, and `skipped` when the operator closed it. A
-fail carries `round` and `max_rounds`; an escalation carries
-`escalated_to` (the operator, or `coordinator` for an attested-close
-hand-off); `not_observed` counts the passing criteria counted as
+`verifier.outcome` is `pass`, `fail`, `weak`, `unverifiable` or `infra` for a
+run, `reused` for a pass recorded within the hour, `refused` when an earlier
+unverifiable or weak run still holds the task, `rejected` when a candidate
+pass failed the coverage checks, and `skipped` when the operator closed it. A
+fail carries `round` and `max_rounds`; a weak verdict (or a fail that also
+found the criteria weak) carries `criteria_weak` (`why`, `suggest`); an
+escalation carries `escalated_to` (the operator, or `coordinator` for an
+attested-close hand-off); `not_observed` counts the passing criteria counted as
 policy-blocked under the rule above. `quartermaster verifier dry-run` prints
-the same per-criterion lines.
+the same per-criterion lines and any `criteria_weak` suggestions.
+
+---
+
+## Weak criteria
+
+A pass is only as good as the criteria it checked. When criteria are supplied
+under `## Acceptance`, the verifier also judges the set as a whole: would
+passing every criterion show that the task's goal, as the description states
+it, is met? Common weak shapes are **self-attesting** ("verified manually",
+"worker confirmed", "exact commit inspected"), **vacuous** ("no regressions",
+"tests pass" without naming a test of the change), **unbounded** ("works
+well", "is faster"), **short of the outcome** ("PR opened" when the task says
+ship it), and **off-target**. Hard to check is `policy_blocked`
+(**unverifiable**), not weak, and narrow is not weak when the narrow thing is
+the goal.
+
+- **Verdict fields.** Each weak criterion can carry `"weak": "<why>"` (shown
+  as `[weak: ...]` on its line). When the set as a whole is weak, the verdict
+  carries `"criteria_weak": {"why": "...", "suggest": ["..."]}`. Derived
+  criteria (`derived: true`) never carry `criteria_weak`.
+- **Precedence.** An evidence **fail** beats **weak**: the round is spent and
+  the weakness is reported alongside in the output and `VERIFY: fail` note.
+  **Weak** beats **unverifiable** and **pass**: checking weak criteria harder
+  cannot make them mean more.
+- **What `weak` does.** It closes nothing, spends no round, leaves the task's
+  status as it is, notes `VERIFY: weak criteria [verifier]` with the suggested
+  criteria, and journals `verify_weak` bound to the task's title and
+  description.
+- **Worker edits and repeat guard.** A task's own worker (`QUARTERMASTER_TASK`
+  matching the task ID) may add `## Acceptance` criteria via
+  `quartermaster task update` — adding can only raise the bar — and is
+  refused if it removes or rewords any existing criterion (even with `--actor`). If fixing the
+  criteria requires removing or rewording one, or the goal itself is unclear,
+  the worker sets the task to `needs_me` with the suggested criteria as
+  options. A repeated close with the title and description unchanged since
+  `verify_weak` is refused without running the verifier.
 
 ---
 

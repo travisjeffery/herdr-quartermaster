@@ -1,9 +1,9 @@
 # Verification carries the weight: observed evidence, weak criteria, second opinions
 
-Status: **accepted** (2026-12-19). Slice 1 (observed evidence) is implemented
-in the same change; slices 2–4 are below, in the order to build them. Builds
-on [task-authority.md](task-authority.md); the verifier itself is described
-in [docs/verifier.md](../verifier.md).
+Status: **accepted** (2026-12-19). Slices 1 (observed evidence) and 2 (weak
+criteria) are implemented; slices 3–4 are below, in the order to build them.
+Builds on [task-authority.md](task-authority.md); the verifier itself is
+described in [docs/verifier.md](../verifier.md).
 
 ## Why
 
@@ -210,13 +210,14 @@ cover the goal is flagged in the output and does not block.
   a criterion the operator wrote. If the fix needs that, or the goal itself
   is unclear, the task goes to `needs_me` with the suggestions as tappable
   options.
-- A repeated close with unchanged criteria is refused without running,
-  bound to the criteria, the way the unverifiable guard works today.
+- A repeated close with unchanged title, description, and criteria is refused
+  without running, bound to the task's title and description.
 - Quartermaster's own criteria have to clear the same bar. The review
-  loop's "exact commit inspected" becomes "the verdict recorded on
-  `<target>` names head `<sha>` and addresses each of its acceptance
-  criteria", which can be checked from the store. Intake guidance asks for
-  observable outcomes.
+  loop's "exact commit inspected" becomes a check that `quartermaster task
+  show <target>` has a `REVIEW VERDICT:` note for head `<sha>` (`can merge`
+  or `cannot merge`) addressing its description, design notes, and acceptance
+  criteria, with blocking findings citing `file:line` and consequence and
+  optional polish under `Later:`, which can be checked from the store.
 
 ## Slice 3: a second opinion on consequential passes
 
