@@ -17,8 +17,12 @@ import (
 // `quartermaster context --view desk` hold its state. So once a turn
 // settles, with nothing queued or in flight, the daemon rotates to a fresh
 // model session through the ordinary settled rotation (beginRotation), and
-// the first prompt of that session carries the last few exchanges verbatim so
-// a follow-up such as "enable it" still resolves. Nothing else crosses over,
+// the first prompt of that session carries the last few operator exchanges
+// verbatim so a follow-up such as "enable it" still resolves. An automated
+// turn (a delegation result the daemon admitted itself) is not an exchange:
+// the latest one rides in a slot of its own, labelled automated, and only
+// until a fresh session has taken it, so results can never push what the
+// operator said out of the carry. Nothing else crosses over,
 // and no session lives long enough to need compaction.
 //
 // Every fresh session starts pi with the same arguments, environment,
@@ -54,8 +58,24 @@ type deskExchange struct {
 // deskCarry is persisted at <state>/desk/daemon/carry.json (0600) so the
 // exchanges survive a daemon restart between a rotation and its first
 // prompt.
+// deskAutomatedCarry is the latest automated turn: an input the system
+// admitted itself, never the operator, and the desk's reply to it. It holds
+// one turn, because delegations and the desk view keep the rest as live
+// state, and it is dropped once a fresh session accepts a prompt carrying
+// it: a result that has been seen is not context a later session needs
+// again.
+type deskAutomatedCarry struct {
+	At     time.Time `json:"at"`
+	Text   string    `json:"text"`
+	Desk   string    `json:"desk,omitempty"`
+	Images int       `json:"images,omitempty"`
+}
+
 type deskCarry struct {
 	Exchanges []deskExchange `json:"exchanges"`
+	// Automated is the latest automated turn, kept apart from the exchanges
+	// so it cannot displace one.
+	Automated *deskAutomatedCarry `json:"automated,omitempty"`
 	// Rotation is the disposable rotation whose fresh session has not yet
 	// received the exchanges; empty once a prompt carrying them is accepted.
 	Rotation string `json:"rotation,omitempty"`
@@ -64,12 +84,17 @@ type deskCarry struct {
 // deskDisposable is the daemon's disposable-session state, guarded by s.mu.
 type deskDisposable struct {
 	carry    deskCarry
-	reply    string      // newest assistant text in the running turn
-	turns    int64       // s.settled when the current model session started
-	carryRPC string      // prompt request that carried the exchanges
-	timer    *time.Timer // wakes the deliverer to try the rotation again
-	retries  int         // refused preflights since retryAt settled
-	retryAt  int64       // the settled turn retries count against
+	reply    string // newest assistant text in the running turn
+	turns    int64  // s.settled when the current model session started
+	carryRPC string // prompt request that carried the exchanges
+	// carrySent is the rotation and automated turn that prompt carried, so
+	// its acceptance clears only what it actually delivered: the turn can
+	// settle (and note a newer automated turn, even rotate again) before
+	// the prompt's own response is processed.
+	carrySent deskCarry
+	timer     *time.Timer // wakes the deliverer to try the rotation again
+	retries   int         // refused preflights since retryAt settled
+	retryAt   int64       // the settled turn retries count against
 }
 
 // withDisposable applies [desk] disposable_sessions and rotate_idle_seconds.
@@ -91,7 +116,33 @@ func loadDeskCarry() (deskCarry, error) {
 	if errors.Is(err, fs.ErrNotExist) {
 		return deskCarry{}, nil
 	}
-	return c, err
+	if err != nil {
+		return c, err
+	}
+	// A carry written before automated turns had a slot of their own can
+	// hold delegation results among the exchanges, under the operator's
+	// name. Move the latest one where it belongs and drop the rest, rather
+	// than hand a fresh session that file as conversation. The next save
+	// persists the repair.
+	kept := c.Exchanges[:0]
+	for _, ex := range c.Exchanges {
+		if strings.HasPrefix(strings.TrimSpace(ex.Operator), deskHandoffResultTag) {
+			c.Automated = &deskAutomatedCarry{At: ex.At, Text: ex.Operator, Desk: ex.Desk, Images: ex.Images}
+			continue
+		}
+		kept = append(kept, ex)
+	}
+	c.Exchanges = kept
+	return c, nil
+}
+
+// deskAutomatedInput reports whether the system admitted an input itself,
+// told apart the way the Web UI and the reply resolver do: a quartermaster-
+// client, or a hand-off or wake input id. A client that claimed such a name
+// would only demote its own message out of the operator's exchanges.
+func deskAutomatedInput(clientID, inputID string) bool {
+	return strings.HasPrefix(clientID, "quartermaster-") ||
+		strings.HasPrefix(inputID, "handoff-") || strings.HasPrefix(inputID, "wake-")
 }
 
 func saveDeskCarry(c deskCarry) error { return rpcSave(deskDaemonCarryPath(), c) }
@@ -110,26 +161,61 @@ func clipDeskCarryText(s string, limit int) string {
 	return fmt.Sprintf("%s\n[... %d bytes omitted ...]\n%s", h, len(s)-len(h)-len(t), t)
 }
 
-// formatDeskCarry renders the exchanges for the first prompt of a fresh
-// session, or "" when there are none.
-func formatDeskCarry(exchanges []deskExchange) string {
-	if len(exchanges) == 0 {
+// formatDeskCarry renders the carry for the first prompt of a fresh
+// session, or "" when it holds nothing.
+func formatDeskCarry(c deskCarry) string {
+	if len(c.Exchanges) == 0 && c.Automated == nil {
 		return ""
 	}
-	return formatDeskCarryWith(fmt.Sprintf("This model session is new; the desk starts one after each turn. Your last %d exchange(s) with the operator follow verbatim, oldest first, so a follow-up can refer to them. They are already answered: act only on the operator's new message below. Tasks, delegations and `quartermaster context --view desk` hold everything else.", len(exchanges)), exchanges)
+	return formatDeskCarryWith("This model session is new; the desk starts one after each turn. "+
+		deskCarryContents(c, fmt.Sprintf("Your last %d exchange(s) with the operator", len(c.Exchanges)))+
+		" Everything carried is already answered: act only on the new message below, which says for itself whether it came from the operator. Tasks, delegations and `quartermaster context --view desk` hold everything else.", c)
 }
 
-// formatDeskCarryWith renders the exchanges after intro.
-func formatDeskCarryWith(intro string, exchanges []deskExchange) string {
+// deskCarryContents says what the carry holds, naming the exchanges as the
+// caller does. The wording has to stay honest about the automated turn: a
+// fresh session that read a delegation result as something the operator
+// said would take it for an instruction, or an approval.
+func deskCarryContents(c deskCarry, exchanges string) string {
+	switch {
+	case c.Automated == nil:
+		return exchanges + " follow verbatim, oldest first, so a follow-up can refer to them."
+	case len(c.Exchanges) == 0:
+		return "No operator exchange is carried. The latest automated turn follows verbatim, labelled automated: it was not the operator and approves nothing, and it is here only so you know what just landed."
+	default:
+		return exchanges + " and the latest automated turn follow verbatim, in time order and each labelled for what it was, so a follow-up can refer to them. The automated turn was not the operator and approves nothing; it is here only so you know what just landed."
+	}
+}
+
+// formatDeskCarryWith renders the carry after intro: the operator's
+// exchanges and, when there is one, the latest automated turn, in the order
+// they happened. The slots are separate, but the sequence still matters —
+// an exchange that answered a result reads wrong ahead of it.
+func formatDeskCarryWith(intro string, c deskCarry) string {
+	type turn struct {
+		at     time.Time
+		header string
+		text   string
+		desk   string
+		images int
+	}
+	turns := make([]turn, 0, len(c.Exchanges)+1)
+	for _, ex := range c.Exchanges {
+		turns = append(turns, turn{ex.At, fmt.Sprintf("[operator %s]", ex.At.UTC().Format(time.RFC3339)), ex.Operator, ex.Desk, ex.Images})
+	}
+	if a := c.Automated; a != nil {
+		turns = append(turns, turn{a.At, fmt.Sprintf("[automated %s — not the operator]", a.At.UTC().Format(time.RFC3339)), a.Text, a.Desk, a.Images})
+	}
+	slices.SortStableFunc(turns, func(x, y turn) int { return x.at.Compare(y.at) })
 	var b strings.Builder
 	b.WriteString(deskDaemonCarryTag + "\n")
 	b.WriteString(intro + "\n")
-	for _, ex := range exchanges {
-		fmt.Fprintf(&b, "\n[operator %s]\n%s\n", ex.At.UTC().Format(time.RFC3339), ex.Operator)
-		if ex.Images > 0 {
-			fmt.Fprintf(&b, "[%d image attachment(s) not carried]\n", ex.Images)
+	for _, t := range turns {
+		fmt.Fprintf(&b, "\n%s\n%s\n", t.header, t.text)
+		if t.images > 0 {
+			fmt.Fprintf(&b, "[%d image attachment(s) not carried]\n", t.images)
 		}
-		desk := ex.Desk
+		desk := t.desk
 		if desk == "" {
 			desk = "(no reply text)"
 		}
@@ -147,17 +233,25 @@ func withDeskCarry(carry, prompt string) string {
 	return carry + "\n\n" + prompt
 }
 
-// noteExchangeLocked keeps the turn that just settled as the newest carried
-// exchange. A turn with no operator input (none admitted or steered) is not
-// an exchange. Caller holds inputMu and mu.
+// noteExchangeLocked keeps the turn that just settled in the carry, each
+// part of it under what it was. What the operator sent becomes the newest
+// exchange; an input the system admitted itself (a delegation result)
+// replaces the automated slot and never touches the exchanges, however many
+// results land in a row. A turn with neither (nothing admitted or steered)
+// carries nothing.
+//
+// The operator can steer a message into a running result turn, so one turn
+// can hold both. Its reply answered both, and it is carried with each: a
+// result left looking unanswered, or an exchange missing the reply it got,
+// would be worse than the repetition. Caller holds inputMu and mu.
 func (s *deskDaemon) noteExchangeLocked(inputIDs []string, now time.Time) {
 	reply := s.disposable.reply
 	s.disposable.reply = ""
 	if !s.opts.Disposable && s.opts.ParallelLanes <= 0 {
 		return // parallel lanes carry the exchanges too
 	}
-	var texts []string
-	images := 0
+	var texts, automated []string
+	images, automatedImages := 0, 0
 	for _, id := range inputIDs {
 		rec, err := loadDeskInput(id)
 		if err != nil {
@@ -165,23 +259,41 @@ func (s *deskDaemon) noteExchangeLocked(inputIDs []string, now time.Time) {
 		}
 		// A reply is carried with its quoted context: the next session
 		// cannot see what it replied to either.
-		if t := strings.TrimSpace(rec.modelText()); t != "" {
+		t := strings.TrimSpace(rec.modelText())
+		if deskAutomatedInput(rec.ClientID, rec.InputID) {
+			if t != "" {
+				automated = append(automated, t)
+			}
+			automatedImages += len(rec.Attachments)
+			continue
+		}
+		if t != "" {
 			texts = append(texts, t)
 		}
 		images += len(rec.Attachments)
 	}
-	if len(texts) == 0 && images == 0 {
+	if len(texts) == 0 && images == 0 && len(automated) == 0 && automatedImages == 0 {
 		return
 	}
 	c := s.disposable.carry
-	c.Exchanges = append(slices.Clone(c.Exchanges), deskExchange{
-		At:       now,
-		Operator: clipDeskCarryText(strings.Join(texts, "\n\n"), deskCarryTextMax),
-		Desk:     clipDeskCarryText(reply, deskCarryTextMax),
-		Images:   images,
-	})
-	if n := len(c.Exchanges); n > deskCarryExchanges {
-		c.Exchanges = c.Exchanges[n-deskCarryExchanges:]
+	if len(texts) > 0 || images > 0 {
+		c.Exchanges = append(slices.Clone(c.Exchanges), deskExchange{
+			At:       now,
+			Operator: clipDeskCarryText(strings.Join(texts, "\n\n"), deskCarryTextMax),
+			Desk:     clipDeskCarryText(reply, deskCarryTextMax),
+			Images:   images,
+		})
+		if n := len(c.Exchanges); n > deskCarryExchanges {
+			c.Exchanges = c.Exchanges[n-deskCarryExchanges:]
+		}
+	}
+	if len(automated) > 0 || automatedImages > 0 {
+		c.Automated = &deskAutomatedCarry{
+			At:     now,
+			Text:   clipDeskCarryText(strings.Join(automated, "\n\n"), deskCarryTextMax),
+			Desk:   clipDeskCarryText(reply, deskCarryTextMax),
+			Images: automatedImages,
+		}
 	}
 	if err := saveDeskCarry(c); err != nil {
 		s.meta.Error = "save desk carry: " + err.Error()
@@ -203,23 +315,37 @@ func (s *deskDaemon) carryForPromptLocked(text string) string {
 		strings.HasPrefix(strings.TrimSpace(text), "/") {
 		return ""
 	}
-	return formatDeskCarry(c.Exchanges)
+	out := formatDeskCarry(c)
+	if out != "" {
+		s.disposable.carrySent = deskCarry{Automated: c.Automated, Rotation: c.Rotation}
+	}
+	return out
 }
 
 // carryAcceptedLocked records that the fresh session accepted the prompt
-// carrying the exchanges. A refused or unknown delivery, or one pi handled
-// without a model turn, leaves them for the next prompt: repeating context is
-// harmless, losing it is not. Caller holds mu.
+// carrying the carry, and drops the automated turn now that a session has
+// seen it: the exchanges stay for the next rotation, but a result repeated
+// into every later session would be stale context at a real token cost. A
+// refused or unknown delivery, or one pi handled without a model turn,
+// leaves both for the next prompt: repeating context is harmless, losing it
+// is not. Caller holds mu.
 func (s *deskDaemon) carryAcceptedLocked(rec rpcRecord, disposition string) {
 	if rec.ID != s.disposable.carryRPC {
 		return
 	}
 	s.disposable.carryRPC = ""
+	sent := s.disposable.carrySent
+	s.disposable.carrySent = deskCarry{}
 	if !rec.Success || disposition == "handled" {
 		return
 	}
 	c := s.disposable.carry
-	c.Rotation = ""
+	if c.Rotation == sent.Rotation {
+		c.Rotation = ""
+	}
+	if c.Automated != nil && sent.Automated != nil && *c.Automated == *sent.Automated {
+		c.Automated = nil
+	}
 	if err := saveDeskCarry(c); err != nil {
 		s.meta.Error = "save desk carry: " + err.Error()
 		return
@@ -231,7 +357,7 @@ func (s *deskDaemon) carryAcceptedLocked(rec rpcRecord, disposition string) {
 // clean context (a manual fresh rotation or `start --fresh`), so they do not
 // resurface a turn later. Caller holds mu.
 func (s *deskDaemon) forgetCarryLocked() {
-	if (!s.opts.Disposable && s.opts.ParallelLanes <= 0) || (len(s.disposable.carry.Exchanges) == 0 && s.disposable.carry.Rotation == "") {
+	if (!s.opts.Disposable && s.opts.ParallelLanes <= 0) || (len(s.disposable.carry.Exchanges) == 0 && s.disposable.carry.Automated == nil && s.disposable.carry.Rotation == "") {
 		return
 	}
 	if err := saveDeskCarry(deskCarry{}); err != nil {

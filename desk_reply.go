@@ -272,7 +272,7 @@ func findDeskReplyMessage(events []DeskUIEvent, reply DeskReplyTo) (deskReplyMes
 			}
 			m := deskReplyMessage{who: deskReplyWhoYou, at: ev.At, text: ev.Text}
 			// Inputs the system admits itself, told apart as the Web UI does.
-			if strings.HasPrefix(ev.ClientID, "quartermaster-") || strings.HasPrefix(ev.InputID, "handoff-") || strings.HasPrefix(ev.InputID, "wake-") {
+			if deskAutomatedInput(ev.ClientID, ev.InputID) {
 				m.who = deskReplyWhoSystem
 			}
 			if ev.ReplyTo == nil {

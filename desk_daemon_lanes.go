@@ -255,7 +255,7 @@ func (s *deskDaemon) runLane(lane *deskLane) {
 	prompt := text
 	if !strings.HasPrefix(strings.TrimSpace(text), "/") {
 		// pi expands a leading "/" itself, and only at the very start.
-		prompt = withDeskCarry(formatDeskLaneCarry(s.disposable.carry.Exchanges),
+		prompt = withDeskCarry(formatDeskLaneCarry(s.disposable.carry),
 			withDeskFoldback(formatDeskFoldback(s.lanes.fold), buildDeskPromptWithHandoff(text)))
 	}
 	gen := s.meta.Generation
@@ -668,13 +668,18 @@ func withDeskFoldback(fold, prompt string) string {
 }
 
 // formatDeskLaneCarry is the start of a lane's first prompt: what a lane
-// is, and the recent exchanges a disposable session would carry.
-func formatDeskLaneCarry(exchanges []deskExchange) string {
+// is, and the carry a disposable session would get — the operator's
+// exchanges and the latest automated turn, each labelled. A lane reading
+// the automated turn does not consume it: the main lane's next fresh
+// session still needs to know what landed.
+func formatDeskLaneCarry(c deskCarry) string {
 	intro := "This model session is a parallel desk lane: the desk started it for the one operator message at the end of this prompt, and it runs alongside the main desk conversation and possibly other lanes; it ends when this turn does. Act only on that message. If a quartermaster command reports that a task is being changed by another desk lane, retry after it finishes or say so in your reply."
-	if len(exchanges) == 0 {
+	if len(c.Exchanges) == 0 && c.Automated == nil {
 		return deskDaemonCarryTag + "\n" + intro + "\n"
 	}
-	return formatDeskCarryWith(intro+fmt.Sprintf(" The main conversation's last %d exchange(s) follow verbatim, oldest first, so the message can refer to them; they are already answered. Tasks, delegations and `quartermaster context --view desk` hold everything else.", len(exchanges)), exchanges)
+	return formatDeskCarryWith(intro+" "+
+		deskCarryContents(c, fmt.Sprintf("The main conversation's last %d exchange(s)", len(c.Exchanges)))+
+		" Everything carried is already answered. Tasks, delegations and `quartermaster context --view desk` hold everything else.", c)
 }
 
 // appendTurnViewLocked renders a turn's streamed records (text and thinking
