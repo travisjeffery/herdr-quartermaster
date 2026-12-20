@@ -55,7 +55,20 @@ func deskHandoffCmd(env commandEnv, args []string) error {
 			return err
 		}
 	}
-	_, err = io.WriteString(env.Stdout, renderDeskHandoff(events, delegations))
+	refs := renderDeskHandoff(events, delegations)
+	if *through == "" {
+		// The whole handoff, which the in-process desk reads at the start of
+		// a turn, also says what was settled recently and which corrections
+		// are waiting. A wake interval stays references only: it is redrawn
+		// as a receipt, and yesterday's calls are not part of that delta.
+		if settled := deskSettledBlock(time.Now()); settled != "" {
+			if refs != "" {
+				refs += "\n"
+			}
+			refs += settled
+		}
+	}
+	_, err = io.WriteString(env.Stdout, refs)
 	return err
 }
 

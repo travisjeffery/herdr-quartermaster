@@ -3168,7 +3168,7 @@ func closeTask(cfg Config, env closeEnv, id, reason, by string, w io.Writer) err
 	// The operator closing a task answers whatever it was still waiting on
 	// them for.
 	if cfg.isOperator(by) {
-		noteTaskDecisionsAnswered(id, "closed", by, "close")
+		noteTaskDecisionsAnswered(id, "closed", by, "close", reason)
 	}
 	return nil
 }

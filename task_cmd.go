@@ -1273,10 +1273,10 @@ func taskCmd(e taskEnv, args []string) error {
 }
 
 // ---------------------------------------------------------------------------
-// quartermaster memory get|set|list|delete
+// quartermaster memory get|set|list|delete|propose|proposals|accept|drop
 // ---------------------------------------------------------------------------
 
-const memoryUsage = "usage: quartermaster memory get <key> | search <words...> | set <key> <value> | list | delete <key> | report [--since 7d] | replay [--json]"
+const memoryUsage = "usage: quartermaster memory get <key> | search <words...> | set <key> <value> | list | delete <key> | report [--since 7d] | replay | propose <key> <lesson> [--reason R] [--force] | proposals | accept <id> --by <operator> | drop <id> --by <operator> [--json]"
 
 // memoryReportWindow is `memory report`'s default window. A day of dispatch
 // is a handful of tasks, which is too few to read a rate off.
@@ -1285,10 +1285,10 @@ const memoryReportWindow = "7d"
 // memoryCLI is `quartermaster memory`. It reads and writes qm_core.memories in
 // the PostgreSQL store as qm_worker.
 func memoryCLI(cfg Config, e taskEnv, pos []string, asJSON bool) error {
-	return memoryCLIWindow(cfg, e, pos, asJSON, memoryReportWindow)
+	return memoryCLIWith(cfg, e, pos, asJSON, memoryOptions{since: memoryReportWindow})
 }
 
-func memoryCLIWindow(cfg Config, e taskEnv, pos []string, asJSON bool, since string) error {
+func memoryCLIWith(cfg Config, e taskEnv, pos []string, asJSON bool, opts memoryOptions) error {
 	e = e.withDefaults()
 	backend, err := e.Backend()
 	if err != nil {
@@ -1340,12 +1340,27 @@ func memoryCLIWindow(cfg Config, e taskEnv, pos []string, asJSON bool, since str
 		if len(pos) != 1 {
 			return errors.New(memoryUsage)
 		}
-		return r.memoryReport(since)
+		return r.memoryReport(opts.since)
 	case "replay":
 		if len(pos) != 1 {
 			return errors.New(memoryUsage)
 		}
 		return r.memoryReplay()
+	case "propose":
+		if len(pos) < 3 {
+			return errors.New(memoryUsage)
+		}
+		return r.proposeMemory(pos[1], strings.Join(pos[2:], " "), opts)
+	case "proposals":
+		if len(pos) != 1 {
+			return errors.New(memoryUsage)
+		}
+		return r.memoryProposals()
+	case "accept", "drop":
+		if len(pos) != 2 {
+			return errors.New(memoryUsage)
+		}
+		return r.resolveMemoryProposal(pos[1], pos[0] == "accept", opts)
 	}
 	return fmt.Errorf("unknown memory command %q\n%s", pos[0], memoryUsage)
 }
@@ -1488,6 +1503,6 @@ func init() {
 				since = *g.sinceFlag
 			}
 		})
-		return memoryCLIWindow(cfg, liveTaskEnv(commandEnv{Cfg: cfg, Stdout: os.Stdout, Stderr: os.Stderr, Getenv: os.Getenv}), pos, *g.jsonFlag, since) // task_cmd.go
+		return memoryCLIWith(cfg, liveTaskEnv(commandEnv{Cfg: cfg, Stdout: os.Stdout, Stderr: os.Stderr, Getenv: os.Getenv}), pos, *g.jsonFlag, memoryOptions{by: *g.by, reason: *g.reasonFlag, force: *g.force, since: since}) // task_cmd.go
 	}})
 }

@@ -20,7 +20,8 @@ func wantDecisionAnswer(t *testing.T, got []decisionOutcome, want decisionOutcom
 	match := func(got, want string) bool { return want == "" || got == want }
 	for _, o := range got {
 		if match(o.Kind, want.Kind) && match(o.Task, want.Task) && match(o.Subject, want.Subject) &&
-			match(o.Answer, want.Answer) && match(o.By, want.By) && match(o.Via, want.Via) {
+			match(o.Answer, want.Answer) && match(o.By, want.By) && match(o.Via, want.Via) &&
+			match(o.Question, want.Question) && match(o.Reason, want.Reason) {
 			return
 		}
 	}

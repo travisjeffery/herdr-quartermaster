@@ -1364,3 +1364,135 @@ func (s *TaskStore) DeleteMemory(ctx context.Context, key string) error {
 	}
 	return nil
 }
+
+// ---------------------------------------------------------------------------
+// Memory proposals
+//
+// A proposal is a lesson waiting on the operator, in its own table so that
+// no reader of memories can mistake it for one. Deduplication is the
+// caller's: it has the memories and the proposals in hand and can say which
+// one a new lesson repeats.
+
+const memoryProposalColumns = `id, key, value, reason, status, proposed_by, created_at, resolved_at, resolved_by`
+
+func scanMemoryProposal(row rowScanner) (store.MemoryProposal, error) {
+	var p store.MemoryProposal
+	var resolved *time.Time
+	if err := row.Scan(&p.ID, &p.Key, &p.Value, &p.Reason, &p.Status, &p.ProposedBy, &p.CreatedAt, &resolved, &p.ResolvedBy); err != nil {
+		return p, err
+	}
+	p.CreatedAt = p.CreatedAt.UTC()
+	if resolved != nil {
+		p.ResolvedAt = resolved.UTC()
+	}
+	return p, nil
+}
+
+// ProposeMemory records p as pending under a generated ID and returns it as
+// stored. It writes no memory.
+func (s *TaskStore) ProposeMemory(ctx context.Context, p store.MemoryProposal) (store.MemoryProposal, error) {
+	p.Key, p.Value, p.Reason = strings.TrimSpace(p.Key), strings.TrimSpace(p.Value), strings.TrimSpace(p.Reason)
+	if p.Key == "" || p.Value == "" {
+		return p, fmt.Errorf("%w: a memory proposal needs a key and a value", store.ErrInvalidInput)
+	}
+	for range taskIDAttempts {
+		a, err := s.shortID()
+		if err != nil {
+			return p, err
+		}
+		b, err := s.shortID()
+		if err != nil {
+			return p, err
+		}
+		p.ID = "mp-" + a + b
+		stored, err := scanMemoryProposal(s.db.pool.QueryRow(ctx, `
+			INSERT INTO qm_core.memory_proposals (id, key, value, reason, proposed_by)
+			VALUES ($1, $2, $3, $4, $5)
+			ON CONFLICT (id) DO NOTHING
+			RETURNING `+memoryProposalColumns,
+			p.ID, p.Key, p.Value, p.Reason, s.actorOr(p.ProposedBy)))
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue // the ID was taken: draw another
+		}
+		if err != nil {
+			return p, mapPGError(err, "propose memory")
+		}
+		return stored, nil
+	}
+	return p, fmt.Errorf("%w: could not draw a free memory proposal id", store.ErrConflict)
+}
+
+// ListMemoryProposals returns proposals newest first.
+func (s *TaskStore) ListMemoryProposals(ctx context.Context, status string, limit int) ([]store.MemoryProposal, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.db.pool.Query(ctx, `
+		SELECT `+memoryProposalColumns+` FROM qm_core.memory_proposals
+		 WHERE ($1 = '' OR status = $1)
+		 ORDER BY created_at DESC, id DESC
+		 LIMIT $2`, strings.TrimSpace(status), limit)
+	if err != nil {
+		return nil, mapPGError(err, "list memory proposals")
+	}
+	defer rows.Close()
+	var out []store.MemoryProposal
+	for rows.Next() {
+		p, err := scanMemoryProposal(rows)
+		if err != nil {
+			return nil, mapPGError(err, "scan memory proposal")
+		}
+		out = append(out, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, mapPGError(err, "iterate memory proposals")
+	}
+	return out, nil
+}
+
+// ResolveMemoryProposal accepts or drops a pending proposal. The row is
+// locked for the transaction, so two accepts cannot both write, and the
+// memory lands in the same transaction that marks the proposal accepted.
+func (s *TaskStore) ResolveMemoryProposal(ctx context.Context, id string, accept bool, by string) (store.MemoryProposal, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return store.MemoryProposal{}, fmt.Errorf("%w: memory proposal id is required", store.ErrInvalidInput)
+	}
+	status := store.MemoryProposalDropped
+	if accept {
+		status = store.MemoryProposalAccepted
+	}
+	var out store.MemoryProposal
+	err := s.withTx(ctx, func(tx pgx.Tx) error {
+		p, err := scanMemoryProposal(tx.QueryRow(ctx,
+			`SELECT `+memoryProposalColumns+` FROM qm_core.memory_proposals WHERE id = $1 FOR UPDATE`, id))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("%w: %s", store.ErrProposalNotFound, id)
+		}
+		if err != nil {
+			return mapPGError(err, "read memory proposal")
+		}
+		if p.Status != store.MemoryProposalPending {
+			return fmt.Errorf("%w: %s was already %s", store.ErrInvalidTransition, id, p.Status)
+		}
+		if accept {
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO qm_core.memories (key, value, updated_by) VALUES ($1, $2, $3)
+				ON CONFLICT (key) DO UPDATE
+				SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()`,
+				p.Key, p.Value, s.actorOr(by)); err != nil {
+				return mapPGError(err, "accept memory proposal")
+			}
+		}
+		out, err = scanMemoryProposal(tx.QueryRow(ctx, `
+			UPDATE qm_core.memory_proposals
+			   SET status = $2, resolved_at = now(), resolved_by = $3
+			 WHERE id = $1
+			RETURNING `+memoryProposalColumns, id, status, s.actorOr(by)))
+		if err != nil {
+			return mapPGError(err, "resolve memory proposal")
+		}
+		return nil
+	})
+	return out, err
+}

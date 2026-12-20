@@ -221,6 +221,9 @@ func (s *deskDaemon) runLane(lane *deskLane) {
 	}
 
 	reqID := "desk-lane-" + lane.inputID
+	// Before the locks, as the main lane does: a store read must not hold
+	// the daemon up. The input is immutable, so its text is already known.
+	settled := deskSettledForPrompt(rec.modelText())
 	s.inputMu.Lock()
 	rec, err = loadDeskInput(lane.inputID)
 	if err != nil || rec.State != DeskInputAdmitted {
@@ -256,7 +259,7 @@ func (s *deskDaemon) runLane(lane *deskLane) {
 	if !strings.HasPrefix(strings.TrimSpace(text), "/") {
 		// pi expands a leading "/" itself, and only at the very start.
 		prompt = withDeskCarry(formatDeskLaneCarry(s.disposable.carry),
-			withDeskFoldback(formatDeskFoldback(s.lanes.fold), buildDeskPromptWithHandoff(text)))
+			withDeskFoldback(formatDeskFoldback(s.lanes.fold), withDeskSettled(settled, buildDeskPromptWithHandoff(text))))
 	}
 	gen := s.meta.Generation
 	s.mu.Unlock()

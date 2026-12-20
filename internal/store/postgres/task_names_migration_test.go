@@ -28,10 +28,13 @@ func TestMigrationTaskNamesUpgradesFromFourteen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations: %v", err)
 	}
-	var upTo14 []Migration
+	var upTo14, upTo15 []Migration
 	for _, m := range migs {
 		if m.Version <= 14 {
 			upTo14 = append(upTo14, m)
+		}
+		if m.Version <= 15 {
+			upTo15 = append(upTo15, m)
 		}
 	}
 	if res, err := adminDB.migrateWith(ctx, upTo14); err != nil || res.CurrentVersion != 14 {
@@ -99,14 +102,17 @@ func TestMigrationTaskNamesUpgradesFromFourteen(t *testing.T) {
 	}
 	before := parity()
 
-	res, err := adminDB.Migrate(ctx)
+	// To 15, not to the head: the parity digests below say what this
+	// migration moved, and a later one that adds a column or a table would
+	// honestly move more.
+	res, err := adminDB.migrateWith(ctx, upTo15)
 	if err != nil {
 		t.Fatalf("migrate to 15: %v", err)
 	}
 	if res.CurrentVersion != 15 || len(res.Applied) != 1 || res.Applied[0] != 15 {
 		t.Fatalf("migrate to 15 applied %+v", res)
 	}
-	if res, err := adminDB.Migrate(ctx); err != nil || len(res.Applied) != 0 || res.CurrentVersion != 15 {
+	if res, err := adminDB.migrateWith(ctx, upTo15); err != nil || len(res.Applied) != 0 || res.CurrentVersion != 15 {
 		t.Fatalf("second migrate must be a no-op: %+v, %v", res, err)
 	}
 

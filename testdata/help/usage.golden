@@ -80,6 +80,13 @@ Usage:
   quartermaster memory set <key> <value>|list|delete <key> [--json]
   quartermaster memory report [--since 7d] | replay   what prime offered workers and what they fetched; replay both retrieval rules over the store
                                                        write, list, or delete memories in the Postgres store
+  quartermaster memory propose <key> <lesson> [--reason R] [--force]
+                                                       propose a lesson the operator has to approve; it
+                                                       deduplicates against memories and earlier proposals,
+                                                       and nothing is stored as a memory yet
+  quartermaster memory proposals|accept <id>|drop <id> --by WHO [--json]
+                                                       the proposals waiting, and the operator's one-step
+                                                       call on one of them
   quartermaster catchup [--peek] [--json]              what needs you (decidable in place), what was decided
                                                        without you, what changed since your last check, what runs
   quartermaster report [--since 24h|7d|YYYY-MM-DD]     Markdown of what shipped, merged, is in flight, needs you

@@ -686,7 +686,7 @@ func recordNeedsMeAnswer(env promptEnv, id, choice, text, expect, via string, pr
 	if !freeTextOnly {
 		answer = fmt.Sprintf("%d %s", o.Number, o.Label)
 	}
-	noteDecisionAnswered(decisionOutcome{Kind: questionDecisionKind(q), Task: id, Subject: q.Hash, Answer: answer, By: op, Via: via})
+	noteDecisionAnswered(decisionOutcome{Kind: questionDecisionKind(q), Task: id, Subject: q.Hash, Question: strings.Join(q.Lines, " "), Answer: answer, Reason: text, By: op, Via: via})
 	if warning != "" {
 		return msg + " [" + q.Hash + "]; " + warning, nil
 	}
@@ -773,7 +773,7 @@ func answerNeedsMeBy(env promptEnv, id, choice, text, expect, by, via, reason st
 	if err != nil {
 		return "", err
 	}
-	noteDecisionAnswered(decisionOutcome{Kind: questionDecisionKind(q), Task: id, Subject: q.Hash, Answer: fmt.Sprintf("%d %s", o.Number, o.Label), By: by, Via: via})
+	noteDecisionAnswered(decisionOutcome{Kind: questionDecisionKind(q), Task: id, Subject: q.Hash, Question: strings.Join(q.Lines, " "), Answer: fmt.Sprintf("%d %s", o.Number, o.Label), Reason: reasonText, By: by, Via: via})
 	msg := fmt.Sprintf("answered %s for %s: %d %s", id, env.cfg.operatorName(), o.Number, o.Label)
 	if warning != "" {
 		return msg + " [" + q.Hash + "]; " + warning, nil

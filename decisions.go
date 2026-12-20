@@ -158,7 +158,18 @@ func openDecisionsOf(c *Catchup) []openDecision {
 // decisionQuestionText is the question as the ledger keeps it: sanitized the
 // way event text is, one line, bounded.
 func decisionQuestionText(raw string) string {
-	return sanitizeDesktopLine(raw, decisionQuestionMax)
+	return decisionBounded(sanitizeDesktopLine(raw, decisionQuestionMax), 2000)
+}
+
+// decisionReasonMax bounds the reason kept on a decision row. A free-text
+// answer can run long; a desk turn needs the sense of it, and the task note
+// keeps the whole thing.
+const decisionReasonMax = 500
+
+// decisionReasonText is a reason as the ledger keeps it: sanitized the way
+// the question is, one line, bounded.
+func decisionReasonText(raw string) string {
+	return decisionBounded(sanitizeDesktopLine(raw, decisionReasonMax), 2000)
 }
 
 func decisionBounded(s string, max int) string {
@@ -230,7 +241,7 @@ func reconcileDecisions(ctx context.Context, rt *pgRuntime, open []openDecision,
 			// and that must not undo the record of it.
 			if _, err := tx.Exec(ctx, `
 				UPDATE qm_core.decisions
-				   SET state = 'open', resolved_at = NULL, answer = '', answered_by = '', via = '', opened_at = $2
+				   SET state = 'open', resolved_at = NULL, answer = '', reason = '', answered_by = '', via = '', opened_at = $2
 				 WHERE id = $1 AND state = 'withdrawn'`, d.ID, now.UTC()); err != nil {
 				return 0, 0, fmt.Errorf("reopen %s: %w", d.ID, err)
 			}
@@ -270,9 +281,18 @@ type decisionOutcome struct {
 	Kind    string
 	Task    string
 	Subject string
+	// Question is what was asked, for a row an answer path inserts before
+	// the ticker has opened it. A row the ticker opened keeps its own.
+	Question string
 	// Answer is what was chosen: an option label, "approved", "dismissed",
 	// "acknowledged", "merged", "closed". It is kept bounded and sanitized.
 	Answer string
+	// Reason is the words that came with the answer, when there were any:
+	// the operator's note on a choice, or their free text when that was the
+	// answer, the reason a coordinator or a deadline gave, the reason a task
+	// was closed under. Without it the ledger says what was settled and not
+	// why, which is half of what a later desk turn needs.
+	Reason string
 	// By is who answered and Via how (the tap's device and passkey, "cli",
 	// "board").
 	By  string
@@ -301,14 +321,18 @@ func recordDecisionAnswered(o decisionOutcome) error {
 		return nil
 	}
 	_, err = rt.appDB.Pool().Exec(ctx, `
-		INSERT INTO qm_core.decisions (id, kind, task_id, subject, state, answer, answered_by, via, resolved_at)
-		VALUES ($1, $2, (SELECT t.id FROM qm_core.tasks t WHERE t.id = NULLIF($3, '')), $4, 'answered', $5, $6, $7, now())
+		INSERT INTO qm_core.decisions (id, kind, task_id, subject, state, question, answer, reason, answered_by, via, resolved_at)
+		VALUES ($1, $2, (SELECT t.id FROM qm_core.tasks t WHERE t.id = NULLIF($3, '')), $4, 'answered', $5, $6, $7, $8, $9, now())
 		ON CONFLICT (id) DO UPDATE
-		   SET state = 'answered', answer = EXCLUDED.answer, answered_by = EXCLUDED.answered_by,
-		       via = EXCLUDED.via, resolved_at = now()
+		   SET state = 'answered', answer = EXCLUDED.answer, reason = EXCLUDED.reason,
+		       answered_by = EXCLUDED.answered_by, via = EXCLUDED.via, resolved_at = now(),
+		       question = CASE WHEN qm_core.decisions.question = '' THEN EXCLUDED.question
+		                       ELSE qm_core.decisions.question END
 		 WHERE qm_core.decisions.state <> 'answered'`,
 		id, o.Kind, o.Task, decisionBounded(o.Subject, 512),
+		decisionQuestionText(o.Question),
 		decisionBounded(sanitizeDesktopLine(o.Answer, 300), 2000),
+		decisionReasonText(o.Reason),
 		decisionBounded(sanitizeDesktopLine(o.By, 100), 128),
 		decisionBounded(sanitizeDesktopLine(o.Via, 200), 256))
 	return err
@@ -329,17 +353,17 @@ var decisionAnsweredObserver func(decisionOutcome)
 
 // noteTaskDecisionsAnswered is recordTaskDecisionsAnswered for a path that
 // has nowhere to report a ledger failure.
-func noteTaskDecisionsAnswered(task, answer, by, via string) {
+func noteTaskDecisionsAnswered(task, answer, by, via, reason string) {
 	if decisionAnsweredObserver != nil {
-		decisionAnsweredObserver(decisionOutcome{Task: task, Answer: answer, By: by, Via: via})
+		decisionAnsweredObserver(decisionOutcome{Task: task, Answer: answer, By: by, Via: via, Reason: reason})
 	}
-	_ = recordTaskDecisionsAnswered(task, answer, by, via)
+	_ = recordTaskDecisionsAnswered(task, answer, by, via, reason)
 }
 
 // recordTaskDecisionsAnswered records every open decision about task as
 // answered with one answer: what closing a task does to the calls that were
 // waiting on it.
-func recordTaskDecisionsAnswered(task, answer, by, via string) error {
+func recordTaskDecisionsAnswered(task, answer, by, via, reason string) error {
 	if task == "" {
 		return nil
 	}
@@ -351,10 +375,11 @@ func recordTaskDecisionsAnswered(task, answer, by, via string) error {
 	}
 	_, err = rt.appDB.Pool().Exec(ctx, `
 		UPDATE qm_core.decisions
-		   SET state = 'answered', answer = $2, answered_by = $3, via = $4, resolved_at = now()
+		   SET state = 'answered', answer = $2, answered_by = $3, via = $4, reason = $5, resolved_at = now()
 		 WHERE task_id = $1 AND state = 'open' AND kind NOT IN ('result', 'proposal')`,
 		task, decisionBounded(sanitizeDesktopLine(answer, 300), 2000),
-		decisionBounded(sanitizeDesktopLine(by, 100), 128), decisionBounded(sanitizeDesktopLine(via, 200), 256))
+		decisionBounded(sanitizeDesktopLine(by, 100), 128), decisionBounded(sanitizeDesktopLine(via, 200), 256),
+		decisionReasonText(reason))
 	return err
 }
 
