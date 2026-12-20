@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -98,4 +99,74 @@ func statusWarnings(cfg Config, st TickerState, now time.Time) []string {
 		out = append(out, fmt.Sprintf("verify paused: %d GitHub GraphQL points left (%s), below gh_min_remaining %d", st.GHLeft, ago(st.GHLeftAt, now), cfg.GHMinRemaining))
 	}
 	return out
+}
+
+// Plain times for default CLI output (docs/design/task-authority.md, "Who
+// each surface is for"): a person gets "tomorrow 06:30", never an RFC 3339
+// stamp. The exact stamp stays in --json.
+
+// plainWhen says when t is, against now, in local time: "today 15:04",
+// "yesterday 09:00", "tomorrow 09:00", a weekday within the coming or past
+// week, else "Jan 2 15:04" (with the year when it isn't this one).
+func plainWhen(t, now time.Time) string {
+	if t.IsZero() {
+		return "never"
+	}
+	lt, ln := t.Local(), now.Local()
+	day := func(x time.Time) time.Time { return time.Date(x.Year(), x.Month(), x.Day(), 0, 0, 0, 0, time.Local) }
+	days := int(day(lt).Sub(day(ln)).Round(24*time.Hour) / (24 * time.Hour))
+	switch {
+	case days == 0:
+		return "today " + lt.Format("15:04")
+	case days == 1:
+		return "tomorrow " + lt.Format("15:04")
+	case days == -1:
+		return "yesterday " + lt.Format("15:04")
+	case days > 1 && days < 7:
+		return lt.Format("Monday 15:04")
+	case days < -1 && days > -7:
+		return "last " + lt.Format("Monday 15:04")
+	case lt.Year() != ln.Year():
+		return lt.Format("Jan 2 2006 15:04")
+	}
+	return lt.Format("Jan 2 15:04")
+}
+
+// rfc3339InText matches a stamp a record's reason string carries, so a
+// human surface can say it in words without touching the record (the
+// journal and --json keep the reason exactly as it was written).
+var rfc3339InText = regexp.MustCompile(`\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})`)
+
+// plainStamps rewrites every RFC 3339 stamp in s as a plain time.
+func plainStamps(s string, now time.Time) string {
+	return rfc3339InText.ReplaceAllStringFunc(s, func(m string) string {
+		t, err := time.Parse(time.RFC3339Nano, m)
+		if err != nil {
+			return m
+		}
+		return plainWhen(t, now)
+	})
+}
+
+// plainInterval is a configured cadence without Go's trailing zeros:
+// "5m", "1h30m", "15s".
+func plainInterval(d time.Duration) string {
+	s := d.String()
+	for _, suffix := range []string{"m0s", "h0m"} {
+		s = strings.Replace(s, suffix, suffix[:1], 1)
+	}
+	return s
+}
+
+// plainBytes is a size a person can judge: "412 KB", "18 MB".
+func plainBytes(n int64) string {
+	switch {
+	case n < 1024:
+		return fmt.Sprintf("%d bytes", n)
+	case n < 1024*1024:
+		return fmt.Sprintf("%.0f KB", float64(n)/1024)
+	case n < 1024*1024*1024:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1024*1024))
+	}
+	return fmt.Sprintf("%.1f GB", float64(n)/(1024*1024*1024))
 }

@@ -474,12 +474,12 @@ func restartClaudeLayer2Cmd(cfg Config, env coordinatorCLIEnv, args []string, ou
 //	claude <pane>, idle|working|blocked|<herdr status>, session <id>|none
 //	claude down, session <id>|none
 func claudeLayer2StatusLine(s coordinatorLayerStatus) string {
-	session := s.SessionID
-	if session == "" {
-		session = "none"
-	}
+	// Whether a session exists to resume is the point; its id is in --json.
 	if !s.Alive {
-		return "claude down, session " + session
+		if s.SessionID == "" {
+			return "claude down, no session to resume"
+		}
+		return "claude down, session saved"
 	}
 	state := s.Status
 	switch state {
@@ -488,5 +488,8 @@ func claudeLayer2StatusLine(s coordinatorLayerStatus) string {
 	case "":
 		state = "unknown"
 	}
-	return fmt.Sprintf("claude %s, %s, session %s", s.Pane, state, session)
+	if s.Pane != "" {
+		return fmt.Sprintf("claude %s, pane %s", state, s.Pane)
+	}
+	return "claude " + state
 }

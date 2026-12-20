@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"maps"
@@ -2069,11 +2070,11 @@ func tickerStart(cfg Config) error {
 		}
 		switch {
 		case runningLegacy():
-			fmt.Printf("ticker (pid %d) is %s's, from before the rename; restarting it as %s\n", pid, runningTool(), toolName)
+			fmt.Printf("the ticker is %s's, from before the rename; restarting it as %s\n", runningTool(), toolName)
 		case outside:
-			fmt.Printf("ticker (pid %d) runs outside %s; restarting it under the service\n", pid, unit.name())
+			fmt.Printf("the ticker runs outside %s; restarting it under the service\n", unit.name())
 		case sock != "" && sameSocket(sock, cfg.coordSocket()):
-			fmt.Printf("ticker already running (pid %d)\n", pid)
+			fmt.Println("ticker already running")
 			return nil
 		default:
 			// herdr_socket changed since it started, or an older version started
@@ -2081,7 +2082,7 @@ func tickerStart(cfg Config) error {
 			if sock == "" {
 				sock = "an unknown herdr server"
 			}
-			fmt.Printf("ticker (pid %d) is on %s, not %s; restarting it\n", pid, sock, cfg.coordSocket())
+			fmt.Printf("the ticker is on %s, not %s; restarting it\n", sock, cfg.coordSocket())
 		}
 		if err := tickerStop(); err != nil {
 			return err
@@ -2100,7 +2101,7 @@ func tickerStart(cfg Config) error {
 		if pid == 0 {
 			return fmt.Errorf("%s started, but the ticker is not running; see %s and %s", unit.name(), unit.logHint(), logPath())
 		}
-		fmt.Printf("ticker started (pid %d) by %s, log %s\n", pid, unit.name(), logPath())
+		fmt.Printf("ticker started by %s\n", unit.name())
 		return nil
 	}
 	self, err := os.Executable()
@@ -2116,7 +2117,7 @@ func tickerStart(cfg Config) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	fmt.Printf("ticker started (pid %d), log %s\n", cmd.Process.Pid, logPath())
+	fmt.Println("ticker started")
 	return cmd.Process.Release()
 }
 
@@ -2134,7 +2135,7 @@ func tickerStop() error {
 			fmt.Println("ticker not running")
 			return nil
 		case runningPID() != pid:
-			fmt.Printf("ticker stopped (pid %d) by %s\n", pid, unit.name())
+			fmt.Printf("ticker stopped by %s\n", unit.name())
 			return nil
 		case stopErr != nil:
 			fmt.Fprintf(os.Stderr, "quartermaster: %v; stopping the ticker by its pid\n", stopErr)
@@ -2150,7 +2151,7 @@ func tickerStop() error {
 	if err := tickerSignalStop(pid); err != nil {
 		return err
 	}
-	fmt.Printf("ticker stopped (pid %d)\n", pid)
+	fmt.Println("ticker stopped")
 	return nil
 }
 
@@ -2169,42 +2170,101 @@ func tickerSignalStop(pid int) error {
 	return nil
 }
 
-func tickerStatus(cfg Config) {
+// tickerStatusReport is `ticker status`, both renderings: the text a
+// person reads, and --json with the pid, socket, log path and exact pass
+// stamps a script or a debugging session wants.
+type tickerStatusReport struct {
+	Running    bool      `json:"running"`
+	PID        int       `json:"pid,omitempty"`
+	Socket     string    `json:"herdr_socket,omitempty"`
+	Log        string    `json:"log"`
+	Service    string    `json:"service,omitempty"`
+	Supervised bool      `json:"supervised,omitempty"`
+	Legacy     bool      `json:"legacy,omitempty"`
+	LastTick   time.Time `json:"last_tick,omitzero"`
+	LastGH     time.Time `json:"last_gh,omitzero"`
+	LastNudge  time.Time `json:"last_nudge,omitzero"`
+	LastVerify time.Time `json:"last_verify,omitzero"`
+	Warnings   []string  `json:"warnings,omitempty"`
+
+	ages string // the pass ages in words, for the text
+}
+
+func buildTickerStatus(cfg Config, now time.Time) tickerStatusReport {
+	rep := tickerStatusReport{Log: logPath()}
 	if pid := runningPID(); pid != 0 {
-		sock := runningSocket()
-		if sock == "" {
-			sock = "unknown herdr server (started by an older version; restart it)"
-		}
-		fmt.Printf("ticker running (pid %d) on %s, log %s\n", pid, sock, logPath())
+		rep.Running, rep.PID, rep.Socket, rep.Legacy = true, pid, runningSocket(), runningLegacy()
 		st := loadState()
-		fmt.Println(statusAges(st, time.Now()))
-		for _, w := range statusWarnings(cfg, st, time.Now()) {
-			fmt.Println("warning:", w)
+		rep.LastTick, rep.LastGH, rep.LastNudge, rep.LastVerify = st.LastTick, st.LastGH, st.LastNudge, st.LastVerify
+		rep.ages = statusAges(st, now)
+		rep.Warnings = append(rep.Warnings, statusWarnings(cfg, st, now)...)
+		if rep.Socket == "" {
+			rep.Warnings = append(rep.Warnings, "it doesn't say which herdr server it follows (started by an older version); run `"+toolName+" ticker start` to restart it")
 		}
-		if runningLegacy() {
-			fmt.Printf("warning: it is %s's ticker, from before the rename; run `%s ticker start` to restart it as %s\n", runningTool(), toolName, toolName)
+		if rep.Legacy {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("it is %s's ticker, from before the rename; run `%s ticker start` to restart it as %s", runningTool(), toolName, toolName))
 		}
 		if w := socketWarning(runningSocket(), cfg.coordSocket(), os.Getenv("HERDR_SOCKET_PATH")); w != "" {
-			fmt.Println("warning:", w)
+			rep.Warnings = append(rep.Warnings, w)
 		}
 		if unit := tickerUnit(); unit != nil {
+			rep.Service = unit.name()
 			switch st := unit.state(); {
 			case st.Known && st.PID == pid:
-				fmt.Printf("supervised by %s\n", unit.name())
+				rep.Supervised = true
 			case st.Known:
-				fmt.Printf("warning: %s is installed but this ticker runs outside it; run `%s ticker start` to move it under the service\n", unit.name(), toolName)
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s is installed but this ticker runs outside it; run `%s ticker start` to move it under the service", unit.name(), toolName))
 			}
 		}
-	} else {
-		fmt.Println("ticker not running")
-		if unit := tickerUnit(); unit != nil {
-			fmt.Printf("%s is installed; `%s ticker start` starts it\n", unit.name(), toolName)
-		}
+	} else if unit := tickerUnit(); unit != nil {
+		rep.Service = unit.name()
 	}
 	// Any long-running unit an install left on an old build (units.go).
-	for _, w := range staleUnitWarnings(cfg) {
-		fmt.Println("warning:", w)
+	rep.Warnings = append(rep.Warnings, staleUnitWarnings(cfg)...)
+	return rep
+}
+
+// render is `ticker status` for a person: running or not, when each pass
+// last ran, and every warning in full. The socket and log path appear only
+// when something is wrong, because that's when they're needed; --json
+// always has them.
+func (rep tickerStatusReport) render() string {
+	var b strings.Builder
+	if !rep.Running {
+		fmt.Fprintln(&b, "ticker not running")
+		if rep.Service != "" {
+			fmt.Fprintf(&b, "%s is installed; `%s ticker start` starts it\n", rep.Service, toolName)
+		} else {
+			fmt.Fprintf(&b, "`%s ticker start` starts it\n", toolName)
+		}
+	} else {
+		line := "ticker running"
+		if rep.Supervised {
+			line += ", supervised by " + rep.Service
+		}
+		fmt.Fprintln(&b, line)
+		fmt.Fprintln(&b, rep.ages)
 	}
+	for _, w := range rep.Warnings {
+		fmt.Fprintln(&b, "warning: "+w)
+	}
+	if rep.Running && len(rep.Warnings) > 0 {
+		fmt.Fprintf(&b, "log: %s\n", rep.Log)
+	}
+	return b.String()
+}
+
+func tickerStatus(cfg Config) {
+	fmt.Print(buildTickerStatus(cfg, time.Now()).render())
+}
+
+func tickerStatusCmd(cfg Config, asJSON bool, out io.Writer) error {
+	rep := buildTickerStatus(cfg, time.Now())
+	if asJSON {
+		return writeJSONIndent(out, rep)
+	}
+	_, err := io.WriteString(out, rep.render())
+	return err
 }
 
 // Inbox: one JSON file per event; handled ones move to inbox/done.

@@ -204,14 +204,13 @@ func TestUnitsCmd(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := out.String()
+	// The stale unit keeps its detail and restart command; the healthy one
+	// collapses into a line, and pids stay in --json.
 	for _, want := range []string{
-		"installed: " + selfBinary(t),
-		"ticker (quartermaster-ticker.service, pid ",
-		"runs the installed build",
-		"desk daemon (pid ",
-		"runs an OLD BUILD: it runs ",
-		"restart it with `systemctl --user restart quartermaster-desk-daemon.service (between turns)`",
 		"1 of 2 running units run an old build: desk daemon",
+		"desk daemon: runs an OLD BUILD: it runs ",
+		"restart it with `systemctl --user restart quartermaster-desk-daemon.service (between turns)`",
+		"on the installed build: ticker",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("units output lacks %q:\n%s", want, text)
@@ -284,7 +283,7 @@ func TestUnitsRestart(t *testing.T) {
 	if len(restarted) != 1 || restarted[0] != "ticker" {
 		t.Fatalf("restarted %q, want only the stale ticker", restarted)
 	}
-	if !strings.Contains(out.String(), "executor (quartermaster-executor.service, pid ") || !strings.Contains(out.String(), "when no plan is applying") {
+	if !strings.Contains(out.String(), "executor: runs an OLD BUILD") || !strings.Contains(out.String(), "when no plan is applying") {
 		t.Fatalf("units restart does not name the executor plainly:\n%s", out.String())
 	}
 

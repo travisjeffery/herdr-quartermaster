@@ -135,7 +135,7 @@ workers and the interactive coordinator intact. Do not reload the TUI, submit a
 draft, or reactivate parked workers as part of this procedure.
 
 ```sh
-quartermaster rpc status <task> # require idle and coordinator_fence: true
+quartermaster rpc status <task> --json # require idle and coordinator_fence: true
 quartermaster headless enroll <task> https://github.com/owner/repo/pull/123
 quartermaster headless status  # enrollment starts paused
 quartermaster headless reports

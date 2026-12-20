@@ -3516,6 +3516,78 @@ const jobUsage = `usage: quartermaster job submit [--key K] [--why W] [--by WHO]
        quartermaster job list [--task B] [--state S] [--limit N] [--json]
        quartermaster job cancel <id> [--reason R] [--by WHO] [--json]`
 
+// A job in plain words for the default CLI output. The full record — key,
+// hashes, exact stamps, attempts — stays in --json, and `job result` keeps
+// its qm-status block, which is a machine protocol, not a status line.
+
+// jobWhat is what the job asks for: "HOLD t-1".
+func jobWhat(v JobView) string {
+	what := v.Verb
+	if v.Target != "" {
+		what += " " + v.Target
+	}
+	return what
+}
+
+// jobStateWords says a job's state the way a person would.
+func jobStateWords(v JobView) string {
+	if v.Canceled {
+		return "canceled"
+	}
+	switch v.State {
+	case JobStateParked:
+		return "waiting on the operator"
+	case JobStateNeedsTJ:
+		return "needs the operator"
+	}
+	return v.State
+}
+
+// jobLine is one job on one line, for submit, cancel and list. The short id
+// leads because it is what the reader passes to `job status`.
+func jobLine(v JobView, now time.Time) string {
+	parts := []string{"job " + short(v.Job) + ":", jobWhat(v) + ",", jobStateWords(v)}
+	switch {
+	case v.State == JobStateParked && v.ParkedAt != nil:
+		parts = append(parts, "since "+ago(*v.ParkedAt, now))
+	case v.FinishedAt != nil:
+		parts = append(parts, ago(*v.FinishedAt, now))
+	case !v.CreatedAt.IsZero() && v.State == JobStateQueued:
+		parts = append(parts, ago(v.CreatedAt, now))
+	case !v.CreatedAt.IsZero():
+		parts = append(parts, "queued "+ago(v.CreatedAt, now))
+	}
+	return strings.Join(parts, " ")
+}
+
+// renderJobStatus is `job status`: what was asked, how it stands, and the
+// outcome or the thing it waits on. A job that needs the operator says
+// where the question is.
+func renderJobStatus(v JobView, now time.Time) string {
+	var b strings.Builder
+	fmt.Fprintln(&b, jobLine(v, now))
+	detail := oneLine(v.Summary)
+	if v.State == JobStateParked && v.ParkReason != "" {
+		detail = oneLine(v.ParkReason)
+	}
+	if detail != "" {
+		fmt.Fprintln(&b, "  "+plainStamps(detail, now))
+	}
+	if why := oneLine(v.Why); why != "" && why != detail {
+		fmt.Fprintln(&b, "  asked because: "+plainStamps(why, now))
+	}
+	if v.State == JobStateParked && v.Task != "" {
+		fmt.Fprintf(&b, "  the question is on %s; `quartermaster board --queue` shows it\n", v.Task)
+	}
+	if v.Task != "" && v.TaskStatus != "" && v.Target != v.Task {
+		fmt.Fprintf(&b, "  task %s is %s\n", v.Task, strings.ReplaceAll(v.TaskStatus, "_", " "))
+	}
+	if v.Attempts > 1 && !v.Terminal {
+		fmt.Fprintf(&b, "  %d attempts so far\n", v.Attempts)
+	}
+	return b.String()
+}
+
 func jobCmd(cfg Config, env JobEnv, args []string, w io.Writer) error {
 	if len(args) == 0 {
 		return errors.New(jobUsage)
@@ -3593,7 +3665,11 @@ func jobSubmitCmd(args []string, clock func() time.Time, w io.Writer) error {
 	if *jsonFlag {
 		return writeJSONIndent(w, view)
 	}
-	fmt.Fprintf(w, "job=%s state=%s\n", view.Job, view.State)
+	line := jobLine(view, now)
+	if view.Deduped {
+		line += " (already queued under that key; nothing new was submitted)"
+	}
+	fmt.Fprintln(w, line)
 	return nil
 }
 
@@ -3620,40 +3696,8 @@ func jobStatusCmd(args []string, clock func() time.Time, w io.Writer) error {
 	if *jsonFlag {
 		return writeJSONIndent(w, v)
 	}
-	fmt.Fprintf(w, "job=%s\n", v.Job)
-	fmt.Fprintf(w, "key=%s\n", v.Key)
-	fmt.Fprintf(w, "state=%s\n", v.State)
-	if v.Canceled {
-		fmt.Fprintln(w, "canceled=true")
-	}
-	fmt.Fprintf(w, "verb=%s\n", v.Verb)
-	if v.Target != "" {
-		fmt.Fprintf(w, "target=%s\n", v.Target)
-	}
-	if v.Task != "" {
-		fmt.Fprintf(w, taskKVLine, v.Task)
-	}
-	if v.TaskStatus != "" {
-		fmt.Fprintf(w, "%s%s\n", taskStatusKV, v.TaskStatus)
-	}
-	if v.Age != "" {
-		fmt.Fprintf(w, "age=%s\n", v.Age)
-	}
-	if v.State == JobStateParked {
-		if v.ParkedAge != "" {
-			fmt.Fprintf(w, "parked_age=%s\n", v.ParkedAge)
-		}
-		if v.ParkHash != "" {
-			fmt.Fprintf(w, "park_hash=%s\n", v.ParkHash)
-		}
-	}
-	if v.Why != "" {
-		fmt.Fprintf(w, "why=%s\n", v.Why)
-	}
-	if v.Summary != "" {
-		fmt.Fprintf(w, "summary=%s\n", oneLine(v.Summary))
-	}
-	return nil
+	_, err = io.WriteString(w, renderJobStatus(v, now))
+	return err
 }
 
 func jobResultCmd(args []string, clock func() time.Time, w io.Writer) error {
@@ -3783,27 +3827,20 @@ func jobListCmd(args []string, clock func() time.Time, w io.Writer) error {
 		return writeJSONIndent(w, out)
 	}
 	if len(out) == 0 {
-		fmt.Fprintln(w, "(none)")
+		fmt.Fprintln(w, "no jobs")
 		return nil
 	}
 	for _, v := range out {
-		stateLabel := v.State
-		if v.Canceled {
-			stateLabel = "blocked(canceled)"
+		line := jobLine(v, now)
+		detail := v.Summary
+		if v.State == JobStateParked && v.ParkReason != "" {
+			detail = v.ParkReason
 		}
-		ageStr := v.Age
-		if v.State == JobStateParked && v.ParkedAge != "" {
-			ageStr = "parked " + v.ParkedAge
+		if detail == "" {
+			detail = v.Why
 		}
-		target := v.Target
-		if target == "" {
-			target = "-"
-		}
-		line := fmt.Sprintf("%s  %-17s  %-11s  %-8s  %s  key=%s", short(v.Job), stateLabel, ageStr, v.Verb, target, v.Key)
-		if detail := v.Why; detail != "" {
-			line += "  — " + shortTitle(oneLine(detail), 80)
-		} else if detail := v.Summary; detail != "" {
-			line += "  — " + shortTitle(oneLine(detail), 80)
+		if detail != "" {
+			line += " — " + shortTitle(plainStamps(oneLine(detail), now), 80)
 		}
 		fmt.Fprintln(w, line)
 	}
@@ -3830,7 +3867,7 @@ func jobCancelCmd(env JobEnv, args []string, w io.Writer) error {
 	if *jsonFlag {
 		return writeJSONIndent(w, v)
 	}
-	fmt.Fprintf(w, "job=%s state=%s canceled=true\n", v.Job, v.State)
+	fmt.Fprintf(w, "canceled job %s: %s\n", short(v.Job), jobWhat(v))
 	return nil
 }
 

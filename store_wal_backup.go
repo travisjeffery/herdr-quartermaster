@@ -345,8 +345,8 @@ func storeBaseBackupCmd(e storeOpsEnv, args []string) error {
 			storeBaseBackupManifest
 		}{true, m.Path, m})
 	}
-	fmt.Fprintf(e.Stdout, "base backup %s: timeline %d, %s..%s, archived through %s\n", m.ID, m.Timeline, m.StartLSN, m.StopLSN, m.ArchivedThrough)
-	fmt.Fprintf(e.Stdout, "  path: %s\n", m.Path)
+	fmt.Fprintf(e.Stdout, "base backup %s is complete and its WAL is archived\n", m.ID)
+	fmt.Fprintf(e.Stdout, "  %s\n", m.Path)
 	if !m.MediaLossProtected {
 		fmt.Fprintf(e.Stdout, "  WARNING: %s override: not protected against losing the PGDATA volume\n", m.FailureDomainOverride)
 	}
@@ -639,15 +639,16 @@ func storeRecoverCmd(e storeOpsEnv, args []string) error {
 		}
 		return nil
 	}
-	for _, c := range res.Checks {
-		mark := "PASS"
-		if !c.OK {
-			mark = "FAIL"
-		}
-		fmt.Fprintf(e.Stdout, "[%s] %s: %s\n", mark, c.Name, c.Detail)
-	}
+	failed := writeStoreChecks(e.Stdout, res.Checks)
 	if err != nil {
 		return err
+	}
+	if res.Drill == nil {
+		where := ""
+		if res.Into != "" {
+			where = " into " + res.Into
+		}
+		fmt.Fprintf(e.Stdout, "recovery staged%s (%s); starting the server runs the replay\n", where, storeChecksSummary(res.Checks, failed))
 	}
 	if res.Drill != nil {
 		fmt.Fprintf(e.Stdout, "drill recovered %s on new timeline %d in %.2fs (replay %.2fs)\n", res.Drill.RecoveredLSN, res.Drill.NewTimeline, res.Drill.TotalSeconds, res.Drill.ReplaySeconds)

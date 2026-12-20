@@ -69,22 +69,20 @@ type unitRestartEnv struct {
 	say  func(string)
 }
 
-func (u quartermasterUnit) label() string {
-	if u.Service != "" {
-		return fmt.Sprintf("%s (%s, pid %d)", u.Name, u.Service, u.PID)
-	}
-	return fmt.Sprintf("%s (pid %d)", u.Name, u.PID)
-}
+func (u quartermasterUnit) label() string { return u.Name }
 
-// line is the unit in plain words.
+// line is a unit that needs attention, in plain words with the command that
+// fixes it. The build detail stays here because a stale unit is exactly
+// when the operator wants to know what it's running instead; pids and
+// service names are in --json.
 func (u quartermasterUnit) line() string {
 	switch u.Build.State {
 	case unitBuildCurrent:
-		return fmt.Sprintf("%s: runs the installed build (%s)", u.label(), u.Build.Running.short())
+		return u.Name + ": runs the installed build"
 	case unitBuildOld:
-		return fmt.Sprintf("%s: runs an OLD BUILD: %s; restart it with `%s`", u.label(), u.Build.Detail, u.Restart)
+		return fmt.Sprintf("%s: runs an OLD BUILD: %s; restart it with `%s`", u.Name, u.Build.Detail, u.Restart)
 	}
-	return fmt.Sprintf("%s: build unknown: %s", u.label(), u.Build.Detail)
+	return fmt.Sprintf("%s: can't tell which build it runs: %s", u.Name, u.Build.Detail)
 }
 
 // listQuartermasterUnits finds the running units, without their builds.
@@ -193,25 +191,45 @@ func unitsCmd(env commandEnv, args []string) error {
 		return writeJSONLine(env.Stdout, doc)
 	}
 	var b strings.Builder
-	if !*staleOnly {
-		fmt.Fprintf(&b, "installed: %s (%s)\n", in.Path, in.Build.short())
-		if in.err != nil {
-			fmt.Fprintf(&b, "warning: the installed binary can't be read: %v\n", in.err)
+	if *staleOnly {
+		// The build script echoes this under its own heading, and prints
+		// nothing when it's empty: stale units only, one line each.
+		for _, u := range doc.Units {
+			fmt.Fprintln(&b, u.line())
+		}
+		_, err = io.WriteString(env.Stdout, b.String())
+		return err
+	}
+	if in.err != nil {
+		fmt.Fprintf(&b, "warning: the installed binary (%s) can't be read: %v\n", in.Path, in.err)
+	}
+	// Healthy units collapse into the summary; only the ones that need the
+	// operator get a line of their own.
+	var current []string
+	for _, u := range units {
+		if u.Build.State == unitBuildCurrent {
+			current = append(current, u.Name)
 		}
 	}
-	for _, u := range doc.Units {
-		fmt.Fprintln(&b, u.line())
-	}
 	switch {
-	case *staleOnly:
 	case len(units) == 0:
 		fmt.Fprintln(&b, "no quartermaster unit is running")
-	case len(doc.Stale) == 0 && slices.ContainsFunc(units, func(u quartermasterUnit) bool { return u.Build.State == unitBuildUnknown }):
-		fmt.Fprintln(&b, "no running unit runs a known old build; the build of some can't be told (see above)")
-	case len(doc.Stale) == 0:
-		fmt.Fprintln(&b, "every running unit runs the installed build")
+	case len(current) == len(units):
+		fmt.Fprintf(&b, "%d %s running, all on the installed build: %s\n", len(units), plural(len(units), "unit"), strings.Join(current, ", "))
 	default:
-		fmt.Fprintf(&b, "%d of %d running units run an old build: %s; `quartermaster units restart` restarts the ones it safely can\n", len(doc.Stale), len(units), strings.Join(doc.Stale, ", "))
+		if len(doc.Stale) > 0 {
+			fmt.Fprintf(&b, "%d of %d running units run an old build: %s; `quartermaster units restart` restarts the ones it safely can\n", len(doc.Stale), len(units), strings.Join(doc.Stale, ", "))
+		} else {
+			fmt.Fprintln(&b, "no running unit runs a known old build, but the build of some can't be told")
+		}
+		for _, u := range units {
+			if u.Build.State != unitBuildCurrent {
+				fmt.Fprintln(&b, "  "+u.line())
+			}
+		}
+		if len(current) > 0 {
+			fmt.Fprintf(&b, "on the installed build: %s\n", strings.Join(current, ", "))
+		}
 	}
 	_, err = io.WriteString(env.Stdout, b.String())
 	return err
@@ -289,7 +307,7 @@ func restartTickerUnit(env unitRestartEnv) string {
 	if err := tickerStart(env.cfg); err != nil {
 		return "stopped, but could not start it again: " + err.Error() + "; run `quartermaster ticker start`"
 	}
-	return fmt.Sprintf("restarted (pid %d)", runningPID())
+	return "restarted"
 }
 
 // restartExecUnit restarts quartermaster-exec onto the installed build.

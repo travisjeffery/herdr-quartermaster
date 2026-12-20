@@ -1625,6 +1625,41 @@ type storeDoctorOptions struct {
 	AllowSameDevice bool
 }
 
+// writeStoreChecks is a check list for a person: the passes are counted,
+// the failures are spelled out, because a failure is the one time the
+// detail matters. Every check with its detail stays in --json. It returns
+// how many failed.
+func writeStoreChecks(w io.Writer, checks []storeCheckResult) int {
+	failed := 0
+	for _, c := range checks {
+		if c.OK {
+			continue
+		}
+		failed++
+		fmt.Fprintf(w, "  failed: %s: %s\n", strings.ReplaceAll(c.Name, "_", " "), c.Detail)
+	}
+	return failed
+}
+
+func storeCheckFailures(checks []storeCheckResult) int {
+	failed := 0
+	for _, c := range checks {
+		if !c.OK {
+			failed++
+		}
+	}
+	return failed
+}
+
+// storeChecksSummary counts a check list in words: "27 checks passed", or
+// "2 of 27 checks failed".
+func storeChecksSummary(checks []storeCheckResult, failed int) string {
+	if failed == 0 {
+		return fmt.Sprintf("%d %s passed", len(checks), plural(len(checks), "check"))
+	}
+	return fmt.Sprintf("%d of %d %s failed", failed, len(checks), plural(len(checks), "check"))
+}
+
 func storeDoctorCmd(e storeOpsEnv, args []string) error {
 	fs := flag.NewFlagSet("store doctor", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -1664,16 +1699,25 @@ func storeDoctorCmd(e storeOpsEnv, args []string) error {
 		}
 		return nil
 	}
-	for _, c := range report.Checks {
-		mark := "PASS"
-		if !c.OK {
-			mark = "FAIL"
-		}
-		fmt.Fprintf(e.Stdout, "[%s] %s: %s\n", mark, c.Name, c.Detail)
-	}
+	failed := storeCheckFailures(report.Checks)
 	if !report.OK {
+		fmt.Fprintf(e.Stdout, "the store is not healthy: %s\n", storeChecksSummary(report.Checks, failed))
+		writeStoreChecks(e.Stdout, report.Checks)
+		fmt.Fprintln(e.Stdout, "`quartermaster store doctor --json` has every check with its detail")
 		return errors.New("store doctor failed closed; see failed checks above")
 	}
+	line := "the store is healthy: " + storeChecksSummary(report.Checks, failed)
+	if d := report.Durability; d != nil && d.ServerVersion != "" {
+		line += ", PostgreSQL " + d.ServerVersion
+	}
+	if report.WAL != nil && report.WAL.Configured {
+		if report.WAL.MediaLossProtected {
+			line += ", WAL archived to another device"
+		} else {
+			line += ", WAL archived, but not to another device"
+		}
+	}
+	fmt.Fprintln(e.Stdout, line)
 	return err
 }
 
@@ -2219,8 +2263,11 @@ func storeBackupCmd(e storeOpsEnv, args []string) error {
 	if *asJSON {
 		return emitStoreJSON(e.Stdout, res)
 	}
-	fmt.Fprintf(e.Stdout, "backup complete: %s (%d bytes, sha256=%s, parity=%d tables/%d rows, role=%s, compress=%s)\n",
-		res.Archive, res.SizeBytes, res.SHA256, res.ParityTables, res.ParityRows, res.User, res.Compression)
+	// This also runs from the backup timer, so the journal keeps the
+	// archive's path and size; its hash is in the .sha256 beside it and
+	// in --json.
+	fmt.Fprintf(e.Stdout, "backup complete: %s (%s, %d tables, %d rows)\n",
+		res.Archive, plainBytes(res.SizeBytes), res.ParityTables, res.ParityRows)
 	if len(res.Pruned) > 0 {
 		fmt.Fprintf(e.Stdout, "pruned %d old backup archive(s)\n", len(res.Pruned))
 	}
@@ -2630,18 +2677,12 @@ func storeRestoreVerifyCmd(e storeOpsEnv, args []string) error {
 		}
 		return nil
 	}
-	for _, c := range res.Checks {
-		mark := "PASS"
-		if !c.OK {
-			mark = "FAIL"
-		}
-		fmt.Fprintf(e.Stdout, "[%s] %s: %s\n", mark, c.Name, c.Detail)
-	}
+	failed := writeStoreChecks(e.Stdout, res.Checks)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(e.Stdout, "restore-verify passed: %s (sha256=%s, parity=%d tables/%d rows, constraints=%d, commits=%d, views=%d)\n",
-		res.Archive, res.SHA256, res.ParityTablesChecked, res.ParityRowsChecked, res.ValidatedConstraints, res.AuthCommitsChecked, res.ViewsChecked)
+	fmt.Fprintf(e.Stdout, "the latest backup restores cleanly: %s (%s, %d tables, %d rows)\n",
+		res.Archive, storeChecksSummary(res.Checks, failed), res.ParityTablesChecked, res.ParityRowsChecked)
 	return nil
 }
 

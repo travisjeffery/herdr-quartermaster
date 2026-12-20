@@ -110,7 +110,12 @@ func routerStatus(cfg Config, now time.Time, out io.Writer) error {
 
 	routerPath := piRouterConfigPath()
 	syncState := routerSyncState(rc, routerPath)
-	fmt.Fprintf(out, "router.json: %s (%s)\n", syncState, routerPath)
+	// Paths are for when a file needs attention; --json always has them.
+	if syncState == "in sync" {
+		fmt.Fprintln(out, "router.json: in sync")
+	} else {
+		fmt.Fprintf(out, "router.json: %s (%s)\n", syncState, routerPath)
+	}
 
 	quotaPath := piQuotaSnapshotPath()
 	writeQuotaStatus(quotaPath, time.Duration(rc.QuotaMaxAgeSecs)*time.Second, now, out)
@@ -323,9 +328,9 @@ func writeQuotaStatus(quotaPath string, maxAge time.Duration, now time.Time, out
 		_ = json.Unmarshal(g, &genAt)
 	}
 	if !genAt.IsZero() {
-		fmt.Fprintf(out, "quota.json:  updated %s (%s)\n", formatRouterAge(now.Sub(genAt)), quotaPath)
+		fmt.Fprintf(out, "quota.json:  updated %s\n", formatRouterAge(now.Sub(genAt)))
 	} else {
-		fmt.Fprintf(out, "quota.json:  %s\n", quotaPath)
+		fmt.Fprintf(out, "quota.json:  no timestamp in it (%s)\n", quotaPath)
 	}
 	// Each provider's budget in plain words: what is left, and whether it
 	// lasts until its window resets at this pace. A missing or stale

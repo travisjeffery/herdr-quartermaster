@@ -1089,16 +1089,28 @@ func storeWALStatusCmd(e storeOpsEnv, args []string) error {
 		}
 		return nil
 	}
-	for _, c := range res.Checks {
-		mark := "PASS"
-		if !c.OK {
-			mark = "FAIL"
+	// The LSNs are the contract other tools read, and they read it from
+	// --json. A person needs to know whether the archive would survive
+	// losing this disk, and what's missing when it wouldn't.
+	failed := storeCheckFailures(res.Checks)
+	switch {
+	case res.OK && res.MediaLossProtected:
+		fmt.Fprintf(e.Stdout, "the WAL archive is current and on another device: %s, and everything flushed so far is archived\n", storeChecksSummary(res.Checks, failed))
+	case res.OK:
+		fmt.Fprintf(e.Stdout, "the WAL archive is current, but it would not survive losing the store's disk: %s\n", storeChecksSummary(res.Checks, failed))
+		if res.FailureDomainOverride != "" {
+			fmt.Fprintln(e.Stdout, "  "+res.FailureDomainOverride)
 		}
-		fmt.Fprintf(e.Stdout, "[%s] %s: %s\n", mark, c.Name, c.Detail)
-	}
-	fmt.Fprintf(e.Stdout, "flushed=%s archived=%s (through %s) media_loss_protected=%t\n", res.FlushedLSN, res.ArchivedLSN, res.ArchivedThrough, res.MediaLossProtected)
-	if res.Ack != nil {
-		fmt.Fprintf(e.Stdout, "ack=%s covered=%t %s\n", res.Ack.LSN, res.Ack.Covered, res.Ack.Uncovered)
+	default:
+		fmt.Fprintf(e.Stdout, "the WAL archive does not protect the store: %s\n", storeChecksSummary(res.Checks, failed))
+		writeStoreChecks(e.Stdout, res.Checks)
+		if res.FirstMissing != "" {
+			fmt.Fprintf(e.Stdout, "  first missing segment: %s\n", res.FirstMissing)
+		}
+		if res.Ack != nil && !res.Ack.Covered {
+			fmt.Fprintf(e.Stdout, "  the archive does not cover %s: %s\n", res.Ack.LSN, res.Ack.Uncovered)
+		}
+		fmt.Fprintln(e.Stdout, "`quartermaster store wal status --json` has the LSNs and every check")
 	}
 	if err != nil {
 		return err

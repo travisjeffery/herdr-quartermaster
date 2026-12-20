@@ -1817,8 +1817,11 @@ func renderCoordinatorStatus(doc coordinatorStatusDoc, now time.Time) string {
 	}{{"coordinator", doc.Coordinator}, {"desk", doc.Desk}, {"Layer 2", doc.Exec}} {
 		if l.s != nil {
 			fmt.Fprintf(&b, "%s: %s\n", l.label, l.s.line())
-			if r := l.s.Rotation; r != nil {
-				fmt.Fprintf(&b, "  rotation: %s (%s) %s -> %s\n", r.Result, r.Reason, r.OldID, r.NewID)
+			// A finished rotation is just a session that works, so only an
+			// unfinished or failed one is worth a line. Session ids stay
+			// in --json.
+			if r := l.s.Rotation; r != nil && r.Result != "ready" {
+				fmt.Fprintf(&b, "  session rotation %s (%s, %s); `quartermaster coordinator status --json` has the session ids\n", r.Result, r.Reason, ago(r.At, now))
 			}
 			if l.s.RotationHold != "" {
 				fmt.Fprintf(&b, "  delivery paused: %s\n", l.s.RotationHold)
@@ -1832,7 +1835,11 @@ func renderCoordinatorStatus(doc coordinatorStatusDoc, now time.Time) string {
 		}
 	}
 	if doc.Mode == coordinatorModeDelegated || len(doc.Delegations) > 0 || doc.DelegationResults > 0 {
-		fmt.Fprintf(&b, "delegations: %d active, %d results waiting for the desk session\n", len(doc.Delegations), doc.DelegationResults)
+		if len(doc.Delegations) == 0 && doc.DelegationResults == 0 {
+			fmt.Fprintln(&b, "delegations: none active, no results waiting")
+		} else {
+			fmt.Fprintf(&b, "delegations: %d active, %d %s waiting for the desk session\n", len(doc.Delegations), doc.DelegationResults, plural(doc.DelegationResults, "result"))
+		}
 		for _, d := range doc.Delegations {
 			task := ""
 			if d.Task != "" {
@@ -1845,22 +1852,30 @@ func renderCoordinatorStatus(doc coordinatorStatusDoc, now time.Time) string {
 		}
 	}
 	if doc.Mode == coordinatorModeDelegated || doc.DecisionsNeeded > 0 {
-		fmt.Fprintf(&b, "decisions waiting on the operator: %d\n", doc.DecisionsNeeded)
+		if doc.DecisionsNeeded == 0 {
+			fmt.Fprintln(&b, "nothing is waiting on the operator")
+		} else {
+			fmt.Fprintf(&b, "%d %s waiting on the operator (`quartermaster board --queue`)\n", doc.DecisionsNeeded, plural(doc.DecisionsNeeded, "decision"))
+		}
 	}
+	// Where the caller stands matters when it's wrong, or when it is one of
+	// the layers. An ordinary shell that lines up needs no line at all; the
+	// env var and directory are in --json.
 	self := doc.Self
-	layer := self.Layer
-	if layer == "" {
-		layer = "unset"
+	switch {
+	case !self.Aligned:
+		layer := self.Layer
+		if layer == "" {
+			layer = "unset"
+		}
+		where := self.CwdLayer
+		if where == "" {
+			where = "no layer's directory"
+		}
+		fmt.Fprintf(&b, "you: NOT aligned — %s=%s, but you're in %s (%s)\n", layerEnv, layer, self.Cwd, where)
+	case self.Layer != "":
+		fmt.Fprintf(&b, "you: the %s layer\n", self.Layer)
 	}
-	where := self.CwdLayer
-	if where == "" {
-		where = "no layer's directory"
-	}
-	verdict := "aligned"
-	if !self.Aligned {
-		verdict = "NOT aligned"
-	}
-	fmt.Fprintf(&b, "you: %s=%s in %s (%s): %s\n", layerEnv, layer, self.Cwd, where, verdict)
 	for _, e := range doc.Errors {
 		fmt.Fprintf(&b, "error: %s\n", e)
 	}
@@ -1892,10 +1907,7 @@ func (s coordinatorLayerStatus) line() string {
 	if s.Pane != "" {
 		parts = append(parts, "pane "+s.Pane)
 	}
-	if s.PID > 0 {
-		parts = append(parts, fmt.Sprintf("pid %d", s.PID))
-	}
-	if s.Backend == rpcBackend {
+	if s.Pending > 0 {
 		parts = append(parts, fmt.Sprintf("%d pending", s.Pending))
 	}
 	if n := len(s.TaskCoordinators); n > 0 {
@@ -1905,12 +1917,13 @@ func (s coordinatorLayerStatus) line() string {
 		}
 		parts = append(parts, fmt.Sprintf("%d task coordinators (%s)", n, strings.Join(tasks, ", ")))
 	}
+	// Its directory is only news when it's the wrong one, or unknown.
 	switch {
 	case s.CwdOK == nil:
-		parts = append(parts, "in "+s.Dir+" (directory unreported)")
-	case *s.CwdOK:
-		parts = append(parts, "in "+s.Dir)
-	default:
+		if s.Backend == execBackendHerdr {
+			parts = append(parts, "directory unreported")
+		}
+	case !*s.CwdOK:
 		parts = append(parts, fmt.Sprintf("in %s, NOT its directory %s", s.Cwd, s.Dir))
 	}
 	return strings.Join(parts, ", ")

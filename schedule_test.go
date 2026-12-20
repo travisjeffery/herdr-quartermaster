@@ -1219,15 +1219,18 @@ func TestScheduleCLI(t *testing.T) {
 		t.Errorf("summaries[2] = %+v, want paused-one disabled with nil next_due_at", summaries[2])
 	}
 
-	// 3. list tabular
+	// 3. list in plain words
 	out.Reset()
 	if err := scheduleCmd(cfg, h.env(), []string{"list"}, &out); err != nil {
 		t.Fatalf("schedule list: %v", err)
 	}
-	for _, want := range []string{"NAME", "due-now", "later-cron", "paused-one", "paused"} {
+	for _, want := range []string{"due-now: due now", "later-cron: next ", "paused-one: paused", "never run"} {
 		if !strings.Contains(out.String(), want) {
-			t.Errorf("tabular list missing %q:\n%s", want, out.String())
+			t.Errorf("plain list missing %q:\n%s", want, out.String())
 		}
+	}
+	if strings.Contains(out.String(), "T00:00:00") || strings.Contains(out.String(), "NEXT DUE") {
+		t.Errorf("plain list carries stamps or a table header:\n%s", out.String())
 	}
 
 	// 4. check --dry-run --json mutates nothing
@@ -1348,7 +1351,7 @@ func TestScheduleCLI(t *testing.T) {
 	if err := scheduleCmd(cfg, h.env(), []string{"run", "paused-one", "--force"}, &out); err != nil {
 		t.Fatalf("run disabled with --force: %v", err)
 	}
-	if !strings.Contains(out.String(), "CREATED") || !strings.Contains(out.String(), "sched-3") {
+	if !strings.Contains(out.String(), "schedule paused-one created sched-3") {
 		t.Fatalf("run paused-one --force output = %q", out.String())
 	}
 

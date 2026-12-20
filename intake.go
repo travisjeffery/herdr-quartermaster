@@ -778,10 +778,10 @@ func intakeOpen(tasks []Task) int {
 func intakeCapacitySkip(working, maxActive, open, maxOpen int) string {
 	var why []string
 	if working >= maxActive {
-		why = append(why, fmt.Sprintf("%d of max_active %d tasks have a working worker", working, maxActive))
+		why = append(why, fmt.Sprintf("%d %s working, at the cap of %d", working, plural(working, "task"), maxActive))
 	}
 	if maxOpen > 0 && open >= maxOpen {
-		why = append(why, fmt.Sprintf("%d of max_open %d tasks intake started are still open", open, maxOpen))
+		why = append(why, fmt.Sprintf("%d %s intake started %s still open, at the cap of %d", open, plural(open, "task"), pluralVerb(open), maxOpen))
 	}
 	if len(why) == 0 {
 		return ""

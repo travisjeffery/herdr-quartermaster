@@ -867,9 +867,9 @@ func executorCmd(cfg Config, sub string, w io.Writer) error {
 		lines, err = executorUninstall(userUnitDir(), systemctlUser)
 	case "status":
 		if _, err := execCall(controlSocket(), execRequest{Ping: true}, 2*time.Second); err != nil {
-			return fmt.Errorf("the executor isn't answering on %s: %v", controlSocket(), err)
+			return fmt.Errorf("the executor isn't answering on %s: %v; `quartermaster executor install` sets its service up", controlSocket(), err)
 		}
-		lines = []string{"executor listening on " + controlSocket()}
+		lines = []string{"executor running"}
 	default:
 		return errors.New("usage: quartermaster executor run|install|uninstall|status")
 	}

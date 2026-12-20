@@ -94,7 +94,7 @@ func deskDaemonStartCmd(env commandEnv, args []string) error {
 	if *asJSON {
 		return writeJSONLine(env.Stdout, st)
 	}
-	_, err = fmt.Fprintf(env.Stdout, "desk daemon ready: phase=%s pid=%d session=%s stream=%s\n", st.Phase, st.PID, st.SessionID, st.StreamID)
+	_, err = fmt.Fprintln(env.Stdout, "desk daemon ready, "+deskDaemonPhaseWords(st))
 	return err
 }
 
@@ -117,6 +117,56 @@ func deskDaemonStopCmd(env commandEnv, args []string) error {
 	return err
 }
 
+// deskDaemonPhaseWords is the daemon's phase the way a person would say it.
+func deskDaemonPhaseWords(st DeskDaemonStatus) string {
+	switch st.Phase {
+	case deskDaemonPhaseNone, "":
+		return "never started"
+	case deskDaemonPhaseBusy:
+		return "working on a turn"
+	case deskDaemonPhaseRotating:
+		return "moving to a fresh session"
+	}
+	return st.Phase
+}
+
+// renderDeskDaemonStatus is `desk daemon status` for a person: whether the
+// desk is up, whether it's working, and anything waiting or in doubt.
+// Session and stream ids, sequence numbers and pids stay in --json.
+func renderDeskDaemonStatus(st DeskDaemonStatus, now time.Time) string {
+	var b strings.Builder
+	if !st.Alive {
+		line := "desk daemon not running"
+		if st.Phase != "" && st.Phase != deskDaemonPhaseNone {
+			line += " (" + deskDaemonPhaseWords(st) + ")"
+		}
+		fmt.Fprintln(&b, line)
+		if st.Error != "" {
+			fmt.Fprintln(&b, "  "+plainStamps(oneLine(st.Error), now))
+		}
+		fmt.Fprintln(&b, "  `quartermaster desk daemon start` starts it")
+		return b.String()
+	}
+	parts := []string{"desk daemon running, " + deskDaemonPhaseWords(st)}
+	if !st.StartedAt.IsZero() {
+		parts = append(parts, "up since "+plainWhen(st.StartedAt, now))
+	}
+	if st.Busy && st.ParallelRunning > 0 {
+		parts = append(parts, fmt.Sprintf("%d of %d lanes working", st.ParallelRunning, st.ParallelCap))
+	}
+	fmt.Fprintln(&b, strings.Join(parts, " · "))
+	if st.PendingInputs > 0 || st.ParallelQueued > 0 {
+		fmt.Fprintf(&b, "  %d %s waiting\n", st.PendingInputs+st.ParallelQueued, plural(st.PendingInputs+st.ParallelQueued, "message"))
+	}
+	if st.UncertainInputs > 0 {
+		fmt.Fprintf(&b, "  %d %s in doubt — delivery wasn't confirmed; `quartermaster desk daemon inputs` shows them\n", st.UncertainInputs, plural(st.UncertainInputs, "message"))
+	}
+	if st.Error != "" {
+		fmt.Fprintln(&b, "  "+plainStamps(oneLine(st.Error), now))
+	}
+	return b.String()
+}
+
 func deskDaemonStatusCmd(env commandEnv, args []string) error {
 	fs := flag.NewFlagSet("desk daemon status", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -136,8 +186,7 @@ func deskDaemonStatusCmd(env commandEnv, args []string) error {
 	if *asJSON {
 		return writeJSONLine(env.Stdout, st)
 	}
-	_, err = fmt.Fprintf(env.Stdout, "phase=%s alive=%v busy=%v session=%s stream=%s last_seq=%d pending_inputs=%d uncertain_inputs=%d parallel_running=%d parallel_queued=%d parallel_cap=%d\n",
-		st.Phase, st.Alive, st.Busy, st.SessionID, st.StreamID, st.LastSeq, st.PendingInputs, st.UncertainInputs, st.ParallelRunning, st.ParallelQueued, st.ParallelCap)
+	_, err = io.WriteString(env.Stdout, renderDeskDaemonStatus(st, time.Now()))
 	return err
 }
 
@@ -178,7 +227,7 @@ func deskDaemonRotateCmd(env commandEnv, args []string) error {
 			if *asJSON {
 				return writeJSONLine(env.Stdout, st)
 			}
-			_, err = fmt.Fprintf(env.Stdout, "rotated: %s -> %s (stream=%s phase=%s)\n", st.Rotation.OldSessionID, st.Rotation.NewSessionID, st.StreamID, st.Phase)
+			_, err = fmt.Fprintln(env.Stdout, "the desk daemon is on a fresh session, "+deskDaemonPhaseWords(st))
 			return err
 		}
 		if st.Phase == deskDaemonPhaseFailed {

@@ -68,7 +68,8 @@ Usage:
   quartermaster review request|verdict|status ...      bounded implementer-reviewer ping-pong loop (head-SHA dedup, round cap)
   quartermaster review outcome|experiment ...          grade a round's findings; compare persistent and fresh reviewers
   quartermaster rollout chain|status ...               attach or inspect dependent role:rollout tasks for target environments
-  quartermaster rpc status|output|events <task>        inspect a native worker (no Herdr needed)
+  quartermaster rpc status|output|events <task>        inspect a native worker (no Herdr needed); status is plain
+                                                       words, --json has the supervisor record
   quartermaster rpc tell <task> <request-id> <text>     idempotent submission/reconciliation; never replays intent
   quartermaster rpc steer <task> <request-id> <text>    explicit running-turn steering; never tell fallback
   quartermaster rpc fork <source> <dest> <entry-id>    prepare a parked independent checkpoint copy; source stopped
@@ -84,7 +85,7 @@ Usage:
   quartermaster rpc handoff-prepare <task> <pane> <json> checkpoint non-pi worker and durable fresh-session context
   quartermaster rpc handoff <task>                    verify source exit; start a fresh pi session parked
   quartermaster rpc activate <task>                   explicitly unpark an adopted/forked, unblocked worker (no prompt)
-  quartermaster host list                              the worker hosts: machine, slots, labels, repos
+  quartermaster host list [--json]                     the worker hosts: slots, what each offers, its repos
   quartermaster focus [<task>] [--agent K]             focus the task's worker, else dispatch it
                                                        (no task: read it from the clipboard)
   quartermaster headless enroll|run|pause|takeover|resume|status|watch|reports|ack
@@ -135,7 +136,8 @@ Usage:
   quartermaster board [--queue]                        every open task by state (or --queue for the Needs You
                 [--decision <dec-id>]                  decision queue): act on them, tidy up finished work;
                                                        --decision puts the queue cursor on one exact question
-  quartermaster ticker run|start|stop|status|notifications  background loop and desktop delivery receipts
+  quartermaster ticker run|start|stop|status|notifications  background loop and desktop delivery receipts;
+                                                       status --json adds the pid, socket, log and pass stamps
   quartermaster tick                                   one ticker pass in the foreground
   quartermaster router [status|sync]                   inspect Pi virtual-model router chains, seats, thresholds, sync state
                                                        and each provider's budget; sync router.json from config.toml
@@ -467,7 +469,7 @@ func run(args []string) error {
 		case "stop":
 			return tickerStop()
 		case "status":
-			tickerStatus(cfg)
+			return tickerStatusCmd(cfg, *g.jsonFlag, os.Stdout)
 		case "notifications":
 			return desktopNotifications(os.Stdout)
 		default:

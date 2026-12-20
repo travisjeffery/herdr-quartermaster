@@ -256,7 +256,7 @@ func opRPCStart(env *sandboxEnv, in stepInput) error {
 		if !sameProcAlive(supPID, supStart) {
 			break
 		}
-		out, serr := runQMCommand(env, 2*time.Second, "rpc", "status", task)
+		out, serr := runQMCommand(env, 2*time.Second, "rpc", "status", "--json", task)
 		if serr == nil {
 			var r rpcStatusReply
 			if json.Unmarshal(bytes.TrimSpace(out), &r) == nil && r.OK && r.Status != nil && r.Status.PID == supPID && r.Status.Phase != "disconnected" && r.Status.Phase != "starting" {
@@ -362,7 +362,7 @@ func opRPCTell(env *sandboxEnv, in stepInput) error {
 	if !strings.Contains(text, "HOLD_TURN") && !strings.Contains(text, "CLOSE_STDOUT") {
 		deadline := time.Now().Add(3 * time.Second)
 		for time.Now().Before(deadline) {
-			sout, serr := runQMCommand(env, 2*time.Second, "rpc", "status", task)
+			sout, serr := runQMCommand(env, 2*time.Second, "rpc", "status", "--json", task)
 			if serr == nil {
 				var r rpcStatusReply
 				if json.Unmarshal(bytes.TrimSpace(sout), &r) == nil && r.Status != nil && r.Status.Phase == "idle" {
@@ -414,7 +414,7 @@ func opRPCStatus(env *sandboxEnv, in stepInput) error {
 	if task == "" {
 		task = st.RPCTask
 	}
-	out, runErr := runQMCommand(env, 3*time.Second, "rpc", "status", task)
+	out, runErr := runQMCommand(env, 3*time.Second, "rpc", "status", "--json", task)
 	st.Exercised = true
 	if runErr != nil {
 		return nil

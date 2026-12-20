@@ -483,7 +483,7 @@ func TestCoordinatorStatus(t *testing.T) {
 	if err := coordinatorSubCmd(cfg, f.cli(), []string{"status"}, &out); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"mode: delegated", "report on one with: " + coordinatorReplyHint, "desk: quartermaster-desk (pi, herdr), idle, pane w2:p1, in /elsewhere, NOT its directory", "Layer 2: quartermaster-exec (pi, pi-rpc), busy, pid 77, 1 pending", "delegations: 1 active", "decisions waiting on the operator: 1", "NOT aligned"} {
+	for _, want := range []string{"mode: delegated", "report on one with: " + coordinatorReplyHint, "desk: quartermaster-desk (pi, herdr), idle, pane w2:p1, in /elsewhere, NOT its directory", "Layer 2: quartermaster-exec (pi, pi-rpc), busy, 1 pending", "delegations: 1 active", "1 decision waiting on the operator", "NOT aligned"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("status lacks %q:\n%s", want, out.String())
 		}
@@ -499,7 +499,7 @@ func TestCoordinatorExecFlag(t *testing.T) {
 	if err := coordinatorExecCmd(rpcDelegatedConfig(), f.cli(), &out); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "Layer 2: quartermaster-exec (pi, pi-rpc), idle, pid 9") || !strings.Contains(out.String(), `{"type":"agent_end"}`) {
+	if !strings.Contains(out.String(), "Layer 2: quartermaster-exec (pi, pi-rpc), idle\n") || !strings.Contains(out.String(), `{"type":"agent_end"}`) {
 		t.Fatalf("out = %q", out.String())
 	}
 	herdrCfg := Config{CoordinatorName: "quartermaster", CoordinatorAgent: "claude", CoordinatorMode: coordinatorModeDelegated}
@@ -531,7 +531,7 @@ func TestCoordinatorLayer2Cmd(t *testing.T) {
 	if f.ensured != 1 || f.tickers != 1 || f.started != 0 || len(f.focused) != 0 {
 		t.Fatalf("ensured %d, tickers %d, started %d, focused %v", f.ensured, f.tickers, f.started, f.focused)
 	}
-	if want := "Layer 2: quartermaster-exec (pi, pi-rpc), idle, pid 9, 0 pending, in " + coordinatorHome() + "\n{\"type\":\"agent_end\"}\n"; out.String() != want {
+	if want := "Layer 2: quartermaster-exec (pi, pi-rpc), idle\n{\"type\":\"agent_end\"}\n"; out.String() != want {
 		t.Fatalf("out = %q, want %q", out.String(), want)
 	}
 	// --exec shows the same without starting anything.

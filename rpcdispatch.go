@@ -811,9 +811,81 @@ func rpcAssistantText(raw []byte) string {
 	return text.String()
 }
 
+// renderRPCStatus is `rpc status` for a person: whether the worker is
+// working, since when, and what to run when it isn't healthy. Pids, session
+// files, generations and exact stamps stay in --json, which is what the
+// tooling that polls a supervisor reads.
+func renderRPCStatus(id string, st rpcStatus, now time.Time) string {
+	var b strings.Builder
+	head := id + ": "
+	switch st.Phase {
+	case "working":
+		head += "working"
+		if !st.RunStarted.IsZero() {
+			head += ", this run started " + ago(st.RunStarted, now)
+		}
+	case "idle":
+		head += "idle"
+		if !st.RunEnded.IsZero() {
+			head += ", last run finished " + ago(st.RunEnded, now)
+		}
+	case "starting", "stopping":
+		head += st.Phase
+	case "parked":
+		head += "parked, not yet activated"
+	case "suspended":
+		head += "suspended while it waits"
+		if st.Suspended != nil && !st.Suspended.SuspendedAt.IsZero() {
+			head += " (since " + ago(st.Suspended.SuspendedAt, now) + ")"
+		}
+	case "stopped":
+		head += "stopped"
+		if !st.Updated.IsZero() {
+			head += " " + ago(st.Updated, now)
+		}
+	case "disconnected":
+		head += "not answering"
+	case "blocked":
+		head += "blocked on the operator"
+	case "failed":
+		head += "failed"
+	default:
+		head += st.Phase
+	}
+	if st.Model != "" && (st.Phase == "working" || st.Phase == "idle") {
+		head += " · " + st.Model
+	}
+	fmt.Fprintln(&b, head)
+	if st.Phase == "working" && st.Current != "" && st.Current != "agent run" {
+		fmt.Fprintln(&b, "  "+oneLine(st.Current))
+	}
+	if st.Error != "" {
+		fmt.Fprintln(&b, "  "+plainStamps(oneLine(st.Error), now))
+	}
+	switch st.Phase {
+	case "parked":
+		fmt.Fprintf(&b, "  `quartermaster rpc activate %s` unparks it\n", id)
+	case "stopped", "disconnected", "failed":
+		fmt.Fprintf(&b, "  `quartermaster rpc resume %s` restarts it from its saved session; `quartermaster rpc status %s --json` has the full record\n", id, id)
+	case "blocked":
+		fmt.Fprintf(&b, "  `quartermaster rpc events %s` shows what it asked\n", id)
+	case "suspended":
+		fmt.Fprintln(&b, "  it wakes on its own when what it waits on is settled")
+	}
+	return b.String()
+}
+
 // rpcCmd is deliberately bounded: no raw command forwarding, session
 // switching, arbitrary shell execution, or approval responses.
 func rpcCmd(cfg Config, pos []string, by string, out io.Writer) error {
+	return rpcCmdJSON(cfg, pos, by, false, out)
+}
+
+// rpcCmdJSON is rpcCmd with the caller's --json. Only `status` has a human
+// rendering: receipt, fork-status, inspect, history and the rest are a
+// bounded agent protocol whose readers need the exact record, so they stay
+// JSON either way.
+func rpcCmdJSON(cfg Config, pos []string, by string, asJSON bool, out io.Writer) error {
 	if len(pos) < 2 {
 		return errors.New("usage: quartermaster rpc view|inspect|history|feed|status|output|events|receipt|tell|steer|fork|fork-status|cancel|stop|stop-graceful|suspend|suspend-status|wake|resume|retain|cleanup <task> [arguments]")
 	}
@@ -911,7 +983,11 @@ func rpcCmd(cfg Config, pos []string, by string, out io.Writer) error {
 			}
 			r = rpcReply{OK: true, Status: &st}
 		}
-		return json.NewEncoder(out).Encode(r)
+		if asJSON || r.Status == nil {
+			return json.NewEncoder(out).Encode(r)
+		}
+		_, err = io.WriteString(out, renderRPCStatus(id, *r.Status, time.Now()))
+		return err
 	case "suspend-status":
 		if len(pos) != 2 {
 			return errors.New("usage: rpc suspend-status <task>")
@@ -1044,6 +1120,6 @@ func init() {
 			}
 			return rpcMaintenanceCmd(cfg, pos, *g.by, *g.yes, *g.maxBytes, os.Stdout)
 		}
-		return rpcCmd(cfg, pos, *g.by, os.Stdout)
+		return rpcCmdJSON(cfg, pos, *g.by, *g.jsonFlag, os.Stdout)
 	}})
 }
