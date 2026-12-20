@@ -1129,7 +1129,9 @@ type DesktopConfig struct {
 	// PRMerged notifies when a tracked PR merges (default true).
 	PRMerged *bool `toml:"pr_merged"`
 	// PRGreen notifies when an open non-draft PR's checks are green and it is
-	// awaiting review (default true).
+	// awaiting review (default false). Green is usually seconds ahead of
+	// ready to merge, so as a card of its own it mostly repeats the next
+	// one; the feed, the desk updates and the digest still carry it.
 	PRGreen *bool `toml:"pr_green"`
 	// PRReady notifies when an open PR becomes ready to merge (default true).
 	PRReady *bool `toml:"pr_ready"`
@@ -1145,6 +1147,19 @@ type DesktopConfig struct {
 	// summary on needs_me notifications (default true). Set false for fixed
 	// generic wording with no task ID or note summary.
 	NeedsMeSummary *bool `toml:"needs_me_summary"`
+	// TaskDone notifies when a task the ticker was following closes without
+	// a merged PR already announced for it (default true). Work that never
+	// opens a PR -- a report, an investigation, a runbook -- otherwise
+	// finishes in silence.
+	TaskDone *bool `toml:"task_done"`
+	// QuietHours holds desktop and browser notifications during a local
+	// window written "23:00-07:30" (empty, the default, never holds).
+	// Nothing is dropped: work still waiting at the end of the window
+	// arrives as one coalesced card, and anything resolved overnight
+	// doesn't arrive at all. The daemon's own Do Not Disturb still applies
+	// on top of this, and webhook/command sinks aren't held, because they
+	// feed the operator's automation rather than their attention.
+	QuietHours string `toml:"quiet_hours"`
 	// CooldownSeconds is the minimum interval between desktop notifications
 	// so bursts coalesce into one alert (default 60; 0 disables cooldown).
 	CooldownSeconds *int `toml:"cooldown_seconds"`
@@ -1159,11 +1174,12 @@ func desktopBool(p *bool, def bool) bool {
 
 func (c DesktopConfig) enabled() bool               { return desktopBool(c.Enabled, true) }
 func (c DesktopConfig) notifyPRMerged() bool        { return c.enabled() && desktopBool(c.PRMerged, true) }
-func (c DesktopConfig) notifyPRGreen() bool         { return c.enabled() && desktopBool(c.PRGreen, true) }
+func (c DesktopConfig) notifyPRGreen() bool         { return c.enabled() && desktopBool(c.PRGreen, false) }
 func (c DesktopConfig) notifyPRReady() bool         { return c.enabled() && desktopBool(c.PRReady, true) }
 func (c DesktopConfig) notifyNeedsMe() bool         { return c.enabled() && desktopBool(c.NeedsMe, true) }
 func (c DesktopConfig) notifyBlocked() bool         { return c.enabled() && desktopBool(c.Blocked, true) }
 func (c DesktopConfig) notifyQuota() bool           { return c.enabled() && desktopBool(c.Quota, true) }
+func (c DesktopConfig) notifyTaskDone() bool        { return c.enabled() && desktopBool(c.TaskDone, true) }
 func (c DesktopConfig) includeNeedsMeSummary() bool { return desktopBool(c.NeedsMeSummary, true) }
 
 func (c DesktopConfig) allowsMilestone(reason string) bool {
@@ -1174,9 +1190,54 @@ func (c DesktopConfig) allowsMilestone(reason string) bool {
 		return c.notifyPRGreen()
 	case "pr_ready":
 		return c.notifyPRReady()
+	case notifyReasonTaskDone:
+		return c.notifyTaskDone()
 	default:
 		return false
 	}
+}
+
+// quietWindow is [desktop] quiet_hours as minutes after local midnight.
+type quietWindow struct{ from, until int }
+
+func parseQuietHours(raw string) (quietWindow, bool, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return quietWindow{}, false, nil
+	}
+	parts := strings.Split(raw, "-")
+	if len(parts) != 2 {
+		return quietWindow{}, false, fmt.Errorf("[desktop] quiet_hours %q: write it as \"23:00-07:30\"", raw)
+	}
+	var out [2]int
+	for i, part := range parts {
+		t, err := time.Parse("15:04", strings.TrimSpace(part))
+		if err != nil {
+			return quietWindow{}, false, fmt.Errorf("[desktop] quiet_hours %q: %q isn't a time like \"23:00\"", raw, strings.TrimSpace(part))
+		}
+		out[i] = t.Hour()*60 + t.Minute()
+	}
+	if out[0] == out[1] {
+		return quietWindow{}, false, fmt.Errorf("[desktop] quiet_hours %q starts and ends at the same time; leave it empty for no quiet hours", raw)
+	}
+	return quietWindow{from: out[0], until: out[1]}, true, nil
+}
+
+// quietAt reports whether now falls in the configured quiet window, in
+// now's own location. A window that crosses midnight ("23:00-07:30") is
+// the ordinary case. An unparsable value never holds a notification here:
+// config validation refuses it at load, so reaching this with one means a
+// caller built the config by hand, and silence is the worse failure.
+func (c DesktopConfig) quietAt(now time.Time) bool {
+	w, ok, err := parseQuietHours(c.QuietHours)
+	if !ok || err != nil {
+		return false
+	}
+	at := now.Hour()*60 + now.Minute()
+	if w.from < w.until {
+		return at >= w.from && at < w.until
+	}
+	return at >= w.from || at < w.until
 }
 
 func (c DesktopConfig) cooldown() time.Duration {
@@ -1193,7 +1254,8 @@ func (c Config) validateDesktop() error {
 	if c.Desktop.CooldownSeconds != nil && *c.Desktop.CooldownSeconds < 0 {
 		return fmt.Errorf("[desktop] cooldown_seconds %d is negative; use 0 to disable cooldown", *c.Desktop.CooldownSeconds)
 	}
-	return nil
+	_, _, err := parseQuietHours(c.Desktop.QuietHours)
+	return err
 }
 
 const (
@@ -1624,6 +1686,12 @@ const (
 	defaultNotifyCooldownSeconds = 30
 )
 
+// notifyReasonTaskDone is a task that closed with no merged PR announced
+// for it. desktopReasonDelegationStalled (boardhealth.go) joins the feed
+// kinds here too: it always reached the desktop, but the feed dropped it,
+// so a browser or a webhook never heard that work had stopped.
+const notifyReasonTaskDone = "task_done"
+
 var notifyAllEvents = []string{
 	"pr_merged",
 	"pr_green",
@@ -1631,16 +1699,20 @@ var notifyAllEvents = []string{
 	"needs_me",
 	"blocked",
 	"worker_blocked",
+	notifyReasonTaskDone,
+	desktopReasonDelegationStalled,
 	"inbox_runner",
 }
 
 var notifyKnownEvents = map[string]bool{
-	"pr_merged":      true,
-	"pr_green":       true,
-	"pr_ready":       true,
-	"needs_me":       true,
-	"blocked":        true,
-	"worker_blocked": true,
+	"pr_merged":                    true,
+	"pr_green":                     true,
+	"pr_ready":                     true,
+	"needs_me":                     true,
+	"blocked":                      true,
+	"worker_blocked":               true,
+	notifyReasonTaskDone:           true,
+	desktopReasonDelegationStalled: true,
 	// inbox_runner is the retired headless inbox runner's event: nothing
 	// raises it now, and an older config that subscribes to it still loads.
 	"inbox_runner": true,

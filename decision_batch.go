@@ -473,7 +473,7 @@ type decisionBatchEnv struct {
 	cfg     Config
 	notify  notifyEnv
 	ctx     context.Context
-	desktop func(title, body string) desktopResult
+	desktop func(desktopNotification) desktopResult
 	snoozes func() SnoozeState
 	logf    func(string, ...any)
 }
@@ -487,7 +487,7 @@ func decisionBatchTickHook(t Ticker, p tickPass) error {
 	if !t.cfg.Decisions.batchEnabled() {
 		return nil
 	}
-	env := decisionBatchEnv{cfg: t.cfg, desktop: submitDesktopMessage, snoozes: loadSnoozeState}
+	env := decisionBatchEnv{cfg: t.cfg, desktop: desktopSubmitter(t.cfg), snoozes: loadSnoozeState}
 	if t.notifyEnv != nil {
 		env.notify = *t.notifyEnv
 	} else {
@@ -614,7 +614,14 @@ func sendDecisionBatch(env decisionBatchEnv, s decisionBatchSummary, now time.Ti
 	title, body := s.message()
 	var errs []error
 	if env.cfg.Desktop.notifyNeedsMe() && env.desktop != nil {
-		if r := env.desktop(title, body); r.State != "submitted" {
+		// A batch with decisions waiting is work that can't move without
+		// the operator, so its card waits too. An empty batch is only
+		// proof the machinery is alive, and stays quiet.
+		n := desktopNotification{Title: title, Body: body, Urgency: "low"}
+		if s.Waiting > 0 {
+			n.Urgency, n.Sticky = "critical", true
+		}
+		if r := env.desktop(n); r.State != "submitted" {
 			errs = append(errs, fmt.Errorf("desktop batch notification %s (%s)", r.State, r.Reason))
 		}
 	}

@@ -41,7 +41,8 @@ func TestDesktopMilestonePRMerged(t *testing.T) {
 
 	var gotTitle, gotBody string
 	calls := 0
-	submit := func(title, body string) desktopResult {
+	submit := func(n desktopNotification) desktopResult {
+		title, body := n.Title, n.Body
 		calls++
 		gotTitle, gotBody = title, body
 		return desktopResult{"submitted", "notifier-exited-zero"}
@@ -55,7 +56,7 @@ func TestDesktopMilestonePRMerged(t *testing.T) {
 	if gotTitle != "Quartermaster: PR merged" {
 		t.Fatalf("title = %q", gotTitle)
 	}
-	if !strings.Contains(gotBody, "task-merge") || !strings.Contains(gotBody, "acme/app#42 merged") || !strings.Contains(gotBody, "Add caching layer") {
+	if !strings.Contains(gotBody, "acme/app#42 merged") || !strings.Contains(gotBody, "Add caching layer") {
 		t.Fatalf("body = %q", gotBody)
 	}
 
@@ -109,7 +110,7 @@ func TestDesktopMilestonePRGreenAndReadyToMerge(t *testing.T) {
 	draft := *pending
 	draft.IsDraft = true
 	draft.Checks = []Check{{Name: "test", Status: "COMPLETED", Conclusion: "SUCCESS"}}
-	if ms := desktopMilestonesForTransition(thread(Task{ID: "task-pr", Status: StatusInProgress}, agent("idle", 1), &draft), prev, false, DesktopConfig{}); len(ms) != 0 {
+	if ms := desktopMilestonesForTransition(thread(Task{ID: "task-pr", Status: StatusInProgress}, agent("idle", 1), &draft), prev, false, DesktopConfig{PRGreen: boolPtr(true)}); len(ms) != 0 {
 		t.Fatalf("draft PR emitted milestone: %+v", ms)
 	}
 
@@ -129,7 +130,7 @@ func TestDesktopMilestonePRGreenAndReadyToMerge(t *testing.T) {
 		bad := *pending
 		bad.Checks = []Check{{Name: "test", Status: "COMPLETED", Conclusion: "SUCCESS"}}
 		mutate(&bad)
-		if ms := desktopMilestonesForTransition(thread(Task{ID: "task-pr", Status: StatusInProgress}, agent("idle", 1), &bad), prev, false, DesktopConfig{}); len(ms) != 0 {
+		if ms := desktopMilestonesForTransition(thread(Task{ID: "task-pr", Status: StatusInProgress}, agent("idle", 1), &bad), prev, false, DesktopConfig{PRGreen: boolPtr(true)}); len(ms) != 0 {
 			t.Fatalf("ineligible PR emitted milestone: %+v for %+v", ms, bad)
 		}
 	}
@@ -139,33 +140,34 @@ func TestDesktopMilestonePRGreenAndReadyToMerge(t *testing.T) {
 	green.Checks = []Check{{Name: "test", Status: "COMPLETED", Conclusion: "SUCCESS"}}
 	thGreen := thread(Task{ID: "task-pr", Status: StatusInProgress}, agent("idle", 1), &green)
 	legacyPrev := Snapshot{Group: GroupReview, PRNumber: 17, PRState: "OPEN", ReviewsSplit: true}
-	if ms := desktopMilestonesForTransition(thGreen, legacyPrev, false, DesktopConfig{}); len(ms) != 0 {
+	if ms := desktopMilestonesForTransition(thGreen, legacyPrev, false, DesktopConfig{PRGreen: boolPtr(true)}); len(ms) != 0 {
 		t.Fatalf("pre-upgrade snapshot spuriously fired pr_green: %+v", ms)
 	}
 
 	// Transition from pending -> green awaiting review fires pr_green once.
-	ms := desktopMilestonesForTransition(thGreen, prev, false, DesktopConfig{})
+	ms := desktopMilestonesForTransition(thGreen, prev, false, DesktopConfig{PRGreen: boolPtr(true)})
 	if len(ms) != 1 || ms[0].Reason != "pr_green" {
 		t.Fatalf("want 1 pr_green milestone, got %+v", ms)
 	}
 	var gotTitle, gotBody string
-	submit := func(title, body string) desktopResult {
+	submit := func(n desktopNotification) desktopResult {
+		title, body := n.Title, n.Body
 		gotTitle, gotBody = title, body
 		return desktopResult{"submitted", "notifier-exited-zero"}
 	}
-	if err := reconcileDesktopWith([]Thread{thGreen}, ms, DesktopConfig{}, now, submit); err != nil {
+	if err := reconcileDesktopWith([]Thread{thGreen}, ms, DesktopConfig{PRGreen: boolPtr(true)}, now, submit); err != nil {
 		t.Fatal(err)
 	}
 	if gotTitle != "Quartermaster: PR green, awaiting review" {
 		t.Fatalf("title = %q", gotTitle)
 	}
-	if !strings.Contains(gotBody, "task-pr: acme/app#17 green, awaiting review") {
+	if !strings.Contains(gotBody, "acme/app#17 green, awaiting review") {
 		t.Fatalf("body = %q", gotBody)
 	}
 
 	// Same head stays quiet on subsequent ticks.
 	prev = snapshot(thGreen, prev, now)
-	if ms2 := desktopMilestonesForTransition(thGreen, prev, false, DesktopConfig{}); len(ms2) != 0 {
+	if ms2 := desktopMilestonesForTransition(thGreen, prev, false, DesktopConfig{PRGreen: boolPtr(true)}); len(ms2) != 0 {
 		t.Fatalf("same green head re-fired: %+v", ms2)
 	}
 
@@ -179,17 +181,17 @@ func TestDesktopMilestonePRGreenAndReadyToMerge(t *testing.T) {
 	ready.Gate.Reviews = ready.Reviews
 	ready.Gate.At = now
 	thReady := thread(Task{ID: "task-pr", Status: StatusInProgress}, agent("idle", 1), ready)
-	msReady := desktopMilestonesForTransition(thReady, prev, false, DesktopConfig{})
+	msReady := desktopMilestonesForTransition(thReady, prev, false, DesktopConfig{PRGreen: boolPtr(true)})
 	if len(msReady) != 1 || msReady[0].Reason != "pr_ready" {
 		t.Fatalf("want 1 pr_ready milestone, got %+v", msReady)
 	}
-	if err := reconcileDesktopWith([]Thread{thReady}, msReady, DesktopConfig{}, now.Add(2*time.Minute), submit); err != nil {
+	if err := reconcileDesktopWith([]Thread{thReady}, msReady, DesktopConfig{PRGreen: boolPtr(true)}, now.Add(2*time.Minute), submit); err != nil {
 		t.Fatal(err)
 	}
 	if gotTitle != "Quartermaster: PR ready to merge" {
 		t.Fatalf("ready title = %q", gotTitle)
 	}
-	if !strings.Contains(gotBody, "task-pr: acme/app#17 ready to merge (approved)") {
+	if !strings.Contains(gotBody, "acme/app#17 ready to merge (approved)") {
 		t.Fatalf("ready body = %q", gotBody)
 	}
 
@@ -205,7 +207,7 @@ func TestDesktopMilestonePRGreenAndReadyToMerge(t *testing.T) {
 	pushedReady.Gate.At = now.Add(3 * time.Minute)
 	pushedReady.AutoMerge = &AutoMerge{Method: "SQUASH"}
 	thPushed := thread(Task{ID: "task-pr", Status: StatusInProgress}, agent("idle", 1), pushedReady)
-	msBoth := desktopMilestonesForTransition(thPushed, prev, false, DesktopConfig{})
+	msBoth := desktopMilestonesForTransition(thPushed, prev, false, DesktopConfig{PRGreen: boolPtr(true)})
 	if len(msBoth) != 1 || msBoth[0].Reason != "pr_ready" {
 		t.Fatalf("simultaneous green+ready should emit only pr_ready, got %+v", msBoth)
 	}
@@ -226,7 +228,7 @@ func TestDesktopMilestonePRGreenAndReadyToMerge(t *testing.T) {
 		Checks:       []Check{{Name: "ci", Status: "COMPLETED", Conclusion: "SUCCESS"}},
 		DetailsFresh: true,
 	}
-	msPersonal := desktopMilestonesForTransition(thread(Task{ID: "task-personal", Status: StatusInProgress}, agent("idle", 1), personalPR), personalPrev, false, DesktopConfig{})
+	msPersonal := desktopMilestonesForTransition(thread(Task{ID: "task-personal", Status: StatusInProgress}, agent("idle", 1), personalPR), personalPrev, false, DesktopConfig{PRGreen: boolPtr(true)})
 	if len(msPersonal) != 1 || msPersonal[0].Reason != "pr_green" || !strings.Contains(msPersonal[0].Summary, "green, ready for review") {
 		t.Fatalf("unexpected personal repo green milestone: %+v", msPersonal)
 	}
@@ -258,7 +260,7 @@ func TestDesktopNeedsMeSummaryAndSanitization(t *testing.T) {
 					"CLASS: 7 — prod rollout",
 				}, "\n"),
 			},
-			wantSub:   []string{"task-q1:", "Ship to staging first or all regions?", "Recommendation: 1"},
+			wantSub:   []string{"Ship to staging first or all regions?", "Recommendation: 1"},
 			forbidSub: []string{"http://", "100.64.0.10", "/tap/", tapToken, "OPTIONS:"},
 		},
 		{
@@ -269,7 +271,7 @@ func TestDesktopNeedsMeSummaryAndSanitization(t *testing.T) {
 				Title:  "Rotate credentials",
 				Notes:  "Auth failed with api_key=sk-proj-supersecretvalue12345678, Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.signaturepart1234567890, ghp_1234567890abcdef123456, xoxb-999-888-secret, AKIAIOSFODNN7EXAMPLE, postgres://admin:topsecret@db.internal/prod, and bare " + tapToken + "; rotate?",
 			},
-			wantSub: []string{"task-sec:", "Auth failed with", "rotate?"},
+			wantSub: []string{"Auth failed with", "rotate?"},
 			forbidSub: []string{
 				"sk-proj-supersecretvalue12345678",
 				"eyJhbGciOiJIUzI1NiJ9",
@@ -290,7 +292,7 @@ func TestDesktopNeedsMeSummaryAndSanitization(t *testing.T) {
 				Title:  "Check deploy",
 				Notes:  "Approve deploy? http://myhost.tail1234.ts.net:8642/tap-links/task-tap /inbox/plan/deadbeef --token mySecretToken99 password=\"hunter2\" https://example.com/hook?sig=leakme",
 			},
-			wantSub:   []string{"task-tap:", "Approve deploy?"},
+			wantSub:   []string{"Approve deploy?"},
 			forbidSub: []string{"ts.net", "8642", "tap-links", "/inbox/plan", "mySecretToken99", "hunter2", "https://", "leakme"},
 		},
 		{
@@ -301,7 +303,7 @@ func TestDesktopNeedsMeSummaryAndSanitization(t *testing.T) {
 				Title:  "Login required",
 				Notes:  "RUN: curl -H 'Authorization: Bearer secret-bearer-val' https://api.example.com/auth\nRefresh interactive SSO login for prod cluster",
 			},
-			wantSub:   []string{"task-run:", "RUN requested — Refresh interactive SSO login for prod cluster"},
+			wantSub:   []string{"RUN requested — Refresh interactive SSO login for prod cluster"},
 			forbidSub: []string{"secret-bearer-val", "https://", "Authorization"},
 		},
 		{
@@ -312,7 +314,7 @@ func TestDesktopNeedsMeSummaryAndSanitization(t *testing.T) {
 				Title:  "Clean output",
 				Notes:  "\x1b[31mShould we\u202e proceed\nwith\tcleanup?\x1b[0m",
 			},
-			wantSub:   []string{"task-ansi:", "Should we proceed with cleanup?"},
+			wantSub:   []string{"Should we proceed with cleanup?"},
 			forbidSub: []string{"\x1b", "\u202e", "\n", "\t"},
 		},
 		{
@@ -323,7 +325,7 @@ func TestDesktopNeedsMeSummaryAndSanitization(t *testing.T) {
 				Title:  "Auth issue",
 				Notes:  "QUESTION: Cookie: sid=secretcookie123; theme=dark\nShould we rotate session cookies?",
 			},
-			wantSub:   []string{"task-cookie:", "Should we rotate session cookies?"},
+			wantSub:   []string{"Should we rotate session cookies?"},
 			forbidSub: []string{"secretcookie123", "sid="},
 		},
 		{
@@ -334,7 +336,7 @@ func TestDesktopNeedsMeSummaryAndSanitization(t *testing.T) {
 				Title:  "Approve key rotation",
 				Notes:  "https://100.64.1.2:8642/tap/" + tapToken,
 			},
-			wantSub:   []string{"task-fallback:", "Approve key rotation"},
+			wantSub:   []string{"Approve key rotation"},
 			forbidSub: []string{"http://", "https://", "100.64.1.2", tapToken},
 		},
 	}
@@ -343,7 +345,8 @@ func TestDesktopNeedsMeSummaryAndSanitization(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
 			var gotTitle, gotBody string
-			submit := func(title, body string) desktopResult {
+			submit := func(n desktopNotification) desktopResult {
+				title, body := n.Title, n.Body
 				gotTitle, gotBody = title, body
 				return desktopResult{"submitted", "notifier-exited-zero"}
 			}
@@ -351,8 +354,8 @@ func TestDesktopNeedsMeSummaryAndSanitization(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if gotTitle != "Quartermaster: needs_me" {
-				t.Fatalf("title = %q, want Quartermaster: needs_me", gotTitle)
+			if gotTitle != "Quartermaster needs you" {
+				t.Fatalf("title = %q, want Quartermaster needs you", gotTitle)
 			}
 			if strings.Contains(gotBody, "\n") {
 				t.Fatalf("single needs_me body is not 1 line: %q", gotBody)
@@ -414,9 +417,9 @@ func TestDesktopNeedsMeNewQuestionVsBookkeepingAndUpgrade(t *testing.T) {
 
 	calls := 0
 	var lastBody string
-	submit := func(_, body string) desktopResult {
+	submit := func(n desktopNotification) desktopResult {
 		calls++
-		lastBody = body
+		lastBody = n.Body
 		return desktopResult{"submitted", "notifier-exited-zero"}
 	}
 
@@ -455,7 +458,8 @@ func TestDesktopCoalescingRateLimitingAndMilestoneRetry(t *testing.T) {
 	type call struct{ title, body string }
 	var sent []call
 	failNext := false
-	submit := func(title, body string) desktopResult {
+	submit := func(n desktopNotification) desktopResult {
+		title, body := n.Title, n.Body
 		if failNext {
 			return desktopResult{"failed", "notifier-unavailable"}
 		}
@@ -465,7 +469,7 @@ func TestDesktopCoalescingRateLimitingAndMilestoneRetry(t *testing.T) {
 
 	// T=0: first milestone fires immediately.
 	m1 := desktopMilestone{Key: desktopMilestoneKey("pr_merged", "task-1", "#1"), Task: "task-1", Reason: "pr_merged", Summary: "task-1: acme/app#1 merged"}
-	if err := reconcileDesktopWith(nil, []desktopMilestone{m1}, DesktopConfig{}, now, submit); err != nil {
+	if err := reconcileDesktopWith(nil, []desktopMilestone{m1}, DesktopConfig{PRGreen: boolPtr(true)}, now, submit); err != nil {
 		t.Fatal(err)
 	}
 	if len(sent) != 1 || sent[0].title != "Quartermaster: PR merged" {
@@ -477,13 +481,13 @@ func TestDesktopCoalescingRateLimitingAndMilestoneRetry(t *testing.T) {
 	m3 := desktopMilestone{Key: desktopMilestoneKey("pr_green", "task-3", "3@sha"), Task: "task-3", Reason: "pr_green", Summary: "task-3: acme/app#3 green, awaiting review"}
 	needsTh := Thread{Task: Task{ID: "task-4", Status: StatusNeedsMe, Notes: "QUESTION: Proceed with cutover?"}}
 
-	if err := reconcileDesktopWith(nil, []desktopMilestone{m2}, DesktopConfig{}, now.Add(15*time.Second), submit); err != nil {
+	if err := reconcileDesktopWith(nil, []desktopMilestone{m2}, DesktopConfig{PRGreen: boolPtr(true)}, now.Add(15*time.Second), submit); err != nil {
 		t.Fatal(err)
 	}
-	if err := reconcileDesktopWith(nil, []desktopMilestone{m3}, DesktopConfig{}, now.Add(30*time.Second), submit); err != nil {
+	if err := reconcileDesktopWith(nil, []desktopMilestone{m3}, DesktopConfig{PRGreen: boolPtr(true)}, now.Add(30*time.Second), submit); err != nil {
 		t.Fatal(err)
 	}
-	if err := reconcileDesktopWith([]Thread{needsTh}, nil, DesktopConfig{}, now.Add(45*time.Second), submit); err != nil {
+	if err := reconcileDesktopWith([]Thread{needsTh}, nil, DesktopConfig{PRGreen: boolPtr(true)}, now.Add(45*time.Second), submit); err != nil {
 		t.Fatal(err)
 	}
 	if len(sent) != 1 {
@@ -491,44 +495,44 @@ func TestDesktopCoalescingRateLimitingAndMilestoneRetry(t *testing.T) {
 	}
 
 	// T=60s: cooldown expires -> all 3 queued items coalesce into ONE notification even though milestones arg is nil.
-	if err := reconcileDesktopWith([]Thread{needsTh}, nil, DesktopConfig{}, now.Add(60*time.Second), submit); err != nil {
+	if err := reconcileDesktopWith([]Thread{needsTh}, nil, DesktopConfig{PRGreen: boolPtr(true)}, now.Add(60*time.Second), submit); err != nil {
 		t.Fatal(err)
 	}
 	if len(sent) != 2 {
 		t.Fatalf("queued burst did not coalesce on cooldown expiry: sent=%+v", sent)
 	}
-	if sent[1].title != "Quartermaster: 3 updates (1 needs_me)" {
+	if sent[1].title != "Quartermaster needs you, and 2 more updates" {
 		t.Fatalf("coalesced title = %q", sent[1].title)
 	}
 	for _, want := range []string{
-		"needs_me task-4: Proceed with cutover?",
-		"merged task-2: acme/app#2 merged",
-		"green task-3: acme/app#3 green, awaiting review",
+		"Proceed with cutover?",
+		"acme/app#2 merged",
+		"acme/app#3 green, awaiting review",
 	} {
 		if !strings.Contains(sent[1].body, want) {
 			t.Errorf("coalesced body missing %q:\n%s", want, sent[1].body)
 		}
 	}
-	if strings.Contains(sent[1].body, "\n") {
-		t.Errorf("coalesced body should stay single-line: %q", sent[1].body)
+	if strings.Count(sent[1].body, "\n") != 2 {
+		t.Errorf("coalesced body should be one line per thing: %q", sent[1].body)
 	}
 
 	// Failed milestone retries safely on next tick after backoff even when milestones slice is empty.
 	failNext = true
 	m5 := desktopMilestone{Key: desktopMilestoneKey("pr_ready", "task-5", "5@sha"), Task: "task-5", Reason: "pr_ready", Summary: "task-5: acme/app#5 ready to merge (approved)"}
-	if err := reconcileDesktopWith([]Thread{needsTh}, []desktopMilestone{m5}, DesktopConfig{}, now.Add(2*time.Minute), submit); err == nil {
+	if err := reconcileDesktopWith([]Thread{needsTh}, []desktopMilestone{m5}, DesktopConfig{PRGreen: boolPtr(true)}, now.Add(2*time.Minute), submit); err == nil {
 		t.Fatal("expected notifier failure error")
 	}
 	failNext = false
 	// Before 1m retry backoff: does not retry.
-	if err := reconcileDesktopWith([]Thread{needsTh}, nil, DesktopConfig{}, now.Add(2*time.Minute+30*time.Second), submit); err != nil {
+	if err := reconcileDesktopWith([]Thread{needsTh}, nil, DesktopConfig{PRGreen: boolPtr(true)}, now.Add(2*time.Minute+30*time.Second), submit); err != nil {
 		t.Fatal(err)
 	}
 	if len(sent) != 2 {
 		t.Fatalf("retried too early: sent=%d", len(sent))
 	}
 	// At +1m retry backoff: succeeds and settles inactive.
-	if err := reconcileDesktopWith([]Thread{needsTh}, nil, DesktopConfig{}, now.Add(3*time.Minute), submit); err != nil {
+	if err := reconcileDesktopWith([]Thread{needsTh}, nil, DesktopConfig{PRGreen: boolPtr(true)}, now.Add(3*time.Minute), submit); err != nil {
 		t.Fatal(err)
 	}
 	if len(sent) != 3 || sent[2].title != "Quartermaster: PR ready to merge" {
@@ -556,7 +560,8 @@ func TestDesktopBurstTruncationAndUnknownMilestoneNoReplay(t *testing.T) {
 	}
 	var gotTitle, gotBody string
 	calls := 0
-	submit := func(title, body string) desktopResult {
+	submit := func(n desktopNotification) desktopResult {
+		title, body := n.Title, n.Body
 		calls++
 		gotTitle, gotBody = title, body
 		return desktopResult{"unknown", "notifier-timeout"}
@@ -564,10 +569,10 @@ func TestDesktopBurstTruncationAndUnknownMilestoneNoReplay(t *testing.T) {
 	if err := reconcileDesktopWith(nil, milestones, DesktopConfig{}, now, submit); err == nil {
 		t.Fatal("expected timeout error")
 	}
-	if gotTitle != "Quartermaster: 7 PR updates" {
+	if gotTitle != "Quartermaster: 7 things done" {
 		t.Fatalf("title = %q", gotTitle)
 	}
-	parts := strings.Split(gotBody, " | ")
+	parts := strings.Split(gotBody, "\n")
 	if len(parts) != desktopMaxBodyLines+1 || !strings.Contains(parts[desktopMaxBodyLines], "+2 more") {
 		t.Fatalf("expected %d entries + '+2 more', got:\n%s", desktopMaxBodyLines, gotBody)
 	}
@@ -599,13 +604,13 @@ func TestDesktopConfigTomlAndToggles(t *testing.T) {
 		}
 	}
 
-	// Defaults: all enabled, 60s cooldown.
+	// Defaults: everything but checks going green, 60s cooldown.
 	writeCfg("")
 	cfg, err := loadConfig()
 	if err != nil {
 		t.Fatalf("default loadConfig: %v", err)
 	}
-	if !cfg.Desktop.enabled() || !cfg.Desktop.notifyPRMerged() || !cfg.Desktop.notifyPRGreen() || !cfg.Desktop.notifyPRReady() || !cfg.Desktop.notifyNeedsMe() || !cfg.Desktop.notifyBlocked() || !cfg.Desktop.includeNeedsMeSummary() || cfg.Desktop.cooldown() != time.Minute {
+	if !cfg.Desktop.enabled() || !cfg.Desktop.notifyPRMerged() || cfg.Desktop.notifyPRGreen() || !cfg.Desktop.notifyTaskDone() || !cfg.Desktop.notifyPRReady() || !cfg.Desktop.notifyNeedsMe() || !cfg.Desktop.notifyBlocked() || !cfg.Desktop.includeNeedsMeSummary() || cfg.Desktop.cooldown() != time.Minute {
 		t.Fatalf("unexpected desktop defaults: %+v", cfg.Desktop)
 	}
 
@@ -628,13 +633,14 @@ cooldown_seconds = 15
 	var gotTitle, gotBody string
 	now := time.Date(2026, 11, 24, 15, 0, 0, 0, time.UTC)
 	th := Thread{Task: Task{ID: "task-private", Status: StatusNeedsMe, Notes: "QUESTION: Secret detail?"}}
-	if err := reconcileDesktopWith([]Thread{th}, nil, cfg.Desktop, now, func(title, body string) desktopResult {
+	if err := reconcileDesktopWith([]Thread{th}, nil, cfg.Desktop, now, func(n desktopNotification) desktopResult {
+		title, body := n.Title, n.Body
 		gotTitle, gotBody = title, body
 		return desktopResult{"submitted", "notifier-exited-zero"}
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if gotTitle != desktopTitle || gotBody != desktopBody {
+	if gotTitle != "Quartermaster needs you" || gotBody != "A task is waiting on your decision" {
 		t.Fatalf("needs_me_summary=false leaked detail: title=%q body=%q", gotTitle, gotBody)
 	}
 
@@ -645,7 +651,7 @@ cooldown_seconds = 15
 		t.Fatalf("disabled loadConfig: %v", err)
 	}
 	calls := 0
-	if err := reconcileDesktopWith([]Thread{th}, []desktopMilestone{{Key: "milestone:pr_merged:x:1", Task: "x", Reason: "pr_merged", Summary: "x: #1 merged"}}, cfg.Desktop, now.Add(time.Minute), func(_, _ string) desktopResult {
+	if err := reconcileDesktopWith([]Thread{th}, []desktopMilestone{{Key: "milestone:pr_merged:x:1", Task: "x", Reason: "pr_merged", Summary: "x: #1 merged"}}, cfg.Desktop, now.Add(time.Minute), func(desktopNotification) desktopResult {
 		calls++
 		return desktopResult{"submitted", "notifier-exited-zero"}
 	}); err != nil {
@@ -687,7 +693,7 @@ func TestDesktopCommandMessageArgvSafety(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "--app-name\nquartermaster\n--\n" + title + "\n" + body + "\n"
+	want := "--app-name\nquartermaster\n--urgency\nnormal\n--\n" + title + "\n" + body + "\n"
 	if string(args) != want {
 		t.Fatalf("argv = %q, want %q", args, want)
 	}
@@ -729,6 +735,7 @@ esac
 	cfg.Repo = t.TempDir()
 	zero := 0
 	cfg.Desktop.CooldownSeconds = &zero
+	cfg.Desktop.PRGreen = boolPtr(true)
 
 	var logs bytes.Buffer
 	tk := newTicker(cfg, log.New(&logs, "", 0))
@@ -786,10 +793,10 @@ esac
 		t.Fatalf("expected 1 coalesced notify-send call, got:\n%s", out)
 	}
 	for _, want := range []string{
-		"Quartermaster: 3 updates (1 needs_me)",
-		"needs_me task-c: Ship canary now?",
-		"merged task-b: acme/app#11 merged — Feature B PR",
-		"green task-a: acme/app#10 green, awaiting review — Feature A PR",
+		"Quartermaster needs you, and 2 more updates",
+		"Ship canary now?",
+		"acme/app#11 merged — Feature B PR",
+		"acme/app#10 green, awaiting review — Feature A PR",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in notify-send output:\n%s", want, out)

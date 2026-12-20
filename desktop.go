@@ -36,6 +36,8 @@ type desktopReceipt struct {
 	Reason     string    `json:"reason"`
 	PromptHash string    `json:"prompt_hash,omitempty"`
 	Summary    string    `json:"summary,omitempty"` // sanitized 1-line text, never secrets/tap URLs
+	PR         string    `json:"pr,omitempty"`      // so one PR several tasks point at announces itself once
+	Stop       string    `json:"stop,omitempty"`    // the stop line a question crosses, in words
 	Detected   time.Time `json:"detected"`
 	Active     bool      `json:"active"`
 	Ended      time.Time `json:"ended,omitempty"`
@@ -144,7 +146,7 @@ func desktopReasonFor(th Thread, cfg DesktopConfig) string {
 
 func isDesktopMilestoneReason(reason string) bool {
 	switch reason {
-	case "pr_merged", "pr_green", "pr_ready", desktopReasonDelegationStalled:
+	case "pr_merged", "pr_green", "pr_ready", notifyReasonTaskDone, desktopReasonDelegationStalled:
 		return true
 	default:
 		return false
@@ -433,126 +435,30 @@ func desktopReasonPriority(reason string) int {
 		return 4
 	case "pr_merged":
 		return 5
-	case "pr_green":
+	case notifyReasonTaskDone:
 		return 6
-	default:
+	case "pr_green":
 		return 7
+	default:
+		return 8
 	}
 }
 
-func formatDesktopNotification(due []string, items map[string]desktopReceipt, cfg DesktopConfig) (string, string) {
-	ordered := append([]string(nil), due...)
-	sort.Slice(ordered, func(i, k int) bool {
-		ri, rk := items[ordered[i]], items[ordered[k]]
-		pi, pk := desktopReasonPriority(ri.Reason), desktopReasonPriority(rk.Reason)
-		if pi != pk {
-			return pi < pk
-		}
-		return ordered[i] < ordered[k]
-	})
-
-	isGeneric := func(r desktopReceipt) bool {
-		switch r.Reason {
-		case "blocked", "worker_blocked":
-			return true
-		case "needs_me":
-			return !cfg.includeNeedsMeSummary()
-		default:
-			return false
-		}
-	}
-
-	allGeneric := true
-	for _, id := range ordered {
-		if !isGeneric(items[id]) {
-			allGeneric = false
-			break
-		}
-	}
-	if allGeneric {
-		return desktopTitle, desktopBody
-	}
-
-	if len(ordered) == 1 {
-		id := ordered[0]
+func formatDesktopNotification(due []string, items map[string]desktopReceipt, cfg DesktopConfig) desktopNotification {
+	var batch []noticeItem
+	for _, id := range due {
 		r := items[id]
 		task := r.Task
 		if task == "" {
 			task = id
 		}
-		switch r.Reason {
-		case "needs_me":
-			summary := r.Summary
-			if summary == "" {
-				summary = "needs decision"
-			}
-			return "Quartermaster: needs_me", fmt.Sprintf("%s: %s", task, summary)
-		case "pr_merged":
-			return "Quartermaster: PR merged", r.Summary
-		case "pr_ready":
-			return "Quartermaster: PR ready to merge", r.Summary
-		case "pr_green":
-			return "Quartermaster: PR green, awaiting review", r.Summary
-		case desktopReasonDelegationStalled:
-			return "Quartermaster: delegation stalled", r.Summary
-		default:
-			return desktopTitle, desktopBody
-		}
+		batch = append(batch, noticeItem{Task: task, Reason: r.Reason, Summary: r.Summary, PR: r.PR, Stop: r.Stop})
 	}
-
-	var lines []string
-	needsMeCount := 0
-	prCount := 0
-	genericCount := 0
-	for _, id := range ordered {
-		r := items[id]
-		task := r.Task
-		if task == "" {
-			task = id
-		}
-		switch {
-		case isGeneric(r):
-			genericCount++
-		case r.Reason == "needs_me":
-			needsMeCount++
-			summary := r.Summary
-			if summary == "" {
-				summary = "needs decision"
-			}
-			lines = append(lines, fmt.Sprintf("needs_me %s: %s", task, summary))
-		case r.Reason == "pr_merged":
-			prCount++
-			lines = append(lines, "merged "+r.Summary)
-		case r.Reason == "pr_ready":
-			prCount++
-			lines = append(lines, "ready "+r.Summary)
-		case r.Reason == "pr_green":
-			prCount++
-			lines = append(lines, "green "+r.Summary)
-		case r.Reason == desktopReasonDelegationStalled:
-			lines = append(lines, r.Summary)
-		}
+	n, ok := formatNotice(batch, cfg)
+	if !ok {
+		return desktopNotification{Title: desktopTitle, Body: desktopBody}
 	}
-	if genericCount > 0 {
-		lines = append(lines, fmt.Sprintf("attention: %d %s blocked or awaiting approval", genericCount, plural(genericCount, "worker")))
-	}
-	if len(lines) > desktopMaxBodyLines {
-		omitted := len(lines) - desktopMaxBodyLines
-		lines = append(lines[:desktopMaxBodyLines], fmt.Sprintf("+%d more — run quartermaster context", omitted))
-	}
-
-	var title string
-	switch {
-	case needsMeCount == len(ordered):
-		title = fmt.Sprintf("Quartermaster: %d tasks need you", needsMeCount)
-	case prCount == len(ordered):
-		title = fmt.Sprintf("Quartermaster: %d PR updates", prCount)
-	case needsMeCount > 0:
-		title = fmt.Sprintf("Quartermaster: %d updates (%d needs_me)", len(ordered), needsMeCount)
-	default:
-		title = fmt.Sprintf("Quartermaster: %d updates", len(ordered))
-	}
-	return title, strings.Join(lines, " | ")
+	return n
 }
 
 // submitDesktop uses the local OS desktop notification helper (notify-send on
@@ -566,6 +472,30 @@ func submitDesktop() desktopResult {
 
 func submitDesktopMessage(title, body string) desktopResult {
 	return desktopCommandMessage(3*time.Second, title, body)
+}
+
+func submitDesktopNotice(n desktopNotification) desktopResult {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return defaultPlatform.sendDesktopNoticeResult(ctx, n)
+}
+
+// desktopSubmitter submits a card that opens the desk when it's clicked.
+// The URL resolves at submit time, not when the ticker starts, so a
+// machine that joined the tailnet after boot still gets a working click.
+// It's the bookmarkable desk address and nothing signed.
+func desktopSubmitter(cfg Config) func(desktopNotification) desktopResult {
+	return func(n desktopNotification) desktopResult {
+		if n.Open == "" {
+			if u, err := tapDeskURL(cfg); err == nil {
+				n.Open = u
+				if isValidDeskTaskID(n.Task) {
+					n.Open = u + "/tasks/" + n.Task
+				}
+			}
+		}
+		return submitDesktopNotice(n)
+	}
 }
 
 func desktopCommand(timeout time.Duration) desktopResult {
@@ -584,7 +514,7 @@ func desktopCommandMessage(timeout time.Duration, title, body string) desktopRes
 // notification, at most once per cooldown interval, including initial existing
 // blockers. We inspect current threads, never replay the historical inbox backlog.
 func reconcileDesktop(threads []Thread, now time.Time, submit func() desktopResult) error {
-	return reconcileDesktopWith(threads, nil, DesktopConfig{}, now, func(_, _ string) desktopResult {
+	return reconcileDesktopWith(threads, nil, DesktopConfig{}, now, func(desktopNotification) desktopResult {
 		return submit()
 	})
 }
@@ -602,7 +532,7 @@ func saveDesktop(j desktopJournal) error {
 	return rpcSave(desktopPath(), j)
 }
 
-func reconcileDesktopWith(threads []Thread, milestones []desktopMilestone, cfg DesktopConfig, now time.Time, submit func(title, body string) desktopResult) error {
+func reconcileDesktopWith(threads []Thread, milestones []desktopMilestone, cfg DesktopConfig, now time.Time, submit func(desktopNotification) desktopResult) error {
 	if !cfg.enabled() {
 		return nil
 	}
@@ -646,15 +576,18 @@ func reconcileDesktopWith(threads []Thread, milestones []desktopMilestone, cfg D
 		}
 		id := th.Task.ID
 		hash := desktopEpisodeHash(th, reason)
-		summary := ""
-		if reason == "needs_me" && cfg.includeNeedsMeSummary() {
-			summary = desktopNeedsMeSummary(th)
+		summary, stop := "", ""
+		if reason == "needs_me" {
+			stop = sanitizeDesktopLine(notifyNeedsMeStop(th), 120)
+			if cfg.includeNeedsMeSummary() {
+				summary = desktopNeedsMeSummary(th)
+			}
 		}
 		r, exists := j.Items[id]
 		// A temporarily unreadable prompt (or pre-upgrade receipt without hash)
 		// must not turn the same blocker into a new episode, nor reset its retry budget.
 		if !exists || !r.Active || r.Reason != reason || (hash != "" && r.PromptHash != "" && hash != r.PromptHash) {
-			r = desktopReceipt{Task: id, Reason: reason, PromptHash: hash, Summary: summary, Detected: now, Active: true, State: "detected"}
+			r = desktopReceipt{Task: id, Reason: reason, PromptHash: hash, Summary: summary, Stop: stop, Detected: now, Active: true, State: "detected"}
 		} else {
 			if hash != "" {
 				r.PromptHash = hash
@@ -678,6 +611,7 @@ func reconcileDesktopWith(threads []Thread, milestones []desktopMilestone, cfg D
 			Task:     m.Task,
 			Reason:   m.Reason,
 			Summary:  m.Summary,
+			PR:       m.PR,
 			Detected: now,
 			Active:   true,
 			State:    "detected",
@@ -714,6 +648,13 @@ func reconcileDesktopWith(threads []Thread, milestones []desktopMilestone, cfg D
 	if err := saveDesktop(j); err != nil {
 		return err // no submission without durable detection
 	}
+	// Quiet hours hold the card, not the record. The receipts above are
+	// already saved, so whatever is still waiting at the end of the window
+	// goes out as one card, and an episode resolved meanwhile has ended
+	// and never goes out at all.
+	if cfg.quietAt(now) {
+		return nil
+	}
 	if cooldown := cfg.cooldown(); cooldown > 0 && !j.LastTry.IsZero() && now.Sub(j.LastTry) < cooldown {
 		return nil
 	}
@@ -726,7 +667,7 @@ func reconcileDesktopWith(threads []Thread, milestones []desktopMilestone, cfg D
 	if len(due) == 0 {
 		return nil
 	}
-	title, body := formatDesktopNotification(due, j.Items, cfg)
+	notice := formatDesktopNotification(due, j.Items, cfg)
 	j.LastTry = now
 	for _, id := range due {
 		r := j.Items[id]
@@ -737,7 +678,7 @@ func reconcileDesktopWith(threads []Thread, milestones []desktopMilestone, cfg D
 	if err := saveDesktop(j); err != nil {
 		return err // no submission without durable intent
 	}
-	result := submit(title, body)
+	result := submit(notice)
 	if result.State != "submitted" && result.State != "failed" && result.State != "unknown" {
 		result = desktopResult{"unknown", "invalid-adapter-result"}
 	}

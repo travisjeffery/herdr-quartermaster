@@ -700,7 +700,7 @@ func TestNotifyEventFilteringCooldownRestartAndDesktopDisabled(t *testing.T) {
 	blockedTh := Thread{Task: Task{ID: "task-blk", Title: "Waiting on vendor", Status: StatusBlocked}}
 
 	// Tick 1: desktop stays untouched; merged-only gets pr_merged; blockers-and-green gets blocked.
-	if err := reconcileDesktopWith([]Thread{thMerged, blockedTh}, ms1, cfg.Desktop, now, func(_, _ string) desktopResult {
+	if err := reconcileDesktopWith([]Thread{thMerged, blockedTh}, ms1, cfg.Desktop, now, func(desktopNotification) desktopResult {
 		t.Fatal("desktop submit must not fire when [desktop] enabled = false")
 		return desktopResult{}
 	}); err != nil {

@@ -208,7 +208,8 @@ func (s *batchSinks) configure(cfg *Config) {
 func pushPass(t *testing.T, cfg Config, threads []Thread, now time.Time, desktop *[]string) {
 	t.Helper()
 	push := decisionBatchPushable(cfg, threads)
-	if err := reconcileDesktopWith(push, nil, cfg.Desktop, now, func(title, body string) desktopResult {
+	if err := reconcileDesktopWith(push, nil, cfg.Desktop, now, func(n desktopNotification) desktopResult {
+		title, body := n.Title, n.Body
 		*desktop = append(*desktop, title+" | "+body)
 		return desktopResult{State: "submitted"}
 	}); err != nil {
@@ -267,7 +268,7 @@ func TestDecisionBatchHeldQuestionRaisesNoAlertAndUrgentOnesPush(t *testing.T) {
 		desktop = nil
 		at := now.Add(time.Duration(i+1) * time.Hour) // past the desktop cooldown
 		pushPass(t, cfg, []Thread{held, th}, at, &desktop)
-		if len(desktop) != 1 || !strings.Contains(desktop[0], th.Task.ID) && !strings.Contains(desktop[0], "worker attention") && !strings.Contains(desktop[0], "needs_me") {
+		if len(desktop) != 1 || !strings.Contains(desktop[0], "Quartermaster needs you") {
 			t.Errorf("%s: desktop = %q", th.Task.ID, desktop)
 		}
 		evs := sinks.events("/all")
@@ -333,7 +334,8 @@ func (r *batchRunner) pass(threads []Thread, all []Task, now time.Time) bool {
 		cfg:     r.cfg,
 		notify:  liveNotifyEnv(r.cfg, nil),
 		snoozes: func() SnoozeState { return SnoozeState{} },
-		desktop: func(title, body string) desktopResult {
+		desktop: func(n desktopNotification) desktopResult {
+			title, body := n.Title, n.Body
 			r.desktop = append(r.desktop, title+" | "+body)
 			return desktopResult{State: "submitted"}
 		},
@@ -732,7 +734,7 @@ func TestDecisionBatchEventInTheFeedOnPostgresStore(t *testing.T) {
 
 	// With batch_at empty, the subscribable events and notify status are
 	// as they were before decision batches.
-	wantAll := []string{"pr_merged", "pr_green", "pr_ready", "needs_me", "blocked", "worker_blocked", "inbox_runner"}
+	wantAll := []string{"pr_merged", "pr_green", "pr_ready", "needs_me", "blocked", "worker_blocked", "task_done", "delegation_stalled", "inbox_runner"}
 	if !slices.Equal(notifyAllEvents, wantAll) || len(notifyKnownEvents) != len(wantAll) || notifyKnownEvents[decisionBatchEvent] {
 		t.Fatalf("subscribable events changed: all %v, known %v", notifyAllEvents, notifyKnownEvents)
 	}

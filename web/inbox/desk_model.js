@@ -467,11 +467,40 @@
   // good: 2s, doubling to a minute.
   const streamBackoff = (attempt) => Math.min(60000, 2000 * 2 ** Math.max(0, Math.min(Number(attempt) || 0, 10)));
 
+  // ---- browser notifications ----
+
+  // The server has already coalesced everything after the cursor into at
+  // most one card (desk_notifications.go). The page's only decisions are
+  // whether the operator needs it and where the cursor goes next.
+  //
+  // A focused desk doesn't get a card about what's on screen, and its
+  // cursor still advances, so looking away later doesn't replay what was
+  // already seen. Quiet hours hold both the card and the cursor: the same
+  // work comes back as one card when the window ends, unless the operator
+  // is looking at the desk by then.
+  const notificationPlan = ({ view, focused = false, cursor = 0 } = {}) => {
+    const latest = Number.isSafeInteger(view?.latest_seq) && view.latest_seq > 0 ? view.latest_seq : 0;
+    if (!latest) return { show: null, cursor: cursor || 0 };
+    if (focused) return { show: null, cursor: latest };
+    if (view.quiet) return { show: null, cursor: cursor || 0 };
+    const card = view.notification;
+    const show = card && text(card.title) ? {
+      title: text(card.title),
+      body: text(card.body),
+      urgent: !!card.urgent,
+      task: text(card.task),
+      // One tag per level, so a later quiet card can't replace a question
+      // that's still waiting on screen.
+      tag: card.urgent ? 'quartermaster-needs-you' : 'quartermaster',
+    } : null;
+    return { show, cursor: latest };
+  };
+
   const target = typeof window === 'undefined' ? root : window;
   target.qmDeskModel = Object.freeze({
     actionID, takesText, catchupEvent, describeAction, describeDeadline, describeHeld, needsPasskeyFallback, buildQueue, choicesFor, recommendedChoice, defaultVerb, describeVerb,
     closable, GROUPS, groupKey, sessionsByTask, workGroups, subline, kindWords, statusWords, feed, navRows, selectable, moveSelection,
     moveSection, selectionAfter, summarize, fuzzyScore, rankCommands, ago,
-    pollEvery, pollDue, parseChange, mergeChanges, changeTouches, reloadDelay, streamBackoff, streamSilent,
+    pollEvery, pollDue, parseChange, mergeChanges, changeTouches, reloadDelay, streamBackoff, streamSilent, notificationPlan,
   });
 })(typeof globalThis === 'undefined' ? this : globalThis);

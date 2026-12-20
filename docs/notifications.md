@@ -26,9 +26,42 @@ For opt-in **local-only** generic attention notices and the bounded, auto-updati
 | `needs_me` | Ticker | A task enters `needs_me` or posts a new question/`RUN:` request |
 | `blocked` | Ticker | A task enters `blocked` status |
 | `worker_blocked` | Ticker | A worker stops at an approval/question prompt |
+| `task_done` | Ticker | A followed task closes without an announced merged PR; expiries and bulk closes don't fire it |
+| `delegation_stalled` | Ticker | Work stopped and was parked |
 | `inbox_runner` | Retired headless inbox runner | Never fires now; still accepted in `events` so older configs load, and runs already queued for a sink still deliver |
 | `test` | `quartermaster notify test` | Synthetic diagnostic event sent only by the CLI test command |
 | `decision_batch` | Ticker | A `[decisions] batch_at` time comes (see [Decision batches](#decision-batches)); delivered to every sink subscribed to `needs_me`, not subscribable on its own |
+
+## Browser notifications from an open Desk
+
+The Desk's **Notifications** button turns on browser notifications for that
+browser profile. The browser asks for permission from your click; Quartermaster
+doesn't ask on page load. Once granted, you get a confirmation card and the tab
+starts from where the feed stands, so it doesn't replay last night.
+
+The tab has to stay open, but it doesn't have to stay focused or visible. With
+notifications on, the Desk keeps its change stream alive while hidden and backs
+it up with a 30-second poll, because browsers throttle hidden timers. The server
+turns everything after the tab's cursor into at most one card, using the same
+words, deduplication, quiet hours and trigger policy as the desktop. A focused
+Desk shows no card and advances its cursor. Needs-you cards use their own tag, so
+a quiet finish can't replace a waiting question. Clicking a card focuses the
+window and opens the relevant task when one task is clearly the point. Chrome can
+keep a needs-you card up until dismissal; Safari may ignore that request.
+
+Browser cards still work when `[desktop] enabled = false`, and quiet hours still
+apply. `[notify] private_desktop` keeps its promise here too: the browser gets
+only fixed attention wording for the events that mode covers, with no count,
+title, PR, question or task.
+
+A closed tab won't wake. There's no service worker, push subscription or push
+service behind the Desk today, so this route covers working in another app or
+tab, not a closed browser or an iPhone in your pocket. Real closed-tab and iOS
+web push would need a service worker, VAPID keys, subscription storage and
+revocation, push-service delivery and retry handling, plus an installed PWA on
+iOS. That's a separate piece of work with its own privacy and operations choices,
+not a small switch on this endpoint. The native desktop route, configured
+webhooks and the digest cover the cases an open tab can't.
 
 ## Configuration
 
@@ -148,7 +181,8 @@ Quartermaster maintains a bounded, durable notification feed in
 atomic rename + `fsync`):
 
 - **Always recorded:** Sanitized ticker milestones/blockers (`pr_merged`,
-  `pr_green`, `pr_ready`, `needs_me`, `blocked`, `worker_blocked`) are
+  `pr_green`, `pr_ready`, `needs_me`, `blocked`, `worker_blocked`, `task_done`,
+  `delegation_stalled`) are
   appended automatically — even when `[desktop] enabled = false` and no
   `[[notify.webhooks]]` or `[[notify.commands]]` sinks are configured. Synthetic
   events from `quartermaster notify test` are never written to the feed.
@@ -171,8 +205,8 @@ atomic rename + `fsync`):
   - `limit` (optional positive integer, default `100`, capped at `500`; `<= 0`
     or non-integer values return `400`).
   - `event` (optional comma-separated list of known event kinds: `pr_merged`,
-    `pr_green`, `pr_ready`, `needs_me`, `blocked`, `worker_blocked`,
-    `inbox_runner`; unknown kinds return `400`).
+    `pr_green`, `pr_ready`, `needs_me`, `blocked`, `worker_blocked`, `task_done`,
+    `delegation_stalled`, `inbox_runner`; unknown kinds return `400`).
 - **Response shape and cursor/truncation semantics:**
   `{"version":1,"latest_seq":<uint64>,"next_since":<uint64>,"has_more":<bool>,"truncated":<bool>,"events":[...]}`
   - `next_since` equals the last returned event's `seq` if `events` is
@@ -245,6 +279,11 @@ would with `batch_at` empty, and the ticker log names the error each pass.
 # Inspect configured sinks (redacted), subscribed events, cooldown, and last delivery state:
 quartermaster notify status
 quartermaster notify status --json
+
+# Send one real local desktop card, without recording a task or feed event:
+quartermaster notify test --desktop --kind needs-you
+quartermaster notify test --desktop --kind problem
+quartermaster notify test --desktop --kind done
 
 # Send a synthetic event: "test" notification to all configured sinks (or one sink):
 quartermaster notify test

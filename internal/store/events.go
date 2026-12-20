@@ -529,13 +529,15 @@ func OpenEventCursor(key []byte, token string, scope CursorScope, bounds EventBo
 
 // Known device notify event subtypes matching config.go:notifyKnownEvents.
 var knownDeviceNotifyEvents = map[string]bool{
-	"pr_merged":      true,
-	"pr_green":       true,
-	"pr_ready":       true,
-	"needs_me":       true,
-	"blocked":        true,
-	"worker_blocked": true,
-	"inbox_runner":   true,
+	"pr_merged":          true,
+	"pr_green":           true,
+	"pr_ready":           true,
+	"needs_me":           true,
+	"blocked":            true,
+	"worker_blocked":     true,
+	"task_done":          true,
+	"delegation_stalled": true,
+	"inbox_runner":       true,
 }
 
 // Feed-only device notify event subtypes matching config.go:notifyFeedOnlyEvents:

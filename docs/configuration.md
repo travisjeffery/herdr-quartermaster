@@ -192,14 +192,16 @@ allow_cmd = false         # fail closed: cmd watches are refused unless explicit
 # max_concurrent = 4      # max probes evaluated in parallel per ticker pass
 
 [desktop]                 # event-driven desktop notifications (docs/desktop-alerts.md)
-enabled = true            # defaults are all true; set individual keys false to silence
+enabled = true            # most kinds default true; pr_green is the exception
 pr_merged = true          # PR merged
-pr_green = true           # open non-draft PR checks green & awaiting review
+pr_green = false          # optional card for green checks; feed, Desk and digest always carry it
 pr_ready = true           # open PR ready to merge
 needs_me = true           # task enters needs_me or worker hits an approval prompt
 blocked = true            # task enters blocked status
 quota = true              # a provider's quota is projected to run out before its window resets (once per window)
-needs_me_summary = true   # include task ID + 1-line sanitized summary (never tap URLs or secrets)
+task_done = true          # followed work finishes without an announced merged PR
+needs_me_summary = true   # 1-line sanitized question and stop line (never tap URLs or secrets); false is generic
+# quiet_hours = "23:00-07:30" # optional local window; desktop/browser cards wait, then arrive as one
 cooldown_seconds = 60     # minimum interval between desktop alerts; bursts coalesce (0 disables)
 
 # [[notify.webhooks]]     # opt-in outbound webhook sinks (docs/notifications.md); works even with [desktop] enabled = false

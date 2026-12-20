@@ -438,7 +438,7 @@ func TestPlatformDesktopNotification(t *testing.T) {
 		if err := p.sendDesktopNotification(context.Background(), title, body); err != nil {
 			t.Fatalf("linux sendDesktopNotification: %v", err)
 		}
-		wantArgs := []string{"--app-name", toolName, "--", title, body}
+		wantArgs := []string{"--app-name", toolName, "--urgency", "normal", "--", title, body}
 		if gotName != "/usr/bin/notify-send" || !slices.Equal(gotArgs, wantArgs) {
 			t.Fatalf("got %q %q, want %q %q", gotName, gotArgs, "/usr/bin/notify-send", wantArgs)
 		}

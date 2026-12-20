@@ -91,8 +91,9 @@ func TestDesktopTickerSurvivesAgentDiscoveryFailure(t *testing.T) {
 	if j.Items["task-three"] != previous {
 		t.Fatal("unknown episode resubmitted")
 	}
-	if lines := logLines(t, dir, "notify-send"); len(lines) != 1 {
-		t.Fatalf("not coalesced: %v", lines)
+	// One call, however many lines its body carries.
+	if raw, _ := os.ReadFile(filepath.Join(dir, "notify-send.log")); strings.Count(string(raw), "--app-name") != 1 {
+		t.Fatalf("not coalesced: %s", raw)
 	}
 	for _, line := range logLines(t, dir, "tasks") {
 		if !strings.HasPrefix(line, "list ") {
