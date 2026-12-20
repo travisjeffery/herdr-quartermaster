@@ -39,6 +39,9 @@ func TestMain(m *testing.M) {
 	if os.Getenv("QM_RPC_CHILD") == "1" {
 		TestRPCChildProcess(nil)
 	}
+	if os.Getenv("QM_RPC_BUFFERING_CHILD") == "1" {
+		TestRPCBufferingChildProcess(nil)
+	}
 	cleanupTmp := initFastTestTmpDir()
 	home, err := os.MkdirTemp("", "quartermaster-test-home")
 	if err != nil {
