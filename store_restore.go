@@ -116,19 +116,12 @@ func storeRestoreCmd(e storeOpsEnv, args []string) error {
 		}
 		return nil
 	}
-	for _, c := range res.Checks {
-		mark := "PASS"
-		if !c.OK {
-			mark = "FAIL"
-		}
-		fmt.Fprintf(e.Stdout, "[%s] %s: %s\n", mark, c.Name, c.Detail)
-	}
+	failed := writeStoreChecks(e.Stdout, res.Checks)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(e.Stdout, "restore staged into %s (installation=%s, parity=%d tables/%d rows, constraints=%d, commits=%d, views=%d)\n",
-		res.Into, res.InstallationID, res.ParityTablesChecked, res.ParityRowsChecked,
-		res.ValidatedConstraints, res.AuthCommitsChecked, res.ViewsChecked)
+	fmt.Fprintf(e.Stdout, "restore staged into %s (%s, %d tables, %d rows)\n",
+		res.Into, storeChecksSummary(res.Checks, failed), res.ParityTablesChecked, res.ParityRowsChecked)
 	if res.RPOStatement != "" {
 		fmt.Fprintf(e.Stdout, "rpo: %s\n", res.RPOStatement)
 	}

@@ -1397,21 +1397,18 @@ func writeNotifyStatus(w io.Writer, rep NotifyStatusReport, asJSON bool, now tim
 			kindLabel = s.Type + " · " + s.Format
 		}
 		fmt.Fprintf(w, "- %s (%s · %s)\n", s.Name, kindLabel, s.Target)
+		// Timeout, cooldown and header names are config the operator
+		// wrote; --json has them.
 		fmt.Fprintf(w, "  events:   %s\n", strings.Join(s.Events, ", "))
-		fmt.Fprintf(w, "  timing:   timeout=%ds cooldown=%ds\n", s.TimeoutSeconds, s.CooldownSeconds)
-		if len(s.Headers) > 0 {
-			fmt.Fprintf(w, "  headers:  %s\n", strings.Join(s.Headers, ", "))
-		}
 		delivery := "never"
 		if s.LastState != "" {
 			delivery = s.LastState
-			if !s.LastAttemptAt.IsZero() {
-				delivery += " · last_attempt=" + ago(s.LastAttemptAt, now)
-			}
 			if !s.LastSuccessAt.IsZero() {
-				delivery += " · last_success=" + ago(s.LastSuccessAt, now)
+				delivery += ", last delivered " + ago(s.LastSuccessAt, now)
+			} else if !s.LastAttemptAt.IsZero() {
+				delivery += ", last tried " + ago(s.LastAttemptAt, now)
 			}
-			delivery += fmt.Sprintf(" · sent=%d failed=%d", s.TotalSent, s.TotalFailed)
+			delivery += fmt.Sprintf(" (%d sent, %d failed)", s.TotalSent, s.TotalFailed)
 		}
 		fmt.Fprintf(w, "  delivery: %s\n", delivery)
 		if s.Pending > 0 {

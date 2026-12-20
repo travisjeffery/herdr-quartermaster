@@ -8,7 +8,7 @@ Submitting a request writes an immutable spec and fsynced event log immediately 
 
 ```sh
 quartermaster job submit --key app-20261124-0017 --by TJ -- ANSWER task-1 2 — TJ tapped option 2
-# -> job=7f3a9c... state=queued
+# -> job 7f3a9c123456: ANSWER task-1, queued 0s ago
 
 quartermaster job status 7f3a9c      # queued | running | parked | done | blocked | needs_tj
 quartermaster job result 7f3a9c      # audit note + fenced qm-status block
@@ -16,7 +16,7 @@ quartermaster job list [--task B]    # newest first, with age (no daemon needed)
 quartermaster job cancel 7f3a9c      # only before the effect runs (queued or parked)
 ```
 
-All commands also support `--json` for structured output.
+The default output is plain words with the short id you pass back. All commands also support `--json`, which carries the full digest, key, hashes and exact stamps; `job result` keeps its `qm-status` block, because that is a protocol other tools parse.
 
 The desk page submits `MERGE`, `DISPATCH`, `HOLD`, `RESUME`, `STOP` and `STATUS` through `POST /desk/actions` ([desk web UI](desk-web-ui.md)) with the operator as submitter and `desk-<key>` as the key. On the PostgreSQL store a new job wakes the ticker at once (the insert notifies `qm_ticker`). A `MERGE` runs through the executor service when one answers on its control socket and in process otherwise.
 

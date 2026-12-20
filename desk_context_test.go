@@ -160,7 +160,7 @@ func TestDeskContextOnlyThreeSections(t *testing.T) {
 		"  error: 403",
 		"  goal: open work",
 		"- threads: 1 needs you, 1 working",
-		"- Layer 2: quartermaster-exec (pi, pi-rpc), idle, pid 5",
+		"- Layer 2: quartermaster-exec (pi, pi-rpc), idle",
 		"- ticker: running",
 	} {
 		if !strings.Contains(text, want) {

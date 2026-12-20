@@ -446,30 +446,57 @@ func quoteHome(s string) string {
 	return shellQuote(s)
 }
 
-// hostList is `quartermaster host list`: the registry as dispatch sees it.
-func hostList(c Config) string {
-	var s strings.Builder
+// hostSummary is one worker host, for `host list` in either rendering.
+type hostSummary struct {
+	Name    string   `json:"name"`
+	Machine string   `json:"machine,omitempty"`
+	Slots   int      `json:"slots"`
+	Enabled bool     `json:"enabled"`
+	Labels  []string `json:"labels,omitempty"` // the needs: labels it can satisfy
+	Repos   []string `json:"repos,omitempty"`  // empty on local means every repo
+	Store   string   `json:"store"`
+}
+
+func (c Config) hostSummaries() []hostSummary {
+	var out []hostSummary
 	for _, name := range c.hostNames() {
 		hc, _ := c.host(name)
-		machine := hc.Machine
-		if machine == "" {
-			machine = "-"
-		}
-		state := "enabled"
-		if !hc.enabled() {
-			state = "disabled"
-		}
-		labels := "all"
-		if name != localHost || hc.Labels != nil {
-			labels = strings.Join(hc.Labels, ",")
-		}
-		repos := "all"
-		storeAccess := "socket"
+		h := hostSummary{Name: name, Machine: hc.Machine, Slots: c.slots(name), Enabled: hc.enabled(), Labels: hc.Labels, Store: "socket"}
 		if name != localHost {
-			repos = strings.Join(slices.Sorted(maps.Keys(hc.Repos)), ",")
-			storeAccess = c.storeAccess(name)
+			h.Repos = slices.Sorted(maps.Keys(hc.Repos))
+			h.Store = c.storeAccess(name)
 		}
-		fmt.Fprintf(&s, "%-10s machine=%s slots=%d %s labels=%s repos=%s store=%s\n", name, machine, c.slots(name), state, labels, repos, storeAccess)
+		out = append(out, h)
+	}
+	return out
+}
+
+// hostList is `quartermaster host list`: where workers can run, and what
+// each machine takes. The defaults say nothing, so they're left out; --json
+// carries every field, store access included.
+func hostList(c Config) string {
+	var s strings.Builder
+	for _, h := range c.hostSummaries() {
+		parts := []string{fmt.Sprintf("%d worker %s", h.Slots, plural(h.Slots, "slot"))}
+		if !h.Enabled {
+			parts = append(parts, "disabled")
+		}
+		if h.Name == localHost {
+			parts = append(parts, "this machine")
+		} else if h.Machine != "" && h.Machine != h.Name {
+			parts = append(parts, "herdr machine "+h.Machine)
+		}
+		if len(h.Labels) > 0 {
+			parts = append(parts, "offers "+strings.Join(h.Labels, ", "))
+		}
+		if h.Name != localHost {
+			if len(h.Repos) == 0 {
+				parts = append(parts, "no repos, so nothing dispatches there")
+			} else {
+				parts = append(parts, "repos: "+strings.Join(h.Repos, ", "))
+			}
+		}
+		fmt.Fprintf(&s, "%s: %s\n", h.Name, strings.Join(parts, " · "))
 	}
 	return s.String()
 }
@@ -479,12 +506,15 @@ func hostList(c Config) string {
 func init() {
 	registerCommand(registeredCommand{Name: "host", documented: true, Run: func(env commandEnv, args []string) error {
 		cfg := env.Cfg
-		_, _, pos, err := parseGenericFlags(env.Name, args)
+		g, _, pos, err := parseGenericFlags(env.Name, args)
 		if err != nil {
 			return err
 		}
 		if len(pos) != 1 || pos[0] != "list" {
-			return fmt.Errorf("usage: quartermaster host list")
+			return fmt.Errorf("usage: quartermaster host list [--json]")
+		}
+		if *g.jsonFlag {
+			return writeJSONIndent(os.Stdout, cfg.hostSummaries())
 		}
 		fmt.Print(hostList(cfg))
 		return nil

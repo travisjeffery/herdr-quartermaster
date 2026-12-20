@@ -106,7 +106,7 @@ Verify the archive before touching `PGDATA`:
   ```bash
   quartermaster store restore-verify --file /path/to/quartermaster-<timestamp>.dump --offline
   ```
-  Continue only if it exits `0` with `[PASS] row_parity`.
+  Continue only if it exits `0`. The default output counts the checks and spells out any failure; add `--json` when you want each check by name (`row_parity` included).
 - **Physical WAL/PITR:** run the isolated drill first
   ([docs/store-physical-recovery.md](store-physical-recovery.md)):
   ```bash

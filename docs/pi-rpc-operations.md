@@ -128,7 +128,7 @@ After separately authorizing the new task, claim its task, then:
 
 ```sh
 quartermaster rpc resume <destination>   # exact new session; still parked
-quartermaster rpc status <destination>   # verify identity and parking
+quartermaster rpc status <destination> --json # verify identity and parking
 quartermaster rpc activate <destination> # requires in_progress; no prompt
 quartermaster tell <destination> 'Read your task and work only on this new task.'
 ```

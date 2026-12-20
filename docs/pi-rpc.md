@@ -176,7 +176,7 @@ separate coordinator-owned step; no worker needs `HERDR_ENV` or a pane.
 For one **explicitly selected, authorized** native worker:
 
 ```sh
-quartermaster rpc status <task>          # inspect live capability and identity
+quartermaster rpc status <task> --json   # inspect live capability and identity
 quartermaster rpc stop-graceful <task>  # existing class-3 lifecycle gate
 # Only after confirmed exit and separate authorization to resume:
 quartermaster rpc resume <task>
@@ -451,7 +451,7 @@ For each eligible idle code-only pi worker, one at a time:
    branch/HEAD/index/working/untracked state, preserved session prefix and
    unchanged task status/assignee. It starts the exact saved session **parked**.
    `rpc resume` cannot bypass an unfinished prepare.
-5. Verify live `rpc status` says `parked` with the exact session file/ID,
+5. Verify live `rpc status --json` says `parked` with the exact session file/ID,
    inspect `events` (no `agent_start`) and the preserved session history,
    verify `tell` refuses while parked, compare files, and confirm the
    coordinator can see it as blocked. Only then close that one original pane
@@ -517,7 +517,7 @@ above is unchanged, including its full process-census refusal cases.
    pi otherwise buffers a fresh session until its first assistant response.
    An interrupted initial launch must pass the same validation; `rpc resume`
    cannot skip preparation.
-5. Check `rpc status` is parked with a **new** session in the private RPC
+5. Check `rpc status --json` is parked with a **new** session in the private RPC
    directory. The configured guard must confirm the exact handoff context in
    the active session branch; it is a `quartermaster.handoff` custom message,
    not a task prompt. Verify no startup `agent_start`, retained source history

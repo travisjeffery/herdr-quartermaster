@@ -16,7 +16,6 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"text/tabwriter"
 	"time"
 
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
@@ -1398,41 +1397,72 @@ func scheduleListCmd(cfg Config, env ScheduleEnv, args []string, out io.Writer) 
 		fmt.Fprintln(out, "no schedules configured")
 		return nil
 	}
-	tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tSTATE\tCADENCE\tNEXT DUE\tACTIVE TASK\tLAST RUN\tOUTCOME")
+	now := env.clock()
 	for _, r := range rows {
-		state := "enabled"
-		if !r.Enabled {
-			state = "paused"
-		} else if r.Due {
-			state = "due"
-		}
-		nextDue := "-"
-		if r.NextDueAt != nil {
-			nextDue = r.NextDueAt.Format(time.RFC3339)
-		}
-		active := "-"
-		if r.ActiveTask != "" {
-			active = fmt.Sprintf("%s (%s)", r.ActiveTask, r.ActiveStatus)
-		}
-		lastRun := "-"
-		if r.LastFiredAt != nil {
-			lastRun = r.LastFiredAt.Format(time.RFC3339)
-		}
-		outcome := "-"
-		if r.LastOutcome != "" {
-			outcome = r.LastOutcome
-			if r.LastTaskID != "" {
-				outcome += " (" + r.LastTaskID + ")"
-			}
-			if r.LastOutcome == scheduleOutcomeError && r.LastError != "" {
-				outcome += ": " + shortTitle(r.LastError, 60)
-			}
-		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			r.Name, state, r.Cadence, nextDue, active, lastRun, outcome)
+		fmt.Fprintln(out, scheduleSummaryLine(r, now))
 	}
-	return tw.Flush()
+	return nil
+}
+
+// scheduleSummaryLine is one schedule for a person: when it runs next, how
+// the last run went, and the cadence it was configured with. Exact stamps,
+// repo, role and profile stay in --json.
+func scheduleSummaryLine(r ScheduleSummary, now time.Time) string {
+	var parts []string
+	switch {
+	case !r.Enabled:
+		parts = append(parts, "paused")
+	case r.Due:
+		parts = append(parts, "due now")
+	case r.NextDueAt != nil:
+		parts = append(parts, "next "+plainWhen(*r.NextDueAt, now))
+	}
+	if r.ActiveTask != "" {
+		parts = append(parts, fmt.Sprintf("open as %s (%s)", r.ActiveTask, strings.ReplaceAll(r.ActiveStatus, "_", " ")))
+	}
+	if r.LastFiredAt != nil {
+		last := "ran " + plainWhen(*r.LastFiredAt, now)
+		if outcome := scheduleOutcomeWords(r); outcome != "" {
+			last += ", " + outcome
+		}
+		parts = append(parts, last)
+	} else {
+		parts = append(parts, "never run")
+	}
+	parts = append(parts, r.Cadence)
+	return r.Name + ": " + strings.Join(parts, " · ")
+}
+
+// scheduleOutcomeWords says how a schedule's last run went.
+func scheduleOutcomeWords(r ScheduleSummary) string {
+	switch r.LastOutcome {
+	case "":
+		return ""
+	case scheduleOutcomeSkippedActive:
+		if r.LastTaskID != "" {
+			return "skipped, " + r.LastTaskID + " was still open"
+		}
+		return "skipped, a task was still open"
+	case scheduleOutcomeError:
+		if r.LastError != "" {
+			return "failed: " + shortTitle(oneLine(r.LastError), 100)
+		}
+		return "failed"
+	case scheduleOutcomeHeld:
+		return "created but held" + scheduleTaskSuffix(r.LastTaskID)
+	case scheduleOutcomeCreated:
+		return "created" + scheduleTaskSuffix(r.LastTaskID)
+	case scheduleOutcomeDispatched:
+		return "dispatched" + scheduleTaskSuffix(r.LastTaskID)
+	}
+	return strings.ReplaceAll(r.LastOutcome, "_", " ")
+}
+
+func scheduleTaskSuffix(id string) string {
+	if id == "" {
+		return ""
+	}
+	return " " + id
 }
 
 func scheduleCheckCmd(cfg Config, env ScheduleEnv, args []string, out io.Writer) error {
@@ -1529,33 +1559,39 @@ func formatScheduleRunResult(r ScheduleRunResult) string {
 	if r.DryRun {
 		prefix = "[dry-run] "
 	}
+	reason := plainStamps(oneLine(r.Reason), time.Now())
+	if cut, _, ok := strings.Cut(reason, " and emit "); ok {
+		reason = cut // the event kind is the journal's business
+	}
 	switch r.Outcome {
 	case scheduleOutcomeCreated:
 		if r.DryRun {
-			return fmt.Sprintf("%s%s  CREATED  %s", prefix, r.Name, r.Reason)
+			return fmt.Sprintf("%s%s: %s", prefix, r.Name, reason)
 		}
-		return fmt.Sprintf("%s  CREATED  task=%s  %s", r.Name, r.TaskID, r.Reason)
+		return reason // already a sentence naming the schedule, task and title
 	case scheduleOutcomeDispatched:
 		if r.DryRun {
-			return fmt.Sprintf("%s%s  DISPATCHED  %s", prefix, r.Name, r.Reason)
+			return fmt.Sprintf("%s%s: %s", prefix, r.Name, reason)
 		}
-		return fmt.Sprintf("%s  DISPATCHED  task=%s  %s", r.Name, r.TaskID, r.Reason)
+		return reason
 	case scheduleOutcomeSkippedActive:
-		return fmt.Sprintf("%s%s  SKIPPED_ACTIVE  active=%s  %s", prefix, r.Name, r.ActiveTask, r.Reason)
+		return fmt.Sprintf("%s%s: skipped, %s is still open", prefix, r.Name, r.ActiveTask)
 	case scheduleOutcomeHeld:
 		if r.DryRun {
-			return fmt.Sprintf("%s%s  HELD  %s", prefix, r.Name, r.Reason)
+			return fmt.Sprintf("%s%s: held — %s", prefix, r.Name, reason)
 		}
-		return fmt.Sprintf("%s  HELD  task=%s  %s", r.Name, r.TaskID, r.Reason)
+		return fmt.Sprintf("%s: created %s, held — %s", r.Name, r.TaskID, reason)
 	case scheduleOutcomeNotDue:
-		return fmt.Sprintf("%s%s  NOT_DUE  %s (pass --force to run now)", prefix, r.Name, r.Reason)
+		return fmt.Sprintf("%s%s: %s (pass --force to run it now)", prefix, r.Name, reason)
 	case scheduleOutcomeError:
 		if r.TaskID != "" {
-			return fmt.Sprintf("%s%s  ERROR  task=%s  %s", prefix, r.Name, r.TaskID, r.Error)
+			return fmt.Sprintf("%s%s: failed on %s: %s", prefix, r.Name, r.TaskID, oneLine(r.Error))
 		}
-		return fmt.Sprintf("%s%s  ERROR  %s", prefix, r.Name, r.Error)
+		return fmt.Sprintf("%s%s: failed: %s", prefix, r.Name, oneLine(r.Error))
+	case scheduleOutcomeDisabled:
+		return fmt.Sprintf("%s%s: paused — %s", prefix, r.Name, reason)
 	default:
-		return fmt.Sprintf("%s%s  %s  %s", prefix, r.Name, strings.ToUpper(r.Outcome), r.Reason)
+		return fmt.Sprintf("%s%s: %s — %s", prefix, r.Name, strings.ReplaceAll(r.Outcome, "_", " "), reason)
 	}
 }
 

@@ -3473,10 +3473,10 @@ $ quartermaster dispatch
 error: usage: quartermaster dispatch <task> [--agent claude|codex|muse|pi|agy] [--role R] [--rollout-target T] [--max-iterations N] [--spend USD] [--harness-dir DIR] [--freeze PATH] [--focus] [--host H] [--force]
 
 $ quartermaster host
-error: usage: quartermaster host list
+error: usage: quartermaster host list [--json]
 
 $ quartermaster host x
-error: usage: quartermaster host list
+error: usage: quartermaster host list [--json]
 
 $ quartermaster context x
 error: usage: quartermaster context [--view desk|exec|auto] [--compact] [--section summary,profiles,inbox,threads,linear,next,ready] [--json]

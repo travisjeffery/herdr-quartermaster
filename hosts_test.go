@@ -147,10 +147,18 @@ func TestHostStoreAccess(t *testing.T) {
 		t.Errorf("storeHostCN = %q", got)
 	}
 	list := hostList(cfg)
-	for _, want := range []string{"store=socket\n", "server     machine=server", "store=tailnet-mtls\n"} {
+	for _, want := range []string{"local: ", "this machine", "server: ", "offers go-heavy", "parked: ", "disabled"} {
 		if !strings.Contains(list, want) {
 			t.Errorf("host list lacks %q:\n%s", want, list)
 		}
+	}
+	// Store access is --json's business, and it keeps every field.
+	stores := map[string]string{}
+	for _, h := range cfg.hostSummaries() {
+		stores[h.Name] = h.Store
+	}
+	if stores["local"] != "socket" || stores["server"] != storeAccessTailnetMTLS {
+		t.Errorf("host summaries' store access = %v", stores)
 	}
 }
 

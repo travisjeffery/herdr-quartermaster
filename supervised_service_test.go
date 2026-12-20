@@ -557,7 +557,7 @@ func TestTapServiceStatus(t *testing.T) {
 	if !st.Agrees || st.Installed || len(st.Warnings) != 0 || asked != 0 {
 		t.Errorf("in-ticker default: %+v (asked %d)", st, asked)
 	}
-	if want := tapServiceUnit + ": not installed\n[tap] enabled = true, standalone = false: the ticker serves the web server\n"; out != want {
+	if want := tapServiceUnit + ": not installed\nthe ticker serves the web server\n"; out != want {
 		t.Errorf("status = %q, want %q", out, want)
 	}
 	if st, _ = status(false, false); !st.Agrees || len(st.Warnings) != 0 {
@@ -576,7 +576,7 @@ func TestTapServiceStatus(t *testing.T) {
 	if !st.Agrees || !st.Installed || st.Active != "active" || st.PID != 321 || len(st.Warnings) != 0 {
 		t.Errorf("standalone with the service: %+v", st)
 	}
-	if want := tapServiceUnit + ": installed, active (pid 321)\n[tap] enabled = true, standalone = true: the web server runs as its own service\n"; out != want {
+	if want := tapServiceUnit + ": installed, active\nthe web server runs as its own service\n"; out != want {
 		t.Errorf("status = %q, want %q", out, want)
 	}
 	st, out = status(true, false)
@@ -735,7 +735,7 @@ func TestTickerStartStopThroughService(t *testing.T) {
 			t.Errorf("start: %v", err)
 		}
 	})
-	if want := fmt.Sprintf("ticker started (pid %d) by %s, log %s\n", self, tickerServiceUnit, logPath()); out != want {
+	if want := "ticker started by " + tickerServiceUnit + "\n"; out != want {
 		t.Errorf("start printed %q, want %q", out, want)
 	}
 	// Already running under the service: nothing to do.
@@ -744,11 +744,11 @@ func TestTickerStartStopThroughService(t *testing.T) {
 			t.Errorf("second start: %v", err)
 		}
 	})
-	if want := fmt.Sprintf("ticker already running (pid %d)\n", self); out != want {
+	if want := "ticker already running\n"; out != want {
 		t.Errorf("second start printed %q, want %q", out, want)
 	}
 	status := captureStdout(t, func() { tickerStatus(cfg) })
-	if !strings.Contains(status, fmt.Sprintf("ticker running (pid %d)", self)) || !strings.Contains(status, "supervised by "+tickerServiceUnit+"\n") {
+	if !strings.Contains(status, "ticker running, supervised by "+tickerServiceUnit+"\n") {
 		t.Errorf("status = %q", status)
 	}
 	out = captureStdout(t, func() {
@@ -756,7 +756,7 @@ func TestTickerStartStopThroughService(t *testing.T) {
 			t.Errorf("stop: %v", err)
 		}
 	})
-	if want := fmt.Sprintf("ticker stopped (pid %d) by %s\n", self, tickerServiceUnit); out != want {
+	if want := "ticker stopped by " + tickerServiceUnit + "\n"; out != want {
 		t.Errorf("stop printed %q, want %q", out, want)
 	}
 	// Stopping again still tells the service manager, which may hold a
@@ -825,8 +825,7 @@ func TestTickerStartMovesDetachedTickerUnderService(t *testing.T) {
 			t.Errorf("start: %v", err)
 		}
 	})
-	want := fmt.Sprintf("ticker (pid %d) runs outside %s; restarting it under the service\nticker stopped (pid %d)\nticker started (pid %d) by %s, log %s\n",
-		detached, tickerServiceUnit, detached, self, tickerServiceUnit, logPath())
+	want := "the ticker runs outside " + tickerServiceUnit + "; restarting it under the service\nticker stopped\nticker started by " + tickerServiceUnit + "\n"
 	if out != want {
 		t.Errorf("start printed %q, want %q", out, want)
 	}
@@ -898,7 +897,7 @@ func TestTickerServiceInstallHandsOver(t *testing.T) {
 	if err := tickerServiceCmdOn(p, commandEnv{Cfg: cfg, Stdout: &st}, []string{"status"}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if want := fmt.Sprintf("%s: installed, active (pid %d)\nticker running (pid %d), supervised by the service\n", tickerServiceUnit, self, self); st.String() != want {
+	if want := tickerServiceUnit + ": installed, active\nticker running, supervised by the service\n"; st.String() != want {
 		t.Errorf("status = %q, want %q", st.String(), want)
 	}
 }
@@ -921,7 +920,7 @@ func TestTickerStopWithoutServiceUnchanged(t *testing.T) {
 	}); out != "ticker not running\n" {
 		t.Errorf("stop printed %q", out)
 	}
-	if out := captureStdout(t, func() { tickerStatus(cfg) }); out != "ticker not running\n" {
+	if out := captureStdout(t, func() { tickerStatus(cfg) }); out != "ticker not running\n`quartermaster ticker start` starts it\n" {
 		t.Errorf("status printed %q", out)
 	}
 
@@ -931,14 +930,14 @@ func TestTickerStopWithoutServiceUnchanged(t *testing.T) {
 		if err := tickerStart(cfg); err != nil {
 			t.Errorf("start: %v", err)
 		}
-	}); out != fmt.Sprintf("ticker already running (pid %d)\n", detached) {
+	}); out != "ticker already running\n" {
 		t.Errorf("start printed %q", out)
 	}
 	if out := captureStdout(t, func() {
 		if err := tickerStop(); err != nil {
 			t.Errorf("stop: %v", err)
 		}
-	}); out != fmt.Sprintf("ticker stopped (pid %d)\n", detached) {
+	}); out != "ticker stopped\n" {
 		t.Errorf("stop printed %q", out)
 	}
 	if !exited(done) {

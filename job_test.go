@@ -382,13 +382,24 @@ func TestJobSubmitDurableAndRetrieveAfterTickerRestartNoCoordinator(t *testing.T
 	if err != nil {
 		t.Fatalf("submit failed: %v", err)
 	}
+	// The default line carries the short id a reader passes back; the full
+	// digest and the key are in --json.
 	fields := strings.Fields(strings.TrimSpace(out))
-	if len(fields) != 2 || !strings.HasPrefix(fields[0], "job=") || fields[1] != "state=queued" {
+	if len(fields) < 3 || fields[0] != "job" || !strings.HasSuffix(fields[1], ":") || !strings.Contains(out, "ANSWER task-1, queued") {
 		t.Fatalf("unexpected submit output: %q", out)
 	}
-	jobID := strings.TrimPrefix(fields[0], "job=")
-	if !jobIDRE.MatchString(jobID) {
-		t.Fatalf("job id is not 64-char hex digest: %q", jobID)
+	shortID := strings.TrimSuffix(fields[1], ":")
+	rawJSON, err := h.runCLI("status", shortID, "--json")
+	if err != nil {
+		t.Fatalf("status --json failed: %v", err)
+	}
+	var submitted JobView
+	if err := json.Unmarshal([]byte(rawJSON), &submitted); err != nil {
+		t.Fatalf("unmarshal status JSON: %v", err)
+	}
+	jobID := submitted.Job
+	if !jobIDRE.MatchString(jobID) || !strings.HasPrefix(jobID, shortID) || submitted.Key != "app-20261124-0017" {
+		t.Fatalf("job id is not the 64-char hex digest behind %q: %+v", shortID, submitted)
 	}
 
 	// Status and list work before any ticker pass, using a 6-char prefix, with no daemon alive.
@@ -396,7 +407,7 @@ func TestJobSubmitDurableAndRetrieveAfterTickerRestartNoCoordinator(t *testing.T
 	if err != nil {
 		t.Fatalf("status before tick failed: %v", err)
 	}
-	if !strings.Contains(statusOut, "state=queued") || !strings.Contains(statusOut, "key=app-20261124-0017") {
+	if !strings.Contains(statusOut, "ANSWER task-1, queued") || strings.Contains(statusOut, "app-20261124-0017") {
 		t.Fatalf("unexpected status output:\n%s", statusOut)
 	}
 	if _, err := h.runCLI("result", jobID); !errors.Is(err, errJobNotTerminal) {
@@ -788,7 +799,7 @@ func TestJobParkedNeedsMeWaitMultiDayAndAtMostOnceResume(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list failed: %v", err)
 	}
-	if !strings.Contains(listOut, "parked") || !strings.Contains(listOut, "5d") {
+	if !strings.Contains(listOut, "waiting on the operator since 5d ago") {
 		t.Fatalf("expected job list to show parked age 5d:\n%s", listOut)
 	}
 	if h.mergeCalls != 0 {
@@ -896,7 +907,7 @@ func TestJobCancelBeforeAndAfterEffect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cancel queued failed: %v", err)
 	}
-	if !strings.Contains(out, "state=blocked") || !strings.Contains(out, "canceled=true") {
+	if !strings.Contains(out, "canceled job "+jq.Job[:12]+": DISPATCH task-c1") {
 		t.Fatalf("unexpected cancel output: %q", out)
 	}
 	processPendingJobs(context.Background(), h.env())
@@ -1294,16 +1305,16 @@ func TestJobCLIEndToEndNoDaemonOrConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("run job submit failed: %v", err)
 	}
-	if !strings.Contains(out, "job=") || !strings.Contains(out, "state=queued") {
+	if !strings.HasPrefix(out, "job ") || !strings.Contains(out, "STATUS task-cli, queued") {
 		t.Fatalf("unexpected submit stdout: %q", out)
 	}
-	id := strings.TrimPrefix(strings.Fields(strings.TrimSpace(out))[0], "job=")
+	id := strings.TrimSuffix(strings.Fields(strings.TrimSpace(out))[1], ":")
 
 	stOut, err := capture("job", "status", id[:6])
 	if err != nil {
 		t.Fatalf("run job status failed: %v", err)
 	}
-	if !strings.Contains(stOut, "state=queued") || !strings.Contains(stOut, "task=task-cli") {
+	if !strings.Contains(stOut, "STATUS task-cli, queued") {
 		t.Fatalf("unexpected status stdout:\n%s", stOut)
 	}
 
@@ -1311,7 +1322,7 @@ func TestJobCLIEndToEndNoDaemonOrConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("run job list failed: %v", err)
 	}
-	if !strings.Contains(listOut, id[:12]) || !strings.Contains(listOut, "cli-no-daemon-1") {
+	if !strings.Contains(listOut, "job "+id+": STATUS task-cli, queued") || strings.Contains(listOut, "cli-no-daemon-1") {
 		t.Fatalf("unexpected list stdout:\n%s", listOut)
 	}
 }

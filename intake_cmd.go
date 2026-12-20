@@ -103,7 +103,7 @@ func intakeRunCmd(cfg Config, env IntakeEnv, args []string, out io.Writer) error
 func writeIntakeReport(out io.Writer, cfg Config, rep IntakeReport) {
 	state := "off"
 	if rep.Enabled {
-		state = "on, every " + cfg.Intake.interval().String()
+		state = "on, every " + plainInterval(cfg.Intake.interval())
 	}
 	live := "unknown"
 	if rep.LiveKnown {
@@ -113,10 +113,10 @@ func writeIntakeReport(out io.Writer, cfg Config, rep IntakeReport) {
 	if rep.DryRun {
 		head = "intake dry run"
 	}
-	fmt.Fprintf(out, "%s (%s): %s of max_active %d tasks have a working worker; %s; per_pass %d; %d %s\n",
-		head, state, live, rep.MaxActive, intakeOpenText(rep.Open, rep.MaxOpen), rep.PerPass, len(cfg.Intake.Rules), plural(len(cfg.Intake.Rules), "rule"))
+	fmt.Fprintf(out, "%s (%s): %s %s working (cap %d); %s; starts at most %d a pass; %d %s\n",
+		head, state, live, plural(rep.Live, "task"), rep.MaxActive, intakeOpenText(rep.Open, rep.MaxOpen), rep.PerPass, len(cfg.Intake.Rules), plural(len(cfg.Intake.Rules), "rule"))
 	if rep.Skipped != "" {
-		fmt.Fprintf(out, "starts nothing: %s\n", rep.Skipped)
+		fmt.Fprintf(out, "starts nothing: %s\n", plainStamps(rep.Skipped, rep.At))
 	}
 	if !rep.DryRun {
 		if len(rep.Started) == 0 {
@@ -139,7 +139,7 @@ func writeIntakeReport(out io.Writer, cfg Config, rep IntakeReport) {
 		if rule == "" {
 			rule = "-"
 		}
-		fmt.Fprintf(tw, "%s\tP%d\t%s\t%s\t%s\t%s\n", d.Task, d.Priority, d.Outcome, rule, intakeProfileText(d), shortTitle(d.Reason, 140))
+		fmt.Fprintf(tw, "%s\tP%d\t%s\t%s\t%s\t%s\n", d.Task, d.Priority, strings.ReplaceAll(d.Outcome, "_", " "), rule, intakeProfileText(d), shortTitle(plainStamps(d.Reason, rep.At), 140))
 	}
 	_ = tw.Flush()
 }
@@ -159,8 +159,12 @@ func intakeStatusCmd(cfg Config, env IntakeEnv, args []string, out io.Writer) er
 	state := "off"
 	if st.Enabled {
 		state = "on, every " + st.Interval
+		if d, err := time.ParseDuration(st.Interval); err == nil {
+			state = "on, every " + plainInterval(d)
+		}
 	}
 	fmt.Fprintf(out, "intake: %s\n", state)
+	now := env.clock()
 	if st.LastPass == nil {
 		fmt.Fprintln(out, "last pass: none")
 	} else {
@@ -169,9 +173,9 @@ func intakeStatusCmd(cfg Config, env IntakeEnv, args []string, out io.Writer) er
 		if maxActive == 0 { // a record from before max_open
 			maxActive, maxOpen = st.MaxActive, st.MaxOpen
 		}
-		fmt.Fprintf(out, "last pass: %s, %d of max_active %d tasks had a working worker; %s\n", lp.At.UTC().Format(time.RFC3339), lp.Live, maxActive, intakeOpenText(lp.Open, maxOpen))
+		fmt.Fprintf(out, "last pass %s: %d %s working (cap %d); %s\n", ago(lp.At, now), lp.Live, plural(lp.Live, "task"), maxActive, intakeOpenText(lp.Open, maxOpen))
 		if lp.Skipped != "" {
-			fmt.Fprintf(out, "  started nothing: %s\n", lp.Skipped)
+			fmt.Fprintf(out, "  started nothing: %s\n", plainStamps(lp.Skipped, now))
 		} else if len(lp.Started) == 0 {
 			fmt.Fprintln(out, "  started nothing")
 		}
@@ -180,26 +184,25 @@ func intakeStatusCmd(cfg Config, env IntakeEnv, args []string, out io.Writer) er
 		}
 	}
 	if len(st.Backoff) == 0 {
-		fmt.Fprintln(out, "failure backoff: none")
 		return nil
 	}
-	fmt.Fprintln(out, "failure backoff:")
+	fmt.Fprintf(out, "%d %s in failure backoff:\n", len(st.Backoff), plural(len(st.Backoff), "task"))
 	for _, b := range st.Backoff {
-		when := "retry after " + b.RetryAt.UTC().Format(time.RFC3339)
+		when := "retries " + plainWhen(b.RetryAt, now)
 		if b.GivenUp {
-			when = "labelled " + intakeFailedLabel
+			when = "given up, labelled " + intakeFailedLabel
 		}
-		fmt.Fprintf(out, "  %s  %d %s, %s: %s\n", b.Task, b.Failures, plural(b.Failures, "failure"), when, shortTitle(b.LastError, 120))
+		fmt.Fprintf(out, "  %s  %d %s, %s: %s\n", b.Task, b.Failures, plural(b.Failures, "failure"), when, shortTitle(plainStamps(b.LastError, now), 120))
 	}
 	return nil
 }
 
-// intakeOpenText is the open intake starts against max_open.
+// intakeOpenText is the open intake starts against their cap.
 func intakeOpenText(open, maxOpen int) string {
 	if maxOpen > 0 {
-		return fmt.Sprintf("%d of max_open %d intake starts open", open, maxOpen)
+		return fmt.Sprintf("%d intake %s open (cap %d)", open, plural(open, "start"), maxOpen)
 	}
-	return fmt.Sprintf("%d intake %s open (no max_open)", open, plural(open, "start"))
+	return fmt.Sprintf("%d intake %s open, no cap", open, plural(open, "start"))
 }
 
 // `quartermaster intake`, documented in main.go's usage text.

@@ -650,20 +650,16 @@ func tapServiceStatusOn(p platformEnv, cfg Config) tapServiceStatus {
 	return st
 }
 
-func serviceStatusLine(name string, installed bool, active string, pid int) string {
+func serviceStatusLine(name string, installed bool, active string) string {
 	if !installed {
 		return name + ": not installed"
 	}
-	line := name + ": installed, " + active
-	if pid != 0 {
-		line += fmt.Sprintf(" (pid %d)", pid)
-	}
-	return line
+	return name + ": installed, " + active
 }
 
 func (st tapServiceStatus) lines() []string {
-	lines := []string{serviceStatusLine(st.Service, st.Installed, st.Active, st.PID)}
-	cfg := fmt.Sprintf("[tap] enabled = %t, standalone = %t: ", st.Enabled, st.Standalone)
+	lines := []string{serviceStatusLine(st.Service, st.Installed, st.Active)}
+	cfg := ""
 	switch {
 	case !st.Enabled:
 		cfg += "the web server is off"
@@ -738,20 +734,20 @@ func tickerServiceStatusOn(p platformEnv) tickerServiceStatus {
 	st.Active, st.PID = serviceActive(m, st.Installed)
 	st.Supervised = st.Installed && st.TickerPID != 0 && st.TickerPID == st.PID
 	if st.Installed && st.TickerPID != 0 && st.Active != "unknown" && !st.Supervised {
-		st.Warnings = append(st.Warnings, fmt.Sprintf("the ticker (pid %d) runs outside the service; run `quartermaster ticker start` to move it under the service", st.TickerPID))
+		st.Warnings = append(st.Warnings, "the ticker runs outside the service; run `quartermaster ticker start` to move it under the service")
 	}
 	return st
 }
 
 func (st tickerServiceStatus) lines() []string {
-	lines := []string{serviceStatusLine(st.Service, st.Installed, st.Active, st.PID)}
+	lines := []string{serviceStatusLine(st.Service, st.Installed, st.Active)}
 	switch {
 	case st.TickerPID == 0:
 		lines = append(lines, "ticker not running")
 	case st.Supervised:
-		lines = append(lines, fmt.Sprintf("ticker running (pid %d), supervised by the service", st.TickerPID))
+		lines = append(lines, "ticker running, supervised by the service")
 	default:
-		lines = append(lines, fmt.Sprintf("ticker running (pid %d), detached", st.TickerPID))
+		lines = append(lines, "ticker running outside the service")
 	}
 	for _, w := range st.Warnings {
 		lines = append(lines, "warning: "+w)

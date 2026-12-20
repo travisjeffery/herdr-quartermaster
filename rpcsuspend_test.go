@@ -719,7 +719,7 @@ func TestRPCSuspendReviewRegressions(t *testing.T) {
 			t.Fatal(err)
 		}
 		var statusBuf bytes.Buffer
-		if err := rpcCmd(Config{}, []string{"status", "b-1"}, "", &statusBuf); err != nil {
+		if err := rpcCmdJSON(Config{}, []string{"status", "b-1"}, "", true, &statusBuf); err != nil {
 			t.Fatal(err)
 		}
 		var stReply rpcReply
@@ -897,7 +897,7 @@ func TestRPCSuspendAndResumeWithLegacyReceipt(t *testing.T) {
 	}
 
 	var statusBuf bytes.Buffer
-	if err := rpcCmd(Config{}, []string{"status", "b-1"}, "", &statusBuf); err != nil {
+	if err := rpcCmdJSON(Config{}, []string{"status", "b-1"}, "", true, &statusBuf); err != nil {
 		t.Fatalf("rpc status failed: %v", err)
 	}
 	var statusReply rpcReply

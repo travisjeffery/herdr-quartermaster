@@ -329,7 +329,7 @@ func TestIntakeOffRunsNothingAndWritesNothing(t *testing.T) {
 		t.Fatalf("dry run = %+v", rep)
 	}
 	out.Reset()
-	if err := intakeCmd(cfg, f.env(), nil, &out); err != nil || !strings.Contains(out.String(), "t-1") || !strings.Contains(out.String(), intakeWouldStart) {
+	if err := intakeCmd(cfg, f.env(), nil, &out); err != nil || !strings.Contains(out.String(), "t-1") || !strings.Contains(out.String(), "would start") {
 		t.Fatalf("dry run text = %q (err %v)", out.String(), err)
 	}
 	for _, p := range []string{intakeStatePath(), intakeLockPath()} {
@@ -1025,11 +1025,11 @@ func TestIntakeMaxActiveCountsWorkingWorkers(t *testing.T) {
 		cfg.Intake.MaxActive = 2
 		f.tasks = []Task{busy(f, "w-1", "working"), busy(f, "w-2", "working"), busy(f, "idle-1", "idle"), intakeTask("t-1", LabelNext)}
 		rep := f.pass(cfg)
-		if len(rep.Started) != 0 || rep.Live != 2 || !strings.Contains(rep.Skipped, "2 of max_active 2 tasks have a working worker") {
+		if len(rep.Started) != 0 || rep.Live != 2 || !strings.Contains(rep.Skipped, "2 tasks working, at the cap of 2") {
 			t.Fatalf("pass = %+v, want nothing at capacity", rep)
 		}
 		st, err := intakeStatusOf(cfg, f.now)
-		if err != nil || st.LastPass == nil || st.LastPass.Live != 2 || st.LastPass.MaxActive != 2 || !strings.Contains(st.LastPass.Skipped, "max_active") {
+		if err != nil || st.LastPass == nil || st.LastPass.Live != 2 || st.LastPass.MaxActive != 2 || !strings.Contains(st.LastPass.Skipped, "at the cap of 2") {
 			t.Fatalf("status = %+v (err %v)", st, err)
 		}
 	})
@@ -1097,7 +1097,7 @@ func TestIntakeMaxOpen(t *testing.T) {
 		closed.Status = StatusClosed
 		f.tasks = []Task{started("o-1"), started("o-2"), started("o-3"), closed, intakeTask("t-1", LabelNext)}
 		rep := f.pass(cfg)
-		if len(rep.Started) != 0 || rep.Live != 0 || rep.Open != 3 || !strings.Contains(rep.Skipped, "3 of max_open 3 tasks intake started are still open") || strings.Contains(rep.Skipped, "max_active") {
+		if len(rep.Started) != 0 || rep.Live != 0 || rep.Open != 3 || !strings.Contains(rep.Skipped, "3 tasks intake started are still open, at the cap of 3") || strings.Contains(rep.Skipped, "working") {
 			t.Fatalf("pass = %+v, want nothing at max_open", rep)
 		}
 		st, err := intakeStatusOf(cfg, f.now)
@@ -1105,7 +1105,7 @@ func TestIntakeMaxOpen(t *testing.T) {
 			t.Fatalf("status = %+v (err %v)", st, err)
 		}
 		dry, err := intakeDryRun(cfg, f.env())
-		if err != nil || dry.Open != 3 || !strings.Contains(dry.Skipped, "max_open") || decisionFor(t, dry, "t-1").Outcome != intakeEligible {
+		if err != nil || dry.Open != 3 || !strings.Contains(dry.Skipped, "still open, at the cap of 3") || decisionFor(t, dry, "t-1").Outcome != intakeEligible {
 			t.Fatalf("dry run = %+v (err %v)", dry, err)
 		}
 	})
@@ -1120,7 +1120,7 @@ func TestIntakeMaxOpen(t *testing.T) {
 			t.Fatalf("started %+v, want 2 (max_open 3 with 1 open)", rep.Started)
 		}
 		dry, err := intakeDryRun(cfg, f.env())
-		if err != nil || dry.Open != 3 || !strings.Contains(dry.Skipped, "max_open") {
+		if err != nil || dry.Open != 3 || !strings.Contains(dry.Skipped, "still open, at the cap of 3") {
 			t.Fatalf("dry run after = %+v (err %v)", dry, err)
 		}
 	})
@@ -1142,7 +1142,7 @@ func TestIntakeMaxOpen(t *testing.T) {
 		f.agents[agentName("o-1")] = Agent{Name: agentName("o-1"), Status: "working"}
 		f.tasks = []Task{started("o-1"), intakeTask("t-1", LabelNext)}
 		rep := f.pass(cfg)
-		if len(rep.Started) != 0 || !strings.Contains(rep.Skipped, "max_active 1") || !strings.Contains(rep.Skipped, "max_open 1") {
+		if len(rep.Started) != 0 || !strings.Contains(rep.Skipped, "1 task working, at the cap of 1") || !strings.Contains(rep.Skipped, "1 task intake started is still open, at the cap of 1") {
 			t.Fatalf("pass = %+v", rep)
 		}
 	})
@@ -1162,7 +1162,7 @@ func TestIntakeReportsBothCounts(t *testing.T) {
 	if err := intakeCmd(cfg, f.env(), nil, &out); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "1 of max_active 3 tasks have a working worker; 1 of max_open 2 intake starts open") {
+	if !strings.Contains(out.String(), "1 task working (cap 3); 1 intake start open (cap 2)") {
 		t.Fatalf("dry run text = %q", out.String())
 	}
 	out.Reset()
@@ -1177,14 +1177,14 @@ func TestIntakeReportsBothCounts(t *testing.T) {
 	if err := intakeCmd(cfg, f.env(), []string{"run"}, &out); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "of max_open 2") || !strings.Contains(out.String(), "started t-1") {
+	if !strings.Contains(out.String(), "1 intake start open (cap 2)") || !strings.Contains(out.String(), "started t-1") {
 		t.Fatalf("run text = %q", out.String())
 	}
 	out.Reset()
 	if err := intakeCmd(cfg, f.env(), []string{"status"}, &out); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "1 of max_active 3 tasks had a working worker; 1 of max_open 2 intake starts open") {
+	if !strings.Contains(out.String(), "1 task working (cap 3); 1 intake start open (cap 2)") {
 		t.Fatalf("status text = %q", out.String())
 	}
 
@@ -1193,7 +1193,7 @@ func TestIntakeReportsBothCounts(t *testing.T) {
 	if err := intakeCmd(cfg, f.env(), nil, &out); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "2 intake starts open (no max_open)") {
+	if !strings.Contains(out.String(), "2 intake starts open, no cap") {
 		t.Fatalf("dry run text without max_open = %q", out.String())
 	}
 }
@@ -1222,7 +1222,7 @@ func TestIntakeOldStateFileLoads(t *testing.T) {
 		t.Fatalf("status = %+v (err %v)", st, err)
 	}
 	var out bytes.Buffer
-	if err := intakeCmd(cfg, f.env(), []string{"status"}, &out); err != nil || !strings.Contains(out.String(), "4 of max_active 4 tasks had a working worker") {
+	if err := intakeCmd(cfg, f.env(), []string{"status"}, &out); err != nil || !strings.Contains(out.String(), "4 tasks working (cap 4)") {
 		t.Fatalf("status text = %q (err %v)", out.String(), err)
 	}
 	f.tasks = []Task{intakeTask("t-1", LabelNext)}
