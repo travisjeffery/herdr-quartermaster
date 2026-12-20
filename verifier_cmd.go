@@ -87,6 +87,7 @@ func verifierDryRun(cfg Config, env closeEnv, b Task, w io.Writer) error {
 			for _, c := range a.res.Criteria {
 				fmt.Fprintf(w, "  %s\n", c.formatLine())
 			}
+			writeWeakness(w, b.ID, a.res.CriteriaWeak)
 		}
 	}
 	outcome := chainOutcome(attempts)

@@ -919,6 +919,15 @@ func (r taskRun) update(a cliArgs) error {
 			return fmt.Errorf("%w: note body contains NUL", store.ErrInvalidInput)
 		}
 	}
+	if in.Description != nil && !r.cfg.isOperator(r.actor) && r.getenv != nil && workerTaskEnv(r.getenv) == id {
+		cur, err := r.ts.Get(r.ctx, id)
+		if err != nil {
+			return err
+		}
+		if err := acceptanceEditAllowed(cur.Description, *in.Description); err != nil {
+			return err
+		}
+	}
 	if a.bools["claim"] {
 		if err := r.ts.Claim(r.ctx, id, r.actor); err != nil {
 			return err
