@@ -72,6 +72,17 @@ type coordinationMetrics struct {
 	DigestsQueued           int            `json:"digests_queued"`
 	DigestsDelivered        int            `json:"digests_delivered"`
 	DigestStates            map[string]int `json:"digest_states,omitempty"`
+	// Plan broadcasts (broadcast.go): corrections sent in the window,
+	// the broadcast-and-worker pairs delivered in it, and how many of
+	// those reached a worker who wasn't on the plan when the correction
+	// was sent. The last figure is the one the flow exists for, so it
+	// isn't folded into the second. BroadcastsCurrent is what's still
+	// current at the end of the window, whatever its age.
+	BroadcastsSent                int `json:"broadcasts_sent"`
+	BroadcastDeliveries           int `json:"broadcast_deliveries"`
+	BroadcastLateJoinerDeliveries int `json:"broadcast_late_joiner_deliveries"`
+	BroadcastsWaiting             int `json:"broadcast_copies_waiting"`
+	BroadcastsCurrent             int `json:"broadcasts_current"`
 	// FirstEdit covers fresh worker sessions on parallel tasks that
 	// started in the window; see firstEditMetrics.
 	FirstEdit *firstEditMetrics `json:"first_edit,omitempty"`
@@ -130,6 +141,24 @@ func computeCoordinationMetrics(r coordinationRecords, sessions *tokenSessionRec
 			}
 			if m.DeliveredAt != nil && in(*m.DeliveredAt) {
 				out.DigestsDelivered++
+			}
+		case m.Kind == messageKindPlanBroadcast:
+			if in(m.CreatedAt) {
+				out.BroadcastsSent++
+			}
+			if broadcastCurrent(m, now) {
+				out.BroadcastsCurrent++
+			}
+		case m.Kind == messageKindBroadcastDelivery:
+			// Pairs, not copies: one copy coalesces every correction a
+			// worker hadn't seen, and counting copies would make the
+			// coalescing look like the broadcasts went unread.
+			if m.DeliveredAt != nil && in(*m.DeliveredAt) {
+				out.BroadcastDeliveries += len(m.Broadcasts)
+				out.BroadcastLateJoinerDeliveries += len(m.LateBroadcasts)
+			}
+			if m.State == messageQueued {
+				out.BroadcastsWaiting++
 			}
 		case worker:
 			if in(m.CreatedAt) {
@@ -248,6 +277,11 @@ func renderCoordinationMetrics(b *strings.Builder, c coordinationMetrics, since 
 	}
 	fmt.Fprintf(b, "); %d worker-sent %s (%d delivered; the baseline before the verb was four, ever).\n",
 		c.WorkerMessages, plural(c.WorkerMessages, "message"), c.WorkerMessagesDelivered)
+	if c.BroadcastsSent > 0 || c.BroadcastDeliveries > 0 || c.BroadcastsCurrent > 0 {
+		fmt.Fprintf(b, "  Plan broadcasts: %d sent, delivered to workers %d %s, of which %d reached a late joiner in its brief or after its task joined the plan (%d still current, %d %s waiting for a worker to come to rest).\n",
+			c.BroadcastsSent, c.BroadcastDeliveries, plural(c.BroadcastDeliveries, "time"),
+			c.BroadcastLateJoinerDeliveries, c.BroadcastsCurrent, c.BroadcastsWaiting, plural(c.BroadcastsWaiting, "copy"))
+	}
 	if fe := c.FirstEdit; fe != nil {
 		if fe.Sessions == 0 {
 			fmt.Fprintf(b, "  First edit on parallel tasks: no fresh worker session edited (%d started and didn't).\n", fe.WithoutEdit)

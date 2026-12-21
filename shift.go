@@ -563,6 +563,10 @@ func buildShiftBrief(cfg Config, b Task, role EffectiveRole, h ShiftHandoff, art
 
 func buildShiftBriefWithForge(cfg Config, b Task, role EffectiveRole, h ShiftHandoff, artifactPath, linear, globalInstr, roleInstr string, useGitHub bool) string {
 	base := briefForRoleWithForge(cfg, b, role, h.Branch, h.Workdir, h.RepoRef, linear, globalInstr, roleInstr, useGitHub)
+	// Coverage is per task, so the ticker won't re-send a correction the
+	// previous session read. A fresh context hasn't read it, which makes
+	// the handoff brief the place it has to appear (broadcast.go).
+	base += liveBroadcastBriefSection(cfg, b, false)
 	var s strings.Builder
 	s.WriteString(base)
 	fmt.Fprintf(&s, "\n## Shift Handoff (Shift #%d — Fresh Context)\n\n", h.ShiftNumber)

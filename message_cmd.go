@@ -139,6 +139,18 @@ func formatMessage(m messageRecord) string {
 	if m.Reason != "" {
 		fmt.Fprintf(&b, "  %s\n", m.Reason)
 	}
+	if m.Kind != "" {
+		fmt.Fprintf(&b, "  kind %s\n", m.Kind)
+	}
+	if len(m.Broadcasts) > 0 {
+		fmt.Fprintf(&b, "  broadcasts %s\n", strings.Join(m.Broadcasts, ", "))
+	}
+	if len(m.Supersedes) > 0 {
+		fmt.Fprintf(&b, "  supersedes %s\n", strings.Join(m.Supersedes, ", "))
+	}
+	if m.SupersededBy != "" {
+		fmt.Fprintf(&b, "  superseded by %s\n", m.SupersededBy)
+	}
 	if m.Key != "" {
 		fmt.Fprintf(&b, "  key %s\n", m.Key)
 	}

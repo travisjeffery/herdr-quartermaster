@@ -22,6 +22,10 @@ type briefPlan struct {
 	Workdir string // the worktree, or the role's own directory
 	RepoRef string // the repository a role without a worktree may read
 	RPC     bool   // native pi RPC: no pane, and the brief says so
+	// Preview is `quartermaster brief`, which writes nothing: the plan
+	// broadcasts still print, so the preview is the brief, but no copy
+	// is recorded as delivered (broadcast.go).
+	Preview bool
 }
 
 // rpcTransportBrief closes the brief of a worker on native pi RPC, and the
@@ -34,6 +38,12 @@ const rpcTransportBrief = "\nTransport: native pi RPC, no Herdr pane. Do not run
 // instructions, Linear key and forge.
 func workerBrief(cfg Config, b Task, role EffectiveRole, roleInstructions string, p briefPlan) string {
 	text := briefForRoleWithForge(cfg, b, role, p.Branch, p.Workdir, p.RepoRef, cfg.linearKey(b), readInstructions(), roleInstructions, cfg.repoUsesGitHub(cfg.repoFor(b)))
+	// A worker dispatched after its plan was corrected is the one most
+	// likely to build against the old premise, so the current broadcasts
+	// ride in its first prompt rather than arriving as an interrupt a
+	// minute into the turn (broadcast.go). Nothing is printed, and the
+	// task store isn't even listed, when no broadcast is current.
+	text += liveBroadcastBriefSection(cfg, b, p.Preview)
 	if p.RPC {
 		text += rpcTransportBrief
 	}
@@ -317,6 +327,7 @@ func previewBrief(cfg Config, b Task, o briefPreviewOpts) (briefPreview, error) 
 		return briefPreview{}, err
 	}
 	plan, predicted, err := cfg.previewBriefPlan(b, role, backend, host, kind)
+	plan.Preview = true
 	if err != nil {
 		return briefPreview{}, err
 	}
