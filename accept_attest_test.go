@@ -170,7 +170,7 @@ func TestUnverifiableHandedToCoordinator(t *testing.T) {
 		t.Errorf("hand-off note carries a CLASS line: %s", f.notes[0])
 	}
 	// The worker is told what it is told today.
-	if !strings.Contains(out.String(), "do not retry") || !strings.Contains(out.String(), "no round was spent") {
+	if !strings.Contains(out.String(), "do not retry") || !strings.Contains(out.String(), "No round was spent") {
 		t.Fatalf("worker output: %s", out.String())
 	}
 
@@ -198,24 +198,40 @@ func TestUnverifiableHandedToCoordinator(t *testing.T) {
 	}
 }
 
-// A run the coordinator could not stand for stays with the operator.
-func TestUnverifiableNotAttestableGoesToOperator(t *testing.T) {
+// Every unverified close reaches the coordinator in this mode. What changes
+// with the shape of the run is what the coordinator has to cover: a verdict
+// that cleanly covers the task keeps its passes, and anything else credits
+// nothing, so the whole task is asked for.
+func TestUnverifiableAlwaysHandsTheCoordinatorWhatNobodyChecked(t *testing.T) {
 	cases := map[string]struct {
 		task Task
 		out  string
 		err  error
+		want []blockedCriterion
 	}{
-		"derived criteria": {
+		"derived criteria keep the passes": {
 			task: Task{ID: "backend-ab12", Title: "t", Status: StatusInProgress, Description: "no criteria"},
 			out:  `VERDICT {"verdict":"fail","derived":true,"criteria":[{"criterion":"a","pass":true,"evidence":"x"},{"criterion":"b","pass":false,"status":"policy_blocked","blocked_by":"command(curl)","evidence":"blocked"}]}`,
+			want: []blockedCriterion{{Criterion: "b", BlockedBy: "command(curl)"}},
 		},
-		"a criterion left out": {
+		"a criterion left out credits nothing": {
 			task: attestTask(),
 			out:  `VERDICT {"verdict":"fail","criteria":[{"criterion":"endpoint up","pass":false,"status":"policy_blocked","blocked_by":"command(curl)","evidence":"blocked"}]}`,
+			want: []blockedCriterion{
+				{Criterion: "run green", BlockedBy: "no verifier produced a verdict covering this criterion"},
+				{Criterion: "endpoint up", BlockedBy: "no verifier produced a verdict covering this criterion"},
+				{Criterion: "dashboard shows the new panel", BlockedBy: "no verifier produced a verdict covering this criterion"},
+			},
 		},
 		"no verdict, policy-denied": {
 			task: noPRTask(),
 			err:  errors.Join(errVerifierOutput, errors.New(`verifier gave no VERDICT line (stderr: tool required "command" permission)`)),
+			want: []blockedCriterion{{Criterion: "run green", BlockedBy: "no verifier produced a verdict covering this criterion"}},
+		},
+		"no criteria and no verdict at all": {
+			task: Task{ID: "backend-ab12", Title: "t", Status: StatusInProgress, Description: "Audit the panel."},
+			err:  errors.New("verifier claude: exit status 1: spend limit reached"),
+			want: []blockedCriterion{{Criterion: uncheckedGoalCriterion, BlockedBy: "no verifier could run"}},
 		},
 	}
 	for name, c := range cases {
@@ -224,10 +240,184 @@ func TestUnverifiableNotAttestableGoesToOperator(t *testing.T) {
 			if err := closeTask(coordinatorModeConfig(), f.env(), f.task.ID, "shipped", "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) {
 				t.Fatal(err)
 			}
-			if f.status != StatusNeedsMe || len(f.events) != 0 || len(f.journal) != 1 || f.journal[0].Action != "close" {
-				t.Fatalf("status=%q events=%d journal=%+v", f.status, len(f.events), f.journal)
+			if f.status != "" || len(f.events) != 1 || f.events[0].Kind != EventVerifyUnverifiable {
+				t.Fatalf("status=%q events=%+v journal=%+v", f.status, f.events, f.journal)
+			}
+			rec, ok := latestVerifierRecord(f.journal, f.task.ID)
+			if !ok || rec.Action != unverifiableHandoffAction {
+				t.Fatalf("record: %+v", rec)
+			}
+			if got, ok := recordedBlockedCriteria(rec.Text); !ok || !slices.Equal(got, c.want) {
+				t.Fatalf("unchecked criteria: %+v, want %+v", got, c.want)
 			}
 		})
+	}
+}
+
+// The reported case, end to end: the primary cannot see the live evidence and
+// the live fallback is out of quota. The primary's passes stand, the
+// coordinator attests only what nobody checked, and the record says who could
+// not run and why.
+func TestAttestedCloseAfterTheFallbackCouldNotRun(t *testing.T) {
+	cfg := coordinatorModeConfig()
+	cfg.Verifier.Backend = "pi"
+	cfg.Verifier.Fallback = []string{"claude"}
+	f := &fakeClose{task: attestTask(), outs: []string{blockedTwoOut}, fallback: map[string]fakeVerifierRun{
+		"claude": {err: errors.New("verifier claude: exit status 1: You have hit your spend limit")},
+	}}
+	var out strings.Builder
+	if err := closeTask(cfg, f.env(), f.task.ID, "shipped", "worker", &out); !errors.Is(err, errVerifyUnverifiable) {
+		t.Fatalf("worker close: %v", err)
+	}
+	if f.status != "" || f.task.Status != StatusInProgress || len(f.events) != 1 || f.events[0].Kind != EventVerifyUnverifiable {
+		t.Fatalf("the task was parked instead of handed over: status=%q/%q events=%+v", f.status, f.task.Status, f.events)
+	}
+	for _, want := range []string{
+		"The verifiers that ran could not check these criteria, and the rest could not run at all: claude could not run (verifier claude: exit status 1: You have hit your spend limit).",
+		"handed to the coordinator",
+	} {
+		if !strings.Contains(out.String(), want) && !strings.Contains(f.events[0].Summary, want) {
+			t.Errorf("neither the output nor the inbox item says %q:\n%s\n%s", want, out.String(), f.events[0].Summary)
+		}
+	}
+	// One infra record for the backend's health, one hand-off for the close.
+	if len(f.journal) != 2 || f.journal[0].Kind != journalVerifyInfra || f.journal[1].Action != unverifiableHandoffAction {
+		t.Fatalf("journal: %+v", f.journal)
+	}
+	if got, ok := recordedBlockedCriteria(f.journal[1].Text); !ok || !slices.Equal(got, wantBlocked) {
+		t.Fatalf("unchecked criteria should be the primary's blocked ones: %+v", got)
+	}
+
+	// The worker that did the work still cannot attest its own close, however
+	// the verifier failed.
+	workerEnv := func(k string) string {
+		if k == envTask {
+			return f.task.ID
+		}
+		return ""
+	}
+	if err := attestedClose(cfg, f.env(), workerEnv, f.task.ID, "", "coordinator", attestJSON(t, goodAttestation...), io.Discard); !errors.Is(err, errAttestRefused) || f.closed != "" {
+		t.Fatalf("the task's own worker attested: %v closed=%q", err, f.closed)
+	}
+
+	if err := attestedClose(cfg, f.env(), noEnv, f.task.ID, "", "coordinator", attestJSON(t, goodAttestation...), io.Discard); err != nil {
+		t.Fatalf("attested close: %v", err)
+	}
+	if f.closed == "" {
+		t.Fatal("the coordinator's attestation did not close the task")
+	}
+	note := f.notes[1]
+	for _, want := range []string{
+		"✓ (attested) endpoint up — HTTP 200 with build abc123 [curl -sS https://example.com/healthz]",
+		"Verifiers that could not run on that close: claude could not run (verifier claude: exit status 1: You have hit your spend limit)",
+	} {
+		if !strings.Contains(note, want) {
+			t.Errorf("attestation note lacks %q:\n%s", want, note)
+		}
+	}
+	last := f.journal[len(f.journal)-1]
+	if last.Kind != journalVerifyAttested || !strings.Contains(last.Text, "claude could not run") {
+		t.Fatalf("attestation record: %+v", last)
+	}
+}
+
+// No verifier ran at all, so nothing is credited: the coordinator covers every
+// criterion, and the record says plainly that no verifier ran.
+func TestAttestedCloseWhenNoVerifierCouldRun(t *testing.T) {
+	cfg := coordinatorModeConfig()
+	cfg.Verifier.Backend = "pi"
+	cfg.Verifier.Fallback = []string{"claude", "agy"}
+	f := &fakeClose{task: attestTask(), runErr: errors.New("verifier pi: exit status 1: 429 quota exhausted"), fallback: map[string]fakeVerifierRun{
+		"claude": {err: errors.New("verifier claude: exit status 1: spend limit reached")},
+		"agy":    {err: errors.New("verifier agy: signal: killed")},
+	}}
+	var out strings.Builder
+	if err := closeTask(cfg, f.env(), f.task.ID, "shipped", "worker", &out); !errors.Is(err, errVerifyUnverifiable) {
+		t.Fatalf("worker close: %v", err)
+	}
+	if !strings.Contains(out.String(), "No verifier could run, so nothing was checked:") ||
+		!strings.Contains(out.String(), "Nothing failed; the work has simply not been verified yet.") {
+		t.Fatalf("output: %s", out.String())
+	}
+	rec, _ := latestVerifierRecord(f.journal, f.task.ID)
+	blocked, ok := recordedBlockedCriteria(rec.Text)
+	if !ok || len(blocked) != 3 {
+		t.Fatalf("every criterion should be unchecked: %+v", blocked)
+	}
+	for i, want := range []string{"run green", "endpoint up", "dashboard shows the new panel"} {
+		if blocked[i].Criterion != want || blocked[i].BlockedBy != "no verifier could run" {
+			t.Fatalf("unchecked[%d] = %+v", i, blocked[i])
+		}
+	}
+	if u := recordedUnavailableVerifiers(rec.Text); len(u) != 3 || u[0].Backend != "pi" || u[1].Backend != "claude" || u[2].Backend != "agy" {
+		t.Fatalf("unavailable verifiers: %+v", u)
+	}
+	// A partial attestation is refused: there is no pass to lean on.
+	if err := attestedClose(cfg, f.env(), noEnv, f.task.ID, "", "coordinator", attestJSON(t, goodAttestation...), io.Discard); !errors.Is(err, errAttestRefused) || !strings.Contains(err.Error(), `leaves out "run green"`) {
+		t.Fatalf("partial attestation: %v", err)
+	}
+	full := append([]attestedCriterion{{Criterion: "run green", Evidence: "run 123 succeeded", Source: "gh run view 123"}}, goodAttestation...)
+	if err := attestedClose(cfg, f.env(), noEnv, f.task.ID, "", "coordinator", attestJSON(t, full...), io.Discard); err != nil || f.closed == "" {
+		t.Fatalf("full attestation: %v closed=%q", err, f.closed)
+	}
+	if !strings.Contains(f.notes[1], "no verifier could run") || !strings.Contains(f.notes[1], "agy could not run (verifier agy: signal: killed)") {
+		t.Fatalf("attestation note does not say no verifier ran:\n%s", f.notes[1])
+	}
+}
+
+// A hand-off that included a verifier that could not run does not hold the
+// chain forever. Inside the retry window a repeat close runs nothing; after
+// it, the chain runs again and a real verdict wins. The attestation stays
+// available the whole time.
+func TestHandoffGuardExpiresWhenAVerifierCouldNotRun(t *testing.T) {
+	cfg := coordinatorModeConfig()
+	cfg.Verifier.Backend = "pi"
+	cfg.Verifier.Fallback = []string{"claude"}
+	f := &fakeClose{task: noPRTask(), outs: []string{blockedOut}, fallback: map[string]fakeVerifierRun{
+		"claude": {err: errors.New("verifier claude: exit status 1: spend limit reached")},
+	}}
+	env := f.env()
+	clock := mutableClock(&env)
+	if err := closeTask(cfg, env, f.task.ID, "shipped", "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) {
+		t.Fatal(err)
+	}
+	// Inside the window: nothing runs, nothing is written twice.
+	*clock = clock.Add(verifyInfraRetryAfter - time.Minute)
+	var out strings.Builder
+	if err := closeTask(cfg, env, f.task.ID, "shipped", "worker", &out); !errors.Is(err, errVerifyUnverifiable) || len(f.prompts) != 1 || len(f.events) != 1 {
+		t.Fatalf("repeat inside the window: err=%v prompts=%d events=%d", err, len(f.prompts), len(f.events))
+	}
+	if !strings.Contains(out.String(), "a close more than 1h0m0s after that run tries the chain again") {
+		t.Fatalf("repeat output does not say what unblocks it: %s", out.String())
+	}
+	// The provider is back. A close after the window gets a real verdict, and
+	// the pass closes the task without any attestation.
+	*clock = clock.Add(2 * time.Minute)
+	f.outs = []string{blockedOut}
+	f.fallback["claude"] = fakeVerifierRun{out: passOut}
+	if err := closeTask(cfg, env, f.task.ID, "shipped", "worker", io.Discard); err != nil || f.closed != "shipped" || len(f.prompts) != 2 {
+		t.Fatalf("close after the provider returned: err=%v closed=%q prompts=%d", err, f.closed, len(f.prompts))
+	}
+	if last := f.journal[len(f.journal)-1]; last.Kind != journalVerify || !last.Pass {
+		t.Fatalf("journal: %+v", f.journal)
+	}
+
+	// A run in which every installed verifier answered keeps its guard: there
+	// is nothing an hour could change.
+	g := &fakeClose{task: noPRTask(), outs: []string{blockedOut}, fallback: map[string]fakeVerifierRun{"claude": {out: blockedOut}}}
+	genv := g.env()
+	gclock := mutableClock(&genv)
+	if err := closeTask(cfg, genv, g.task.ID, "shipped", "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) {
+		t.Fatal(err)
+	}
+	*gclock = gclock.Add(24 * time.Hour)
+	if err := closeTask(cfg, genv, g.task.ID, "shipped", "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) || len(g.prompts) != 1 {
+		t.Fatalf("a clean unverifiable run was retried: err=%v prompts=%d", err, len(g.prompts))
+	}
+	// And its hand-off is still answerable a day later.
+	data := attestJSON(t, attestedCriterion{Criterion: "run green", Evidence: "run 123 succeeded", Source: "gh run view 123"})
+	if err := attestedClose(cfg, genv, noEnv, g.task.ID, "", "coordinator", data, io.Discard); err != nil || g.closed == "" {
+		t.Fatalf("attestation a day later: %v closed=%q", err, g.closed)
 	}
 }
 
@@ -331,11 +521,11 @@ func TestAttestedCloseRefusals(t *testing.T) {
 		"missing criterion": {prepare: withAttestation(goodAttestation[0]), want: `leaves out "dashboard shows the new panel"`},
 		"extra criterion": {
 			prepare: withAttestation(append(slices.Clone(goodAttestation), attestedCriterion{Criterion: "run green", Evidence: "x", Source: "y"})...),
-			want:    `names "run green", which the run did not report as policy-blocked`,
+			want:    `names "run green", which the run did not leave unchecked`,
 		},
 		"unknown criterion": {
 			prepare: withAttestation(goodAttestation[0], attestedCriterion{Criterion: "dashboard shows the new panel ", Evidence: "x", Source: "y"}),
-			want:    "did not report as policy-blocked",
+			want:    "did not leave unchecked",
 		},
 		"criterion twice": {
 			prepare: withAttestation(goodAttestation[0], goodAttestation[0], goodAttestation[1]),
@@ -615,5 +805,59 @@ func TestAttestedCloseOnPostgresStore(t *testing.T) {
 	}
 	if got := count("journal_entries", journalVerifyAttested); got != "1" {
 		t.Fatalf("%s verify_attested records, want 1", got)
+	}
+}
+
+// A verifier that could not run is an attempt's outcome in the machine
+// readable reports too, never the chain's.
+func TestCouldNotRunIsNotAChainOutcomeInReports(t *testing.T) {
+	cfg := coordinatorModeConfig()
+	cfg.Verifier.Backend = "pi"
+	cfg.Verifier.Fallback = []string{"claude"}
+	f := &fakeClose{task: noPRTask(), runErr: errors.New("verifier pi: exit status 1: 429 quota exhausted"), fallback: map[string]fakeVerifierRun{
+		"claude": {err: errors.New("verifier claude: exit status 1: spend limit reached")},
+	}}
+	var out strings.Builder
+	if err := verifierDryRun(cfg, f.env(), f.task, &out); !errors.Is(err, errVerifierDryRunNotPassed) || !strings.Contains(err.Error(), "(unverifiable)") {
+		t.Fatalf("dry run: %v", err)
+	}
+	if !strings.Contains(out.String(), "outcome unverifiable") || !strings.Contains(out.String(), "No verifier could run, so nothing was checked:") {
+		t.Fatalf("dry run output: %s", out.String())
+	}
+
+	var stdout, stderr strings.Builder
+	if err := closeCommand(cfg, f.env(), f.task.ID, "shipped", "worker", true, &stdout, &stderr); !errors.Is(err, errVerifyUnverifiable) {
+		t.Fatalf("close --json: %v", err)
+	}
+	var res closeResult
+	if err := json.Unmarshal([]byte(stdout.String()), &res); err != nil {
+		t.Fatalf("close --json output: %v\n%s", err, stdout.String())
+	}
+	v := res.Verifier
+	if v == nil || v.Outcome != verifierUnverifiable || v.EscalatedTo != "coordinator" || v.Backend != "" || len(v.Attempts) != 2 ||
+		v.Attempts[0].Outcome != verifierInfra || v.Attempts[1].Outcome != verifierInfra ||
+		!strings.Contains(v.Detail, "No verifier could run") {
+		t.Fatalf("close --json verifier: %+v", v)
+	}
+}
+
+// A task an earlier unverified close parked at needs_me comes back with the
+// hand-off, so the attestation that hand-off asks for is not refused by the
+// status it was left in.
+func TestHandoffBringsAParkedTaskBack(t *testing.T) {
+	for _, status := range []string{StatusNeedsMe, StatusBlocked} {
+		cfg := coordinatorModeConfig()
+		f := &fakeClose{task: attestTask(), runErr: errors.New("verifier claude: exit status 1: spend limit reached")}
+		f.task.Status = status
+		if err := closeTask(cfg, f.env(), f.task.ID, "shipped", "coordinator", io.Discard); !errors.Is(err, errVerifyUnverifiable) {
+			t.Fatalf("%s: %v", status, err)
+		}
+		if f.task.Status != StatusInProgress {
+			t.Fatalf("%s: the hand-off left the task %q", status, f.task.Status)
+		}
+		full := append([]attestedCriterion{{Criterion: "run green", Evidence: "run 123 succeeded", Source: "gh run view 123"}}, goodAttestation...)
+		if err := attestedClose(cfg, f.env(), noEnv, f.task.ID, "", "coordinator", attestJSON(t, full...), io.Discard); err != nil || f.closed == "" {
+			t.Fatalf("%s: attestation after the hand-off: %v closed=%q", status, err, f.closed)
+		}
 	}
 }

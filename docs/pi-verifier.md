@@ -85,11 +85,12 @@ Only `--model` changes between attempts: same backend, tools, flags, prompt
 and policy, within pi only, at most one attempt per family per run. An attempt
 advances to the next family **only** on an infrastructure failure: quota or
 rate-limit errors, the provider being unavailable, transport errors
-(connection or DNS failures), timeouts, and a model that pi reports as not
-found at startup. It **never** advances on a verdict: pass, fail, and
-`policy_blocked` outcomes are final for the run, and malformed or
-out-of-boundary output keeps its existing failed-round behavior. Authentication
-failures also do not fall back; fix the sign-in and retry the close. A family
+(connection or DNS failures), timeouts, a broken or expired sign-in, and a
+model that pi reports as not found at startup. Each family signs in somewhere
+else, so a dead sign-in is that provider's problem rather than the work's. It
+**never** advances on a verdict: pass, fail, and `policy_blocked` outcomes are
+final for the run, and malformed or out-of-boundary output keeps its existing
+failed-round behavior. A family
 with no candidate in the verifier-flag listing is **skipped** (`skipped_missing`
 in the audit), not an error; if no family resolves, the run fails closed with
 an availability error and spends no round. Attempts wait with exponential
@@ -98,9 +99,10 @@ the run's existing `minutes` budget, listing and backoff included.
 Infrastructure attempts spend no `max_rounds` round: a run whose later family
 returns a fail verdict spends exactly one round, exactly like a single-model
 run, and a run where every attempted family fails on infrastructure errors
-spends none. That exhausted run fails the close with the first infrastructure
-error verbatim, so the original provider failure stays visible; it is one
-**infra** run for `[verifier] fallback` and the journal
+spends none. That exhausted run carries the first infrastructure error
+verbatim, so the original provider failure stays visible; it is one attempt
+that could not run, so a configured `[verifier] fallback` backend runs next and
+the close ends unverifiable if none can verify it
 ([Run outcomes](verifier.md#run-outcomes)). A `policy_blocked`-only verdict is
 final for the family chain but **unverifiable** for the close, so it also moves
 on to a configured `fallback` backend.

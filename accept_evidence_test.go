@@ -110,14 +110,14 @@ func TestCloseReportedPassFallsBackToALiveBackend(t *testing.T) {
 	}
 	if len(f.journal) != 1 || f.journal[0].Kind != journalVerify || !f.journal[0].Pass ||
 		!strings.Contains(f.journal[0].Text, "✓ [live] run green — gh run view 123: conclusion success") ||
-		!strings.Contains(f.journal[0].Text, "pi unverifiable (not observed (reported evidence))") {
+		!strings.Contains(f.journal[0].Text, "pi could not check the evidence (not observed (reported evidence))") {
 		t.Fatalf("journal: %+v", f.journal)
 	}
 	got := out.String()
 	for _, want := range []string{
-		"pi unverifiable (not observed (reported evidence)); running fallback verifier claude",
+		"pi could not check the evidence (not observed (reported evidence)); running fallback verifier claude",
 		"backend-ab12: verifier passed (claude):\n  ✓ [live] run green — gh run view 123: conclusion success\n",
-		"[verifier backend claude after fallback: pi unverifiable (not observed (reported evidence))]",
+		"[verifier backend claude after fallback: pi could not check the evidence (not observed (reported evidence))]",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("output lacks %q:\n%s", want, got)
@@ -232,7 +232,7 @@ func TestCloseCommandJSON(t *testing.T) {
 			t.Fatalf("criteria: %+v", v.Criteria)
 		}
 		if len(v.Attempts) != 2 || v.Attempts[0].Backend != "pi" || v.Attempts[0].Outcome != verifierUnverifiable ||
-			v.Attempts[0].Reason != "pi unverifiable (not observed (reported evidence))" || v.Attempts[1].Reason != "" {
+			v.Attempts[0].Reason != "pi could not check the evidence (not observed (reported evidence))" || v.Attempts[1].Reason != "" {
 			t.Fatalf("attempts: %+v", v.Attempts)
 		}
 		if !strings.Contains(stderr.String(), "verifier passed (claude)") || strings.Contains(stdout.String(), "verifier passed") {

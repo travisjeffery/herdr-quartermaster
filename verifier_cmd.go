@@ -91,10 +91,12 @@ func verifierDryRun(cfg Config, env closeEnv, b Task, w io.Writer) error {
 		}
 	}
 	outcome := chainOutcome(attempts)
-	last := attempts[verdictAttempt(attempts)]
-	summary := last.summary + fallbackAudit(attempts)
-	if outcome == verifierInfra {
-		summary = chainReasons(attempts)
+	summary := "no verifier could run: " + chainReasons(attempts)
+	if n := verdictAttempt(attempts); n >= 0 {
+		summary = attempts[n].summary + fallbackAudit(attempts)
+	}
+	if outcome == verifierUnverifiable {
+		summary = couldNotCheck(attempts) + " " + summary
 	}
 	fmt.Fprintf(w, "%s: outcome %s (a close would record: %s)\n", b.ID, outcome, summary)
 	if outcome != verifierPass {

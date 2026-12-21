@@ -265,6 +265,7 @@ const (
 	piInfraTransport           = "transport"
 	piInfraTimeout             = "timeout"
 	piInfraModelNotFound       = "model_not_found"
+	piInfraAuth                = "auth"
 )
 
 // piAttemptAuditPrefix starts every audit line runPiVerifierWithFamilies
@@ -531,6 +532,10 @@ var (
 	piInfraUnavailableRE   = regexp.MustCompile(`(?i)\b(?:502|503|504|529)\b|service unavailable|bad gateway|internal server error|overloaded|provider[^\n]{0,30}?unavailable`)
 	piInfraTransportRE     = regexp.MustCompile(`(?i)connection (?:refused|reset|aborted)|econn(?:refused|reset|aborted)|\bepipe\b|enotfound|eai_again|e(?:host|net)unreach|getaddrinfo|\bdns\b|failed to fetch|fetch failed|network (?:error|unreachable)|socket hang up|broken pipe|tls handshake`)
 	piInfraTimeoutRE       = regexp.MustCompile(`(?i)timed out|timeout|\betimedout\b|deadline exceeded`)
+	// A sign-in that has expired or been revoked is this provider's problem,
+	// not the work's, and the next family signs in somewhere else entirely.
+	// Without this class one broken sign-in stopped pi's whole model chain.
+	piInfraAuthRE = regexp.MustCompile(`(?i)\b401\b|unauthorized|unauthorised|authentication (?:failed|error|required)|oauth[^\n]{0,40}?(?:failed|expired|invalid|revoked)|sign-in is no longer valid|not signed in|login required|invalid (?:api key|token|credentials)|no api key found|missing api key|credentials? (?:expired|revoked|invalid)|token (?:expired|revoked|invalid)|refresh token`)
 )
 
 // classifyPiInfraFailure reports the infrastructure class of a failed pi
@@ -562,6 +567,8 @@ func classifyPiInfraFailure(err error, ctxErr error) (string, bool) {
 		return piInfraTransport, true
 	case piInfraUnavailableRE.MatchString(text):
 		return piInfraProviderUnavailable, true
+	case piInfraAuthRE.MatchString(text):
+		return piInfraAuth, true
 	}
 	return "", false
 }

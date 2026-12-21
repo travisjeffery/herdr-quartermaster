@@ -2944,7 +2944,6 @@ var (
 	errVerifyFailed           = errors.New("verifier failed the task")
 	errVerifyCoverageRejected = errors.New("verifier candidate pass rejected at coverage/binding boundary")
 	errVerifyUnverifiable     = errors.New("verifier could not check the task")
-	errVerifyUnavailable      = errors.New("verifier unavailable")
 )
 
 // validateUniversalCandidatePass enforces universal 1:1 per-criterion coverage
@@ -3337,8 +3336,12 @@ const (
 	// was policy-blocked: the verifier could not check the work, and found
 	// nothing wrong with it.
 	verifierUnverifiable = "unverifiable"
-	// verifierInfra is no verdict at all: the verifier could not be launched,
-	// its provider failed, or it timed out.
+	// verifierInfra is no verdict at all from one backend: it could not be
+	// launched, its provider failed (quota, a spend limit, a broken sign-in,
+	// an outage), or it timed out. It is only ever one attempt's outcome,
+	// never the chain's: a backend that could not run has not checked
+	// anything, so the chain ends unverifiable and the configured
+	// on_unverifiable route settles the close.
 	verifierInfra = "infra"
 	// verifierAbsent is a fallback backend whose program is not installed
 	// where this close runs. Closes run inside worker and coordinator
@@ -3419,9 +3422,20 @@ func verifierNotInstalled(err error) bool {
 	return errors.As(err, &pe) && pe.Op == "fork/exec" && errors.Is(pe.Err, fs.ErrNotExist)
 }
 
-// verifyInfraAlert is how many infrastructure failures in a row, with no
-// verdict between them, raise a task's one verify_unavailable inbox item.
+// verifyInfraAlert is how many closes in a row in which a verifier could not
+// run, with no clean run between them, raise a task's one verify_unavailable
+// inbox item. It is a health signal for the backend, never the task's only
+// exit: every one of those closes still went to the on_unverifiable route.
 const verifyInfraAlert = 3
+
+// verifyInfraRetryAfter is how long an unverifiable run that included a
+// verifier that could not run holds off a repeat of the same chain. Quota and
+// outages come back, so that guard expires where a run in which every
+// installed verifier answered does not: re-running the second could only end
+// the same way, and re-running the first an hour later may get a real
+// verdict. An attestation is not bound by this; it answers the run on record
+// whenever the coordinator gets to it.
+const verifyInfraRetryAfter = time.Hour
 
 // verifierLink is one backend in a close's verifier chain: the primary, then
 // each [verifier] fallback.
@@ -3486,11 +3500,11 @@ type verifierAttempt struct {
 func (a verifierAttempt) reason() string {
 	switch a.outcome {
 	case verifierInfra:
-		return fmt.Sprintf("%s infra (%s)", a.backend, verifierHeadExcerpt(a.err.Error(), verifierDiagnosticLimit))
+		return fmt.Sprintf("%s could not run (%s)", a.backend, verifierHeadExcerpt(a.err.Error(), verifierDiagnosticLimit))
 	case verifierAbsent:
 		return fmt.Sprintf("%s not installed where this close ran (%s)", a.backend, verifierHeadExcerpt(a.err.Error(), verifierDiagnosticLimit))
 	}
-	return fmt.Sprintf("%s unverifiable (%s)", a.backend, verifierHeadExcerpt(strings.Join(a.res.policyBlocks(), ", "), verifierDiagnosticLimit))
+	return fmt.Sprintf("%s could not check the evidence (%s)", a.backend, verifierHeadExcerpt(strings.Join(a.res.policyBlocks(), ", "), verifierDiagnosticLimit))
 }
 
 // attempt runs l on b and classifies how it ended. A candidate pass rejected
@@ -3569,21 +3583,113 @@ func (l verifierLink) attempt(cfg Config, b Task, verifierContext string, now ti
 	return a, nil
 }
 
-// chainOutcome is how the whole chain ended. A verdict on the evidence ends
-// it. With none, one infrastructure failure anywhere makes the run infra: a
-// backend that did not run might have checked what the others could not, so
-// a later close can still settle it. It is unverifiable only when every
-// backend that is installed here ran and none could check; an absent
-// fallback changes nothing.
+// chainOutcome is how the whole chain ended, and it is either a verdict on
+// the evidence (a pass, a fail, or weak criteria) or unverifiable. A
+// backend that could not run — quota, a spend limit, a broken
+// sign-in, a missing program, a timeout, an outage — is not another outcome
+// that outranks the others. It checked nothing, exactly as a backend whose
+// policy blocked every check checked nothing, so the close goes where
+// [verifier] on_unverifiable sends a close nobody could verify. Treating it
+// as its own outcome made that route unreachable whenever a provider was out
+// of quota, which parked the task for a person who had no decision to make.
+// The retry value is kept elsewhere: verifyInfraRetryAfter lets a later close
+// run the chain again once the provider may be back.
 func chainOutcome(attempts []verifierAttempt) string {
-	last := attempts[len(attempts)-1].outcome
-	if chainEnds(last) {
-		return last
-	}
-	if slices.ContainsFunc(attempts, func(a verifierAttempt) bool { return a.outcome == verifierInfra }) {
-		return verifierInfra
+	if n := verdictAttempt(attempts); n >= 0 && chainEnds(attempts[n].outcome) {
+		return attempts[n].outcome
 	}
 	return verifierUnverifiable
+}
+
+// unavailableVerifier is one verifier that could not run on a close, and why.
+// It is recorded with the run so the hand-off, the escalation and any later
+// attestation can say plainly who did not check the work.
+type unavailableVerifier struct {
+	Backend string `json:"backend"`
+	Reason  string `json:"reason"`
+}
+
+// unavailableVerifiersTag starts the line of a verify_unverifiable record's
+// Text that holds the verifiers that could not run, as JSON. Its presence is
+// also what tells the repeat guard that this run may be worth trying again.
+const unavailableVerifiersTag = "\nverifiers_unavailable: "
+
+// unavailableVerifiers is each attempt that started and failed. A fallback
+// that is not installed here is left out: the guard context already binds the
+// run to the programs this process had, and an hour passing will not install
+// one.
+func unavailableVerifiers(attempts []verifierAttempt) []unavailableVerifier {
+	var out []unavailableVerifier
+	for _, a := range attempts {
+		if a.outcome == verifierInfra {
+			out = append(out, unavailableVerifier{Backend: a.backend, Reason: verifierHeadExcerpt(a.err.Error(), verifierDiagnosticLimit)})
+		}
+	}
+	return out
+}
+
+// withUnavailableVerifiers adds the verifiers that could not run to a run's
+// record text, on a line of their own, before any blocked_criteria line.
+func withUnavailableVerifiers(summary string, unavailable []unavailableVerifier) string {
+	if len(unavailable) == 0 {
+		return summary
+	}
+	b, _ := json.Marshal(unavailable)
+	return summary + unavailableVerifiersTag + string(b)
+}
+
+// recordedUnavailableVerifiers reads back what withUnavailableVerifiers
+// stored; nil for a run in which every installed verifier answered, and for
+// records written before the line existed.
+func recordedUnavailableVerifiers(text string) []unavailableVerifier {
+	i := strings.LastIndex(text, unavailableVerifiersTag)
+	if i < 0 {
+		return nil
+	}
+	rest := text[i+len(unavailableVerifiersTag):]
+	if j := strings.IndexByte(rest, '\n'); j >= 0 {
+		rest = rest[:j]
+	}
+	var out []unavailableVerifier
+	if err := json.Unmarshal([]byte(rest), &out); err != nil {
+		return nil
+	}
+	return out
+}
+
+// unavailableSentence names each verifier that could not run and why, for a
+// person: "claude could not run (verifier claude: exit status 1: spend
+// limit)".
+func unavailableSentence(unavailable []unavailableVerifier) string {
+	parts := make([]string, 0, len(unavailable))
+	for _, u := range unavailable {
+		parts = append(parts, fmt.Sprintf("%s could not run (%s)", u.Backend, u.Reason))
+	}
+	return strings.Join(parts, "; ")
+}
+
+// couldNotCheck says, in one plain sentence, why a close has no verdict: who
+// could not see the evidence, who could not run at all, and that nothing
+// failed. It is what a note, an inbox item and close's own output lead with,
+// so nobody has to read a verdict dump to learn what unblocks the task.
+func couldNotCheck(attempts []verifierAttempt) string {
+	unavailable := unavailableVerifiers(attempts)
+	ran := slices.ContainsFunc(attempts, func(a verifierAttempt) bool { return a.outcome == verifierUnverifiable })
+	switch {
+	case len(unavailable) == 0:
+		return "The verifier could not check these criteria (verifier policy blocked the checks; none failed on live evidence)."
+	case !ran:
+		return fmt.Sprintf("No verifier could run, so nothing was checked: %s. Nothing failed; the work has simply not been verified yet.", unavailableSentence(unavailable))
+	default:
+		return fmt.Sprintf("The verifiers that ran could not check these criteria, and the rest could not run at all: %s. None failed on live evidence.", unavailableSentence(unavailable))
+	}
+}
+
+// infraGuardExpired reports whether r is an unverifiable run that included a
+// verifier that could not run, long enough ago that trying the chain again
+// may get a real verdict.
+func infraGuardExpired(r journalRecord, now time.Time) bool {
+	return len(recordedUnavailableVerifiers(r.Text)) > 0 && !now.Before(r.At.Add(verifyInfraRetryAfter))
 }
 
 // chainEnds reports whether a run that ended with outcome is a verdict that
@@ -3603,42 +3709,56 @@ func chainReasons(attempts []verifierAttempt) string {
 }
 
 // verdictAttempt is the index of the attempt whose verdict the run records:
-// the last one that is not an absent fallback. The primary is never absent.
+// the last one that produced a verdict at all, so a backend that could not
+// run after one that answered does not hide that answer. It is -1 when no
+// verifier produced a verdict.
 func verdictAttempt(attempts []verifierAttempt) int {
-	n := len(attempts) - 1
-	for n > 0 && attempts[n].outcome == verifierAbsent {
-		n--
+	for n := len(attempts) - 1; n >= 0; n-- {
+		if attempts[n].outcome != verifierInfra && attempts[n].outcome != verifierAbsent {
+			return n
+		}
 	}
-	return n
+	return -1
 }
 
 // fallbackAudit names the backend whose verdict is recorded, why each
-// backend before it was passed over, and each fallback after it that is not
-// installed here; "" when the primary answered and nothing else was tried.
+// backend before it was passed over, and what became of each one tried after
+// it; "" when the primary answered and nothing else was tried, and when no
+// backend produced a verdict to audit.
 func fallbackAudit(attempts []verifierAttempt) string {
 	n := verdictAttempt(attempts)
+	if n < 0 {
+		return ""
+	}
 	var audit string
 	if n > 0 {
 		audit = fmt.Sprintf(" [verifier backend %s after fallback: %s]", attempts[n].backend, chainReasons(attempts[:n]))
 	}
 	if n < len(attempts)-1 {
-		audit += fmt.Sprintf(" [fallback not run: %s]", chainReasons(attempts[n+1:]))
+		later := attempts[n+1:]
+		label := "also tried after that verdict"
+		if !slices.ContainsFunc(later, func(a verifierAttempt) bool { return a.outcome != verifierAbsent }) {
+			label = "fallback not run"
+		}
+		audit += fmt.Sprintf(" [%s: %s]", label, chainReasons(later))
 	}
 	return audit
 }
 
 // unverifiableEscalated reports whether task id's latest verdict is an
-// unverifiable escalation of this same chain and prompt. Running it again
-// could only end the same way, so the task stays with the operator until the
-// chain, the criteria or the evidence pointers change.
-func unverifiableEscalated(recs []journalRecord, id, chainContext string) bool {
+// unverifiable escalation of this same chain and prompt. A run in which every
+// installed verifier answered could only end the same way, so the task stays
+// with the operator until the chain, the criteria or the evidence pointers
+// change. A run in which a verifier could not run stops holding the task
+// after verifyInfraRetryAfter, because the provider may be back by then.
+func unverifiableEscalated(recs []journalRecord, id, chainContext string, now time.Time) bool {
 	for _, r := range slices.Backward(recs) {
 		if r.Task != id {
 			continue
 		}
 		switch r.Kind {
 		case journalVerifyUnverifiable:
-			return r.VerifierContext == chainContext
+			return r.VerifierContext == chainContext && !infraGuardExpired(r, now)
 		case journalVerify, journalVerifyAttested, journalVerifyWeak:
 			return false
 		}
@@ -3650,9 +3770,11 @@ func unverifiableEscalated(recs []journalRecord, id, chainContext string) bool {
 // once a run of infrastructure failures has raised its inbox item.
 const verifyInfraAlerted = "alerted"
 
-// verifyInfraRun is how many infrastructure failures task id has journaled
-// since its last verdict of any kind, and whether that run of failures has
-// already raised its inbox item.
+// verifyInfraRun is how many closes task id has journaled in which a verifier
+// could not run, since its last clean run, and whether that run of failures
+// has already raised its inbox item. An unverifiable close that included a
+// verifier that could not run is one of those failures, not a clean run, so
+// it does not reset the count.
 func verifyInfraRun(recs []journalRecord, id string) (n int, alerted bool) {
 	for _, r := range recs {
 		if r.Task != id {
@@ -3665,7 +3787,11 @@ func verifyInfraRun(recs []journalRecord, id string) (n int, alerted bool) {
 			} else {
 				n++
 			}
-		case journalVerify, journalVerifyUnverifiable, journalVerifyWeak:
+		case journalVerifyUnverifiable:
+			if len(recordedUnavailableVerifiers(r.Text)) == 0 {
+				n, alerted = 0, false
+			}
+		case journalVerify, journalVerifyWeak:
 			n, alerted = 0, false
 		}
 	}
@@ -3749,6 +3875,47 @@ func runVerifierChain(cfg Config, b Task, chain []verifierLink, absent []string,
 	return attempts, nil
 }
 
+// recordUnavailableVerifiers journals a close in which a verifier could not
+// run, under a kind of its own so it is never a failed round, and raises the
+// one verify_unavailable inbox item of a run of such closes. It changes
+// nothing about the task: the caller still sends the close to the
+// on_unverifiable route, because a backend that is out of quota is a reason
+// to fix the backend, not a reason to park the work.
+func recordUnavailableVerifiers(env closeEnv, b Task, attempts []verifierAttempt, recs []journalRecord, route string, now time.Time, w io.Writer) {
+	unavailable := unavailableVerifiers(attempts)
+	if len(unavailable) == 0 {
+		return
+	}
+	reasons := chainReasons(attempts)
+	if err := env.record(journalRecord{At: now, Kind: journalVerifyInfra, Task: b.ID, Class: -1, Action: "close", Text: reasons}); err != nil {
+		fmt.Fprintf(w, "journal %s: %v\n", b.ID, err)
+		return
+	}
+	if env.event == nil {
+		return
+	}
+	// Counted from the journal as it now reads: a run takes minutes, and
+	// another close of this task may have failed meanwhile. The marker keeps a
+	// run of failures to one inbox item, and is written only once the item is,
+	// so a failed write is retried by the next failure.
+	if latest, err := env.journal(time.Time{}); err == nil {
+		recs = latest
+	} else {
+		recs = append(slices.Clone(recs), journalRecord{At: now, Kind: journalVerifyInfra, Task: b.ID, Action: "close"})
+	}
+	n, alerted := verifyInfraRun(recs, b.ID)
+	if n < verifyInfraAlert || alerted {
+		return
+	}
+	alert := fmt.Sprintf("%s: a close verifier could not run on this task %d times in a row, so every close that needs it is landing on %s instead. The task itself is not stuck and no round was spent, but the backend needs fixing ([verifier] in config.toml: quota, a spend limit, a sign-in, or a missing fallback). Last failure: %s",
+		b.ID, n, route, verifierHeadExcerpt(unavailableSentence(unavailable), verifierDiagnosticLimit))
+	if err := env.event(Event{Task: b.ID, Kind: EventVerifierDown, Summary: alert, At: now}); err != nil {
+		fmt.Fprintf(w, "inbox %s: %v\n", b.ID, err)
+	} else if err := env.record(journalRecord{At: now, Kind: journalVerifyInfra, Task: b.ID, Class: -1, Action: verifyInfraAlerted, Text: fmt.Sprintf("raised %s after %d failures", EventVerifierDown, n)}); err != nil {
+		fmt.Fprintf(w, "journal %s: %v\n", b.ID, err)
+	}
+}
+
 // verify runs the verifier on an in-scope task unless a fresh pass is on
 // record, and records how the run ended. It returns nil only on a pass.
 func verify(cfg Config, env closeEnv, b Task, reason, why string, note func(string), w io.Writer) error {
@@ -3794,13 +3961,13 @@ func verify(cfg Config, env closeEnv, b Task, reason, why string, note func(stri
 	// close runs the chain again, so a task is never refused by an
 	// escalation nobody is holding.
 	absent := absentFallbacks(env, chain)
-	if b.Status == StatusNeedsMe && unverifiableEscalated(recs, b.ID, verifierGuardContext(chainContext, absent)) {
-		fmt.Fprintf(w, "%s: the verifier already reported it cannot check this task, and it is with %s; it was not run again. %s closes it with %s.\n", b.ID, op, op, closeCmd)
+	if b.Status == StatusNeedsMe && unverifiableEscalated(recs, b.ID, verifierGuardContext(chainContext, absent), now) {
+		fmt.Fprintf(w, "%s: an earlier close could not get this task verified, and it is with %s; the verifier was not run again. %s closes it with %s. If a verifier could not run last time, a close more than %s after that run tries the chain again.\n", b.ID, op, op, closeCmd, verifyInfraRetryAfter)
 		env.reportVerification(&closeVerification{Outcome: "refused", EscalatedTo: op, Detail: "an earlier run could not check this task; it was not run again"})
 		return errVerifyUnverifiable
 	}
-	if handoffPending(cfg, recs, b.ID, verifierGuardContext(chainContext, absent)) {
-		fmt.Fprintf(w, "%s: the verifier already reported it cannot check this task, and it is with the coordinator, which checks the blocked criteria and closes it on attestation; it was not run again. The work did not fail: do not retry.\n", b.ID)
+	if handoffPending(cfg, recs, b.ID, verifierGuardContext(chainContext, absent), now) {
+		fmt.Fprintf(w, "%s: an earlier close could not get this task verified, and it is with the coordinator, which checks the unchecked criteria and closes it on attestation; the verifier was not run again. The work did not fail, so there is nothing to fix. If a verifier could not run last time, a close more than %s after that run tries the chain again.\n", b.ID, verifyInfraRetryAfter)
 		env.reportVerification(&closeVerification{Outcome: "refused", EscalatedTo: "coordinator", Detail: "an earlier run could not check this task; it was not run again"})
 		return errVerifyUnverifiable
 	}
@@ -3813,8 +3980,12 @@ func verify(cfg Config, env closeEnv, b Task, reason, why string, note func(stri
 		env.reportVerification(rejected)
 		return fmt.Errorf("%w: %w", errVerifyCoverageRejected, covErr)
 	}
-	last := attempts[verdictAttempt(attempts)]
-	summary := last.summary + fallbackAudit(attempts)
+	var last verifierAttempt
+	summary := "no verifier could run: " + chainReasons(attempts)
+	if n := verdictAttempt(attempts); n >= 0 {
+		last = attempts[n]
+		summary = last.summary + fallbackAudit(attempts)
+	}
 	res := last.res
 	failing := strings.Join(res.failing(), "\n")
 	outcome := chainOutcome(attempts)
@@ -3822,58 +3993,40 @@ func verify(cfg Config, env closeEnv, b Task, reason, why string, note func(stri
 	defer env.reportVerification(report)
 	writeNotObserved(w, b.ID, report.NotObserved)
 	switch outcome {
-	case verifierInfra:
-		// Journaled so it can be seen and counted, under a kind of its own so
-		// it is never a failed round. Nothing else about the task changes.
-		reasons := chainReasons(attempts)
-		recErr := env.record(journalRecord{At: now, Kind: journalVerifyInfra, Task: b.ID, Class: -1, Action: "close", Text: reasons})
-		if recErr == nil && env.event != nil {
-			// Counted from the journal as it now reads: a run takes minutes,
-			// and another close of this task may have failed meanwhile. The
-			// marker keeps a run of failures to one inbox item, and is
-			// written only once the item is, so a failed write is retried
-			// by the next failure.
-			if latest, err := env.journal(time.Time{}); err == nil {
-				recs = latest
-			} else {
-				recs = append(slices.Clone(recs), journalRecord{At: now, Kind: journalVerifyInfra, Task: b.ID, Action: "close"})
-			}
-			if n, alerted := verifyInfraRun(recs, b.ID); n >= verifyInfraAlert && !alerted {
-				alert := fmt.Sprintf("%s: the close verifier could not run %d times in a row; the task stays open and no round was spent. Fix the verifier backend ([verifier] in config.toml), or %s closes it with %s. Last failure: %s",
-					b.ID, n, op, closeCmd, verifierHeadExcerpt(reasons, verifierDiagnosticLimit))
-				if err := env.event(Event{Task: b.ID, Kind: EventVerifierDown, Summary: alert, At: now}); err != nil {
-					fmt.Fprintf(w, "inbox %s: %v\n", b.ID, err)
-				} else if err := env.record(journalRecord{At: now, Kind: journalVerifyInfra, Task: b.ID, Class: -1, Action: verifyInfraAlerted, Text: fmt.Sprintf("raised %s after %d failures", EventVerifierDown, n)}); err != nil {
-					fmt.Fprintf(w, "journal %s: %v\n", b.ID, err)
-				}
-			}
-		}
-		first := attempts[slices.IndexFunc(attempts, func(a verifierAttempt) bool { return a.outcome == verifierInfra })]
-		infraErr := fmt.Errorf("%s: %w: %w", b.ID, errVerifyUnavailable, first.err)
-		if len(attempts) > 1 {
-			infraErr = fmt.Errorf("%w (verifier chain: %s)", infraErr, reasons)
-		}
-		report.Detail = reasons
-		return errors.Join(infraErr, recErr)
 	case verifierUnverifiable:
+		// Nobody verified this close, for whatever mix of reasons: the
+		// verifiers that ran could not see the evidence, the rest could not
+		// run, or no verifier ran at all. All of it goes to the one route the
+		// configuration chose, and a backend that could not run is journaled
+		// on the way so its health stays visible.
+		route := op
 		if cfg.Verifier.handsUnverifiableToCoordinator() {
-			if blocked, ok := attestableBlocked(res, acceptanceCriteria(b.Description)); ok {
-				report.EscalatedTo = "coordinator"
-				return handUnverifiableToCoordinator(cfg, env, b, attempts, summary, reason, blocked, note, now, w)
-			}
+			route = "the coordinator"
+		}
+		recordUnavailableVerifiers(env, b, attempts, recs, route, now, w)
+		whyNot := couldNotCheck(attempts)
+		report.Detail = whyNot
+		unchecked := uncheckedCriteria(attempts, b)
+		if cfg.Verifier.handsUnverifiableToCoordinator() {
+			report.EscalatedTo = "coordinator"
+			return handUnverifiableToCoordinator(cfg, env, b, attempts, summary, reason, unchecked, note, now, w)
+		}
+		recommendation := fmt.Sprintf("%s checks them and closes with %s, or gives the verifier a way to reach the evidence ([verifier] fallback, or mode = \"live-readonly\" allowlists) so a later close can check them.", op, closeCmd)
+		if len(unavailableVerifiers(attempts)) > 0 {
+			recommendation = fmt.Sprintf("%s checks them and closes with %s. Nothing here needs the work fixed: a close run more than %s after this one tries the verifier again, in case the provider is back.", op, closeCmd, verifyInfraRetryAfter)
 		}
 		if err := escalateVerify(env, b.ID, note,
-			fmt.Sprintf("VERIFY: unverifiable [verifier], escalated to %s. The verifier could not check these criteria (verifier policy blocked the checks; none failed on live evidence): %s", op, summary),
-			reason,
-			fmt.Sprintf("%s checks them and closes with %s, or gives the verifier a way to reach the evidence ([verifier] fallback, or mode = \"live-readonly\" allowlists) so a later close can check them.", op, closeCmd),
-			fmt.Sprintf("close %s on criteria the verifier could not check", b.ID)); err != nil {
+			fmt.Sprintf("VERIFY: unverifiable [verifier], escalated to %s. %s\nUnchecked criteria:\n%s\nVerifier: %s", op, whyNot, blockedLines(unchecked), summary),
+			reason, recommendation,
+			fmt.Sprintf("close %s on criteria no verifier could check", b.ID)); err != nil {
 			return err
 		}
 		report.EscalatedTo = op
 		// Recorded after the escalation, so a task is never refused above as
 		// already escalated when it is not. The record binds to the chain so
 		// a repeated close is refused instead of running every backend again
-		// to the same end. The escalation note can itself add PR or run URLs
+		// to the same end, until a verifier that could not run is worth
+		// trying again. The escalation note can itself add PR or run URLs
 		// to the prompt, so the chain is taken from the task as it now reads.
 		if noted, err := env.show(b.ID); err == nil {
 			chainContext = chainVerifierContext(verifierChain(cfg, env, noted))
@@ -3881,10 +4034,13 @@ func verify(cfg Config, env closeEnv, b Task, reason, why string, note func(stri
 		// Bound also to the fallbacks that could not run here, so a close
 		// from a process that has one of them is not refused as a repeat.
 		guard := verifierGuardContext(chainContext, absentAttempts(attempts))
-		if err := env.record(journalRecord{At: now, Kind: journalVerifyUnverifiable, Task: b.ID, Class: -1, Action: "close", Text: summary, VerifierContext: guard}); err != nil {
+		if err := env.record(journalRecord{At: now, Kind: journalVerifyUnverifiable, Task: b.ID, Class: -1, Action: "close", Text: withUnavailableVerifiers(summary, unavailableVerifiers(attempts)), VerifierContext: guard}); err != nil {
 			return err
 		}
-		fmt.Fprintf(w, "%s: the verifier could not check these criteria. None failed on live evidence and no round was spent; fixing the work will not change this, so do not retry. The task is needs_me for %s, who closes it with %s:\n%s\n", b.ID, op, closeCmd, failing)
+		fmt.Fprintf(w, "%s: %s No round was spent and fixing the work will not change this. The task is needs_me for %s, who closes it with %s:\n%s\n", b.ID, whyNot, op, closeCmd, blockedLines(unchecked))
+		if verdictAttempt(attempts) >= 0 {
+			fmt.Fprintf(w, "Verifier: %s\n", summary)
+		}
 		return errVerifyUnverifiable
 	case verifierWeak:
 		return recordWeak(cfg, env, b, res, summary, note, now, w)

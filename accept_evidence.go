@@ -160,7 +160,9 @@ type closeAttempt struct {
 // closeVerification is what the verifier did on a close, for --json: the
 // outcome, the verdict it rests on, and every backend tried.
 type closeVerification struct {
-	// Outcome is pass, fail, weak, unverifiable or infra for a run; reused
+	// Outcome is pass, fail, weak or unverifiable for a run — a verifier
+	// that could not run is an attempt's outcome, never the chain's, and
+	// attempts says which ones; reused
 	// for a pass recorded within the hour; refused when an earlier
 	// unverifiable or weak run still holds the task; rejected when a
 	// candidate pass failed the coverage boundary; skipped when the operator
@@ -181,7 +183,7 @@ type closeVerification struct {
 	Criteria     []criterionResult `json:"criteria,omitempty"`
 	CriteriaWeak *criteriaWeakness `json:"criteria_weak,omitempty"`
 	Attempts     []closeAttempt    `json:"attempts,omitempty"`
-	Detail      string            `json:"detail,omitempty"`
+	Detail       string            `json:"detail,omitempty"`
 }
 
 // closeResult is `quartermaster close --json`.
