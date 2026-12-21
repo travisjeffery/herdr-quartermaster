@@ -846,6 +846,9 @@ type reviewLoopEnv struct {
 	// "idle", "stopped", "not running", ...), or "" when it has none or it is
 	// unknown. review status uses it to flag a pending round nobody reviews.
 	reviewerWorker func(id string) string
+	// questions is the reviewer-question flow (reviewquestion.go), nil in
+	// tests that don't exercise it.
+	questions *reviewQuestionEnv
 }
 
 func liveReviewLoopEnv(cfg Config, h Herdr) reviewLoopEnv {
@@ -893,6 +896,7 @@ func liveReviewLoopEnv(cfg Config, h Herdr) reviewLoopEnv {
 		},
 		now:            time.Now,
 		reviewerWorker: rpcWorkerPhase,
+		questions:      &reviewQuestionEnv{menv: liveMessageEnv(cfg, hh)},
 	}
 }
 
@@ -1772,6 +1776,12 @@ func recordReviewVerdict(env reviewLoopEnv, id string, in ReviewVerdictInput) (R
 	if len(later) > 0 {
 		fmt.Fprintf(&noteBuf, "\n  Later: %s", strings.Join(later, "; "))
 	}
+	// The exchange sits beside the verdict it may have shaped. A verdict
+	// influenced by a conversation nobody can see isn't one anybody should
+	// trust, so this isn't the reviewer's to leave out of its summary.
+	if messages, merr := listMessages(); merr == nil {
+		noteBuf.WriteString(reviewExchangeNote(messages, id, *r))
+	}
 	if env.note != nil {
 		_ = env.note(id, noteBuf.String())
 	}
@@ -2149,6 +2159,7 @@ func buildReviewPassPrompt(impl Task, st ReviewLoopState, round int, info review
 			}
 		}
 	}
+	s.WriteString(reviewAskPrompt(impl))
 	fmt.Fprintf(&s, "\nInspect the exact commit `%s` (full diff, tests/checks, and acceptance criteria) and record your structured verdict:\n", info.HeadSHA)
 	fmt.Fprintf(&s, "  quartermaster review verdict %s --head %s --verdict can_merge|cannot_merge --summary \"<concise verdict>\" [--finding \"file:line: concrete defect — consequence\"] [--later \"<non-blocking item>\"]\n", impl.ID, info.HeadSHA)
 	return s.String(), prior
@@ -2718,6 +2729,8 @@ const reviewUsage = `usage:
   quartermaster review request <task> [--head <40-sha>] [--pr <url>] [--reviewer <rev-task>] [--spawn] [--agent K] [--max-rounds N] [--reset] [--by WHO] [--json]
   quartermaster review verdict <task> (--file <json|-> | --verdict can_merge|cannot_merge --head <40-sha> --summary "..." [--finding "file:line: defect — consequence"]... [--later "..."]...) [--by WHO] [--no-route] [--json]
   quartermaster review status [<task>] [--json]
+  quartermaster review ask <task> "<question>" --flagging "<the finding as you'd write it>" [--default "..."] [--within 30m] [--key K] [--json]
+  quartermaster review answer <msg-id> "<the constraint, or a concession>" [--key K] [--json]
   quartermaster review outcome <task> --round N [--real 1,2] [--partial 3] [--not-real 4] [--by WHO] [--note "..."]
   quartermaster review experiment [--since 7d] [--json]`
 
@@ -2726,6 +2739,12 @@ func reviewCmd(cfg Config, env reviewLoopEnv, args []string, stdin io.Reader, ou
 		return errors.New(reviewUsage)
 	}
 	sub, rest := args[0], args[1:]
+	if sub == "ask" || sub == "answer" {
+		if env.questions == nil {
+			return fmt.Errorf("%w: reviewer questions aren't available in this environment", errReviewLoop)
+		}
+		return reviewQuestionCmd(*env.questions, args, out)
+	}
 	switch sub {
 	case "request", "start":
 		fs := flag.NewFlagSet("review request", flag.ContinueOnError)
@@ -3085,6 +3104,7 @@ func (s reviewLoopStatus) MarshalJSON() ([]byte, error) {
 }
 
 func writeReviewLoopStatusText(w io.Writer, st ReviewLoopState) {
+	statusMessages, _ := listMessages()
 	fmt.Fprintf(w, "task:     %s\n", st.Task)
 	fmt.Fprintf(w, "state:    %s\n", orDash(st.State))
 	fmt.Fprintf(w, "rounds:   %s\n", formatReviewRound(st.CurrentRound, st.MaxRounds))
@@ -3137,6 +3157,9 @@ func writeReviewLoopStatusText(w io.Writer, st ReviewLoopState) {
 		}
 		for i, f := range r.Findings {
 			fmt.Fprintf(w, "    %d. %s\n", i+1, f.String())
+		}
+		if note := reviewExchangeNote(statusMessages, st.Task, r); note != "" {
+			fmt.Fprintln(w, "  "+strings.TrimSpace(note))
 		}
 	}
 }

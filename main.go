@@ -66,7 +66,7 @@ Usage:
   quartermaster shift show <task> [--json]             inspect the latest handoff artifact recorded for a task
   quartermaster roles [--json]                         list built-in and configured [roles.<name>] presets
   quartermaster review request|verdict|status ...      bounded implementer-reviewer ping-pong loop (head-SHA dedup, round cap)
-  quartermaster review outcome|experiment ...          grade a round's findings; compare persistent and fresh reviewers
+  quartermaster review outcome|experiment|ask ...      grade findings, compare reviewers, ask one question a round
   quartermaster rollout chain|status ...               attach or inspect dependent role:rollout tasks for target environments
   quartermaster rpc status|output|events <task>        inspect a native worker (no Herdr needed); status is plain
                                                        words, --json has the supervisor record

@@ -135,6 +135,21 @@ type coordinationMetrics struct {
 	// tasks that had one.
 	ReviewRounds       int      `json:"review_rounds"`
 	ReviewRoundsByTask deskDist `json:"review_rounds_by_task"`
+	// Reviewer questions (reviewquestion.go), as a cohort, and the same
+	// rounds-a-task figure split by whether a reviewer asked in the window.
+	// The split is descriptive and nothing more: a reviewer asks when
+	// something looks deliberate, which already says the diff was harder to
+	// read, so the two groups weren't the same work to begin with. Reading
+	// the difference as the flow's effect would be the easiest mistake
+	// available here, and the rendered line says so.
+	ReviewQuestionsAsked     int      `json:"review_questions_asked"`
+	ReviewQuestionsAnswered  int      `json:"review_questions_answered"`
+	ReviewQuestionsDefaulted int      `json:"review_questions_defaulted"`
+	ReviewQuestionsLate      int      `json:"review_questions_answered_late"`
+	ReviewQuestionsOpen      int      `json:"review_questions_still_open"`
+	ReviewAnswerMinutes      deskDist `json:"review_question_time_to_answer_minutes"`
+	ReviewRoundsAsked        deskDist `json:"review_rounds_by_task_reviewer_asked"`
+	ReviewRoundsNotAsked     deskDist `json:"review_rounds_by_task_reviewer_did_not_ask"`
 	// Closures in the window, and the ones whose reason says the work
 	// duplicated or was superseded by another task. Nothing records a
 	// closure kind, so the second figure is derived from the reason's
@@ -176,7 +191,8 @@ func computeCoordinationMetrics(r coordinationRecords, sessions *tokenSessionRec
 	}
 	in := func(t time.Time) bool { return !t.IsZero() && !t.Before(since) && !t.After(now) }
 	states := map[string]int{}
-	var answerMinutes, negotiationRounds, claimMinutes, pickupHours []float64
+	var answerMinutes, negotiationRounds, claimMinutes, pickupHours, reviewAnswerMinutes []float64
+	askedLoops := map[string]bool{}
 	for _, m := range r.Messages {
 		worker := m.Kind == messageKindWorkerTell || (m.From != nil && m.From.Kind == qmpKindWorker)
 		switch {
@@ -284,6 +300,26 @@ func computeCoordinationMetrics(r coordinationRecords, sessions *tokenSessionRec
 					out.HandoffsOpen++
 				}
 			}
+		case m.Kind == messageKindReviewerQuestion:
+			if in(m.CreatedAt) {
+				out.ReviewQuestionsAsked++
+				askedLoops[m.To.Task] = true
+				switch m.State {
+				case messageAnswered:
+					out.ReviewQuestionsAnswered++
+					if m.AnsweredAt != nil {
+						reviewAnswerMinutes = append(reviewAnswerMinutes, m.AnsweredAt.Sub(m.CreatedAt).Minutes())
+					}
+				case messageDefaulted:
+					out.ReviewQuestionsDefaulted++
+					if m.LateAnswerID != "" {
+						out.ReviewQuestionsLate++
+					}
+				default:
+					out.ReviewQuestionsOpen++
+				}
+			}
+		case m.Kind == messageKindReviewerDelivery || m.Kind == messageKindReviewerAnswer || m.Kind == messageKindReviewerDefault:
 		case m.Kind == messageKindWorkHandoffDelivery || m.Kind == messageKindWorkHandoffOutcome:
 		case m.Kind == messageKindClaimDelivery || m.Kind == messageKindClaimOutcome:
 		case m.Kind == messageKindNegotiationDelivery || m.Kind == messageKindNegotiationOutcome:
@@ -308,6 +344,7 @@ func computeCoordinationMetrics(r coordinationRecords, sessions *tokenSessionRec
 	out.NegotiationRounds = deskDistOf(negotiationRounds)
 	out.ClaimAnswerMinutes = deskDistOf(claimMinutes)
 	out.HandoffPickupHours = deskDistOf(pickupHours)
+	out.ReviewAnswerMinutes = deskDistOf(reviewAnswerMinutes)
 
 	parallel := parallelTasks(r.Tasks)
 	for _, b := range r.Tasks {
@@ -318,7 +355,7 @@ func computeCoordinationMetrics(r coordinationRecords, sessions *tokenSessionRec
 			}
 		}
 	}
-	var byTask []float64
+	var byTask, asked, notAsked []float64
 	for _, loop := range r.Reviews {
 		n := 0
 		for _, round := range loop.Rounds {
@@ -329,9 +366,16 @@ func computeCoordinationMetrics(r coordinationRecords, sessions *tokenSessionRec
 		if n > 0 {
 			out.ReviewRounds += n
 			byTask = append(byTask, float64(n))
+			if askedLoops[loop.Task] {
+				asked = append(asked, float64(n))
+			} else {
+				notAsked = append(notAsked, float64(n))
+			}
 		}
 	}
 	out.ReviewRoundsByTask = deskDistOf(byTask)
+	out.ReviewRoundsAsked = deskDistOf(asked)
+	out.ReviewRoundsNotAsked = deskDistOf(notAsked)
 
 	if sessions != nil {
 		fe := &firstEditMetrics{}
@@ -466,6 +510,19 @@ func renderCoordinationMetrics(b *strings.Builder, c coordinationMetrics, since 
 			c.ReviewRoundsByTask.P50, c.ReviewRoundsByTask.P90, c.ReviewRoundsByTask.Max)
 	} else {
 		b.WriteString("  Review rounds: none requested.\n")
+	}
+	if c.ReviewQuestionsAsked > 0 {
+		fmt.Fprintf(b, "  Reviewer questions: %d asked, %d answered, %d took the reviewer's default (%d of those had a late answer afterwards), %d still open",
+			c.ReviewQuestionsAsked, c.ReviewQuestionsAnswered, c.ReviewQuestionsDefaulted, c.ReviewQuestionsLate, c.ReviewQuestionsOpen)
+		if c.ReviewAnswerMinutes.N > 0 {
+			fmt.Fprintf(b, "; time to answer p50 %.0fm, p90 %.0fm, max %.0fm", c.ReviewAnswerMinutes.P50, c.ReviewAnswerMinutes.P90, c.ReviewAnswerMinutes.Max)
+		}
+		b.WriteString(".\n")
+		if c.ReviewRoundsAsked.N > 0 {
+			fmt.Fprintf(b, "  Rounds a task where a reviewer asked: p50 %.1f, max %.0f across %d %s; where nobody asked: p50 %.1f, max %.0f across %d. Don't read that difference as the flow working or failing — a reviewer asks when something looks deliberate, which already means the diff was harder to read, so these weren't the same work to begin with. The honest comparison is rounds a task overall, fortnight either side, on similar work.\n",
+				c.ReviewRoundsAsked.P50, c.ReviewRoundsAsked.Max, c.ReviewRoundsAsked.N, plural(c.ReviewRoundsAsked.N, "task"),
+				c.ReviewRoundsNotAsked.P50, c.ReviewRoundsNotAsked.Max, c.ReviewRoundsNotAsked.N)
+		}
 	}
 	fmt.Fprintf(b, "  Closures: %d, of which %d said plainly the work duplicated or was superseded (derived from the close reason; nothing records a closure kind).\n",
 		c.Closures, c.DuplicateSuperseded)
