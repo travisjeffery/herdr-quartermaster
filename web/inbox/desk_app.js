@@ -145,12 +145,117 @@
 
   // ---- toasts ----
 
+  // One toast at a time, and never for a cleared decision. The next card
+  // taking its place and the count dropping already say the answer landed;
+  // a box repeating the server's record of it — the command it ran, the
+  // state it found, the worker it prompted — only sat over the title the
+  // operator was trying to read next, and it could not even be tapped away.
+  // That record stays on the task, where it belongs, and announceQueue
+  // covers a screen reader, which gets no such visual cue.
+  //
+  // What is left for a toast is news the page cannot show in place: an
+  // action queued or blocked, a copy, a refusal. The newest of it replaces
+  // what came before, so a burst cannot stack into a wall over the card.
+  // Errors are the exception, because an error says what did not happen:
+  // one stays until the operator dismisses it, further errors queue behind
+  // it in order, and routine news that arrives meanwhile waits its turn
+  // (only the newest) instead of silently replacing it. Every toast can be
+  // tapped or clicked away, none of them takes focus when it appears, and
+  // one the keyboard or the pointer is resting on does not time out from
+  // under it.
+  const TOAST_MS = { warn: 6000, ok: 3200, '': 3200 };
+  let toastNow = null; // the toast on screen: {message, tone, el, x, timer, hovered}
+  const toastErrors = []; // errors waiting behind the one on screen
+  let toastHeld = null; // the newest routine toast an error is holding back
+  const announceTimers = {};
+
+  // Say something to a screen reader without putting it on screen. The two
+  // regions live in the shell, because a live region inserted along with its
+  // text is not reliably announced; clearing first means the same words
+  // twice running ("Recorded. 3 decisions left." cannot repeat, but "Task
+  // ID copied." can) still count as a change.
+  function announce(message, alert = false) {
+    const el = $(alert ? 'desk-alert' : 'desk-announce');
+    if (!el || !message) return;
+    window.clearTimeout(announceTimers[el.id]);
+    el.textContent = '';
+    announceTimers[el.id] = window.setTimeout(() => { el.textContent = message; }, 40);
+  }
+
+  // What clearing a decision says, since it shows nothing: the outcome and
+  // what is still waiting, which is the part the dropping count carries
+  // visually.
+  function announceQueue(what) {
+    const left = M.buildQueue(state.snap, state.later, state.done).length;
+    announce(left ? `${what}. ${left} ${left === 1 ? 'decision' : 'decisions'} left.` : `${what}. Nothing needs you.`);
+  }
+
   function toast(message, tone = '') {
-    if (!message) return;
-    const el = h('div', { class: `toast${tone ? ` ${tone}` : ''}`, text: message });
-    appendKids($('toasts'), el);
-    while ($('toasts').children.length > 4) $('toasts').firstElementChild.remove();
-    window.setTimeout(() => el.remove(), tone === 'err' ? 9000 : tone === 'warn' ? 6000 : 3200);
+    const item = { message: text(message), tone: ['ok', 'warn', 'err'].includes(tone) ? tone : '' };
+    if (!item.message) return;
+    if (toastNow?.tone === 'err') {
+      // Nothing displaces an undismissed error. A repeat of an error
+      // already waiting is not news either.
+      if (item.tone === 'err') {
+        if (toastNow.message !== item.message && !toastErrors.some((e) => e.message === item.message)) toastErrors.push(item);
+      } else toastHeld = item;
+      return;
+    }
+    showToast(item);
+  }
+
+  // Whether the keyboard, specifically, is on a toast. A tap on the dismiss
+  // button focuses it too in some browsers, and handing that focus to the
+  // toast an error was holding back would keep the held one on screen for
+  // good, since a focused toast does not time out.
+  const toastHasKeyboard = (item) => !!item?.el.contains(document.activeElement)
+    && !!document.activeElement.matches?.(':focus-visible');
+
+  function showToast(item, keepFocus = false) {
+    // A toast the keyboard had reached hands its place to the one replacing
+    // it; otherwise appearing never moves focus.
+    const focused = keepFocus || toastHasKeyboard(toastNow);
+    window.clearTimeout(toastNow?.timer);
+    toastNow = item;
+    item.x = h('button', {
+      type: 'button', class: 'toast-x', 'aria-label': 'Dismiss', title: 'Dismiss',
+      onclick: (e) => { e.stopPropagation(); dismissToast(item); },
+    }, '×');
+    item.el = h('div', {
+      class: `toast${item.tone ? ` ${item.tone}` : ''}`,
+      // Tapping anywhere on it dismisses it, unless the operator is
+      // selecting its text to copy a refusal somewhere.
+      onclick: () => { if (!text(window.getSelection?.())) dismissToast(item); },
+      onmouseenter: () => { item.hovered = true; },
+      onmouseleave: () => { item.hovered = false; },
+    }, h('span', { class: 'toast-text', text: item.message }), item.x);
+    setKids($('toasts'), item.el);
+    announce(item.message, item.tone === 'err');
+    if (focused) item.x.focus({ preventScroll: true });
+    if (item.tone !== 'err') armToastTimer(item, TOAST_MS[item.tone]);
+  }
+
+  function armToastTimer(item, ms) {
+    item.timer = window.setTimeout(() => {
+      if (toastNow !== item) return;
+      if (item.hovered || item.el.contains(document.activeElement)) { armToastTimer(item, 1000); return; }
+      dismissToast(item);
+    }, ms);
+  }
+
+  function dismissToast(item) {
+    if (toastNow !== item) return;
+    const focused = toastHasKeyboard(item);
+    window.clearTimeout(item.timer);
+    toastNow = null;
+    setKids($('toasts'));
+    const next = toastErrors.length ? toastErrors.shift() : toastHeld;
+    if (next === toastHeld) toastHeld = null;
+    if (next) showToast(next, focused);
+    // Dismissing from the keyboard lands back on the page, not on the body.
+    // On a phone the list is behind another tab and cannot take focus, so
+    // the pane being read takes it instead.
+    else if (focused) (navList.getClientRects().length ? navList : focusEl).focus({ preventScroll: true });
   }
 
   // ---- network ----
@@ -288,7 +393,7 @@
         if (first && !state.peek) moved(first.key);
       } else {
         const fresh = queue.filter((a) => !known.has(M.actionID(a)));
-        if (fresh.length) toast(`Needs you: ${fresh[0].title || fresh[0].task}${fresh.length > 1 ? ` (+${fresh.length - 1} more)` : ''}`, 'warn');
+        if (fresh.length) toast(fresh.length === 1 ? 'A new decision needs you.' : `${fresh.length} new decisions need you.`, 'warn');
         // Nothing in view: show the new call at once rather than wait to be found.
         if (fresh.length && !state.sel && !state.peek && !state.prompt && state.lens === 'work') { refreshRows(); moved(`d:${M.actionID(fresh[0])}`); }
       }
@@ -682,7 +787,8 @@
     const res = await postJSON('/desk/ack', { ids: [action.result_id] });
     if (!res.ok) throw new Error(`Not acknowledged: ${res.body?.error || `HTTP ${res.status}`}`);
     markDone(action);
-    toast(`Acknowledged ${action.result_id}.`, 'ok');
+    // No toast: the queue advancing is the confirmation (see toasts).
+    announceQueue('Result acknowledged');
     void load(true);
   });
 
@@ -830,11 +936,15 @@
         status.textContent = 'Sending…';
         status.className = 'strip-status';
         try {
-          const message = await postDecision(form, submitter);
+          // The server's message is its record of the answer — the command
+          // it ran, the state it found — and it is already on the task.
+          // Showing it here covered the next decision, so the queue
+          // advancing is the confirmation (see toasts).
+          await postDecision(form, submitter);
           prompt.sending = false;
           if (state.prompt === prompt) closeStrip(false);
           markDone(action);
-          toast(message || 'Recorded.', 'ok');
+          announceQueue('Recorded');
           // The next decision is already selected: keep going.
           render();
           navList.focus({ preventScroll: true });

@@ -62,7 +62,9 @@
   <button type="button" data-pane="focus">Detail</button>
   <button type="button" data-pane="chat">Desk</button>
 </nav>
-<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+<div class="toasts" id="toasts"></div>
+<div class="visually-hidden" id="desk-announce" role="status" aria-live="polite"></div>
+<div class="visually-hidden" id="desk-alert" role="alert"></div>
 <dialog class="palette" id="palette" aria-label="Commands">
   <input type="text" id="palette-input" placeholder="Run a command, open a task, or ask the desk…" aria-label="Command" autocomplete="off" spellcheck="false" role="combobox" aria-expanded="true" aria-controls="palette-list">
   <div class="palette-list" id="palette-list" role="listbox"></div>
