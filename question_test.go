@@ -462,7 +462,7 @@ func TestQuestionVerbsAndTheBriefExample(t *testing.T) {
 		}
 		brief := briefForRole(cfg, b.tasks["b-1"], role, "tj/b-1", "/tmp/wt", "/repos/app", "", "", "")
 		for _, want := range []string{"quartermaster question ask <id>", "--default",
-			"then keep working", "the answer or default interrupts you"} {
+			"Keep working", "the outcome interrupts you"} {
 			if !strings.Contains(brief, want) {
 				t.Fatalf("%s brief missing %q", kind, want)
 			}
