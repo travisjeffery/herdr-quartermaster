@@ -552,6 +552,10 @@ type WorkerMessage struct {
 	Reason          string                `json:"reason,omitempty"`
 	CanceledBy      *Actor                `json:"canceled_by,omitempty"`
 	Attempt         *WorkerMessageAttempt `json:"attempt,omitempty"`
+	Broadcasts      []string              `json:"broadcasts,omitempty"`
+	LateBroadcasts  []string              `json:"late_broadcasts,omitempty"`
+	Supersedes      []string              `json:"supersedes,omitempty"`
+	SupersededBy    string                `json:"superseded_by,omitempty"`
 }
 
 type WorkerMessageEvent struct {

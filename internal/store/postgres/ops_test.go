@@ -444,10 +444,11 @@ func opxTestOpsStoreAllOperationalDomains(t *testing.T, e *opxEnv) {
 	if err := o.SaveMessage(ctx, store.WorkerMessage{ID: "msg-1", To: store.WorkerMessageTo{Task: "task-1"}, Urgency: "next_turn", Text: "hi", State: "queued", CreatedAt: now}); err != nil {
 		t.Fatalf("SaveMessage: %v", err)
 	}
-	if err := o.SaveMessage(ctx, store.WorkerMessage{ID: "msg-2", To: store.WorkerMessageTo{Task: "unknown-task"}, Text: "later", State: "queued", CreatedAt: now.Add(time.Second)}); err != nil {
+	if err := o.SaveMessage(ctx, store.WorkerMessage{ID: "msg-2", To: store.WorkerMessageTo{Task: "unknown-task"}, Text: "later", State: "queued", CreatedAt: now.Add(time.Second), Kind: "broadcast_delivery", Broadcasts: []string{"msg-a", "msg-b"}, LateBroadcasts: []string{"msg-b"}, Supersedes: []string{"msg-old"}}); err != nil {
 		t.Fatalf("SaveMessage unknown task: %v", err)
 	}
-	if m, ok, err := o.GetMessage(ctx, "msg-2"); err != nil || !ok || m.To.Task != "unknown-task" || m.V != store.ProtocolVersion {
+	if m, ok, err := o.GetMessage(ctx, "msg-2"); err != nil || !ok || m.To.Task != "unknown-task" || m.V != store.ProtocolVersion ||
+		m.Kind != "broadcast_delivery" || len(m.Broadcasts) != 2 || len(m.LateBroadcasts) != 1 || len(m.Supersedes) != 1 {
 		t.Fatalf("GetMessage: %+v ok=%v err=%v", m, ok, err)
 	}
 	if ms, err := o.ListMessages(ctx); err != nil || len(ms) != 2 || ms[0].ID != "msg-2" {
