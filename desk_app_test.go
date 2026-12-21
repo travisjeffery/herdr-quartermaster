@@ -93,3 +93,41 @@ func TestDeskComposerSurvivesHiddenPaneAndKeyboard(t *testing.T) {
 		t.Error("desk_app.js does not publish the visual viewport")
 	}
 }
+
+// A toast has to be reachable and bounded. The old container ignored taps
+// entirely and shrink-wrapped its contents, so a long message came out
+// narrow and tall, sat over the next decision, and could not be dismissed;
+// the manager's behaviour over time is covered in desk_app_test.mjs.
+func TestDeskToastsAreDismissibleAndBounded(t *testing.T) {
+	for _, want := range []string{
+		// The container carries the width; only the toast takes taps.
+		".toasts { position: fixed; left: 50%; top: 50px;",
+		"width: min(640px, calc(100vw - 24px))",
+		".toast { pointer-events: auto;",
+		// A long error scrolls inside its own box, with the dismiss button
+		// outside that text and big enough for a thumb.
+		".toast-text {",
+		"max-height: min(320px, calc(var(--app-height, 100dvh) * .38))",
+		"overflow-y: auto; overscroll-behavior: contain;",
+		".toast-x { min-width: 40px; min-height: 40px; }",
+		".visually-hidden {",
+	} {
+		if !strings.Contains(deskAppCSS, want) {
+			t.Errorf("desk.css missing %q", want)
+		}
+	}
+	// The live regions ship in the shell: a region inserted along with its
+	// text is not reliably announced, and a cleared decision shows nothing
+	// else for a screen reader to notice.
+	for _, want := range []string{
+		`id="desk-announce" role="status" aria-live="polite"`,
+		`id="desk-alert" role="alert"`,
+	} {
+		if !strings.Contains(deskAppHTML, want) {
+			t.Errorf("desk.html missing %q", want)
+		}
+	}
+	if strings.Contains(deskAppJS, "children.length > 4") {
+		t.Error("desk_app.js stacks toasts again; one at a time is the rule")
+	}
+}

@@ -27,6 +27,8 @@ Each decision shows its question, the evidence, why it reached you, and its answ
 
 Picking an answer only highlights it. Only `Enter`, or **Confirm**, sends anything, and a passkey session then signs that exact answer. The page's snapshot carries no answer links: on confirm it asks the server for the one link that answer needs, which the server mints only after re-reading the live decision. The page then re-reads the decision through that link before posting, cannot abandon an answer once it is on its way, and never resends on an unconfirmed outcome. After an answer the next decision is selected. For a moment after the selection moves on its own (an answer advanced the queue, or a refresh removed the row), `Enter` confirms nothing, so a second press meant for the last item cannot answer the next one.
 
+Clearing a decision doesn't put a confirmation over the next one: the queue advancing and the count dropping are the confirmation, and the server's record of the answer stays on the task. Toasts are for news the page can't show in place, like an action queued or blocked, and there's only ever one of them — the newest replaces what came before. An error is the exception: it stays until you dismiss it (tap it, or its **×**), further errors queue behind it, and routine news waits its turn instead of replacing it. A decision that failed doesn't toast at all; its reason stays in the confirmation strip until you close it.
+
 | Key | Action |
 | --- | --- |
 | `Enter` | Confirm the highlighted action. |
