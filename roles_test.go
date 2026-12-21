@@ -920,7 +920,7 @@ func TestRolloutTargetLabelParsingBriefAndContext(t *testing.T) {
 	}
 	// Reviewer brief surfaces ping-pong verdict handoff and profile-governed approval without PR-authoring boilerplate.
 	revText := briefForRole(defaultConfig(), Task{ID: "rev-1", Title: "Review change"}, builtinRolePreset(roleReviewer), "", "/state/roles/rev-1", "/r", "", "", "")
-	if !strings.Contains(revText, "quartermaster review verdict") || !strings.Contains(revText, "only when the task or profile says approving is part of the job") || strings.Contains(revText, "auto-merge") {
+	if !strings.Contains(revText, "quartermaster review verdict") || !strings.Contains(revText, "only when the task or profile calls for it") || strings.Contains(revText, "auto-merge") {
 		t.Errorf("reviewerBrief missing verdict/approve command or leaked auto-merge:\n%s", revText)
 	}
 
@@ -1036,8 +1036,9 @@ func TestStreamlinedRoleGuidanceAndNoMandatoryHandoffs(t *testing.T) {
 
 	rev := briefForRole(defaultConfig(), b, builtinRolePreset(roleReviewer), "", "/state/roles/task-stream", "/r", "", "", "")
 	for _, want := range []string{
-		"avoid redundant churn over passing automated checks",
-		"respect any configured review-loop round cap",
+		"avoid churn over passing checks",
+		"respect the round cap",
+		"Ask once before flagging it",
 	} {
 		if !strings.Contains(rev, want) {
 			t.Errorf("reviewerBrief missing %q:\n%s", want, rev)
