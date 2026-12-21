@@ -14,7 +14,8 @@ import (
 // Attested close (GitHub issue 424). When no verifier backend can verify a
 // close — the ones that ran could not see the evidence, the rest could not
 // run, or none ran at all — [verifier] on_unverifiable = "coordinator" hands the close
-// to the coordinator instead of setting needs_me: the task keeps its status,
+// to the coordinator instead of setting needs_me (a parked task returns
+// to in_progress with the hand-off):
 // the run is journaled as verify_unverifiable with the blocked criteria, and
 // one verify_unverifiable inbox item asks the coordinator to check them. The
 // coordinator then closes with
@@ -165,6 +166,9 @@ func uncheckedCriteria(attempts []verifierAttempt, b Task) []blockedCriterion {
 // the blocked criteria on a line of their own.
 func withBlockedCriteria(summary string, blocked []blockedCriterion) string {
 	b, _ := json.Marshal(blocked)
+	// The summary carries verifier-written evidence, which can quote a tag
+	// of its own. Only the line written here may read back as the record's.
+	summary = strings.ReplaceAll(summary, blockedCriteriaTag, "\nblocked_criteria (quoted in the verdict): ")
 	return summary + blockedCriteriaTag + string(b)
 }
 
@@ -229,7 +233,7 @@ func attestCommand(id string) string {
 
 // handUnverifiableToCoordinator is verify's unverifiable outcome in
 // coordinator mode: a note, one inbox item and one journal record; the
-// task's status is left as it is.
+// task a previous close parked comes back to in_progress.
 func handUnverifiableToCoordinator(cfg Config, env closeEnv, b Task, attempts []verifierAttempt, summary, reason string, blocked []blockedCriterion, note func(string), now time.Time, w io.Writer) error {
 	// The reason is the worker's text; on one line it cannot start a line of
 	// its own in the note.
@@ -260,18 +264,21 @@ func handUnverifiableToCoordinator(cfg Config, env closeEnv, b Task, attempts []
 			return fmt.Errorf("%w: handing the close to the coordinator: %w", errVerifyUnverifiable, err)
 		}
 	}
-	if err := env.record(journalRecord{At: now, Kind: journalVerifyUnverifiable, Task: b.ID, Class: -1, Action: unverifiableHandoffAction, Text: withBlockedCriteria(withUnavailableVerifiers(summary, unavailableVerifiers(attempts)), blocked), VerifierContext: guard}); err != nil {
-		return err
-	}
 	// A task parked at needs_me by an earlier close that nobody could verify
 	// comes back to the coordinator with this hand-off. Leaving it there would
 	// refuse the attestation the hand-off just asked for, which is how a
 	// backlog of these stays wedged. A verified pass would have closed it from
-	// needs_me anyway, so this is not a new way around the operator.
+	// needs_me anyway, so this is not a new way around the operator. It moves
+	// before the record is written, for the same reason the inbox item does:
+	// a record whose status change failed would hold the chain on every later
+	// close while refusing the attestation it asks for.
 	if b.Status == StatusNeedsMe || b.Status == StatusBlocked {
 		if err := env.setStatus(b.ID, StatusInProgress); err != nil {
 			return err
 		}
+	}
+	if err := env.record(journalRecord{At: now, Kind: journalVerifyUnverifiable, Task: b.ID, Class: -1, Action: unverifiableHandoffAction, Text: withBlockedCriteria(withUnavailableVerifiers(summary, unavailableVerifiers(attempts)), blocked), VerifierContext: guard}); err != nil {
+		return err
 	}
 	fmt.Fprintf(w, "%s: %s No round was spent and fixing the work will not change this, so do not retry. The close is handed to the coordinator, which checks the unchecked criteria itself and closes the task:\n%s\n", b.ID, whyNot, blockedLines(blocked))
 	if verdictAttempt(attempts) >= 0 {

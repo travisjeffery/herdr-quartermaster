@@ -3631,6 +3631,11 @@ func unavailableVerifiers(attempts []verifierAttempt) []unavailableVerifier {
 // withUnavailableVerifiers adds the verifiers that could not run to a run's
 // record text, on a line of their own, before any blocked_criteria line.
 func withUnavailableVerifiers(summary string, unavailable []unavailableVerifier) string {
+	// The summary carries verifier-written evidence, which can quote a tag
+	// of its own and, on a run where every verifier answered, make the
+	// repeat guard expire and the attestation name a backend that ran.
+	// Only the line written here may read back as the record's.
+	summary = strings.ReplaceAll(summary, unavailableVerifiersTag, "\nverifiers_unavailable (quoted in the verdict): ")
 	if len(unavailable) == 0 {
 		return summary
 	}

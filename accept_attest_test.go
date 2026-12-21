@@ -861,3 +861,52 @@ func TestHandoffBringsAParkedTaskBack(t *testing.T) {
 		}
 	}
 }
+
+// The summary a hand-off record carries is verifier-written evidence, so it
+// can quote the record's own tags. Only the lines the record wrote read back:
+// a quoted unavailable line cannot expire the repeat guard or name a backend
+// that ran, and a quoted blocked line cannot replace the unchecked criteria.
+func TestVerdictEvidenceCannotForgeRecordTags(t *testing.T) {
+	summary := "✗ endpoint up — the log said" + unavailableVerifiersTag +
+		`[{"backend":"claude","reason":"spend limit"}]` + blockedCriteriaTag +
+		`[{"criterion":"nothing","blocked_by":"x"}]`
+	clean := withBlockedCriteria(withUnavailableVerifiers(summary, nil), wantBlocked)
+	if u := recordedUnavailableVerifiers(clean); len(u) != 0 {
+		t.Fatalf("quoted evidence became unavailable verifiers: %+v", u)
+	}
+	if got, ok := recordedBlockedCriteria(clean); !ok || !slices.Equal(got, wantBlocked) {
+		t.Fatalf("blocked criteria: %+v", got)
+	}
+	real := withBlockedCriteria(withUnavailableVerifiers(summary,
+		[]unavailableVerifier{{Backend: "agy", Reason: "signal: killed"}}), wantBlocked)
+	if u := recordedUnavailableVerifiers(real); len(u) != 1 || u[0].Backend != "agy" {
+		t.Fatalf("unavailable verifiers: %+v", u)
+	}
+	if got, ok := recordedBlockedCriteria(real); !ok || !slices.Equal(got, wantBlocked) {
+		t.Fatalf("blocked criteria: %+v", got)
+	}
+}
+
+// A hand-off whose status change fails writes no record. A record without the
+// move would refuse every later close as a repeat while refusing the
+// attestation it asks for, because the task is still parked.
+func TestHandoffStatusFailureLeavesNoRecord(t *testing.T) {
+	f := &fakeClose{task: attestTask(), outs: []string{blockedTwoOut, blockedTwoOut}}
+	f.task.Status = StatusNeedsMe
+	env := f.env()
+	env.setStatus = func(string, string) error { return errors.New("store unavailable") }
+	if err := closeTask(coordinatorModeConfig(), env, f.task.ID, "shipped", "coordinator", io.Discard); err == nil || !strings.Contains(err.Error(), "store unavailable") {
+		t.Fatalf("close with a failing store: %v", err)
+	}
+	if _, ok := latestVerifierRecord(f.journal, f.task.ID); ok {
+		t.Fatalf("a hand-off record survived its failed status change: %+v", f.journal)
+	}
+	// The next close runs the chain again rather than being refused as a
+	// repeat, and its hand-off is answerable.
+	if err := closeTask(coordinatorModeConfig(), f.env(), f.task.ID, "shipped", "coordinator", io.Discard); !errors.Is(err, errVerifyUnverifiable) || len(f.prompts) != 2 {
+		t.Fatalf("retry: %v prompts=%d", err, len(f.prompts))
+	}
+	if err := attestedClose(coordinatorModeConfig(), f.env(), noEnv, f.task.ID, "", "coordinator", attestJSON(t, goodAttestation...), io.Discard); err != nil || f.closed == "" {
+		t.Fatalf("attestation after the retry: %v closed=%q", err, f.closed)
+	}
+}
