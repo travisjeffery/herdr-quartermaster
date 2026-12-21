@@ -536,6 +536,7 @@ type WorkerMessage struct {
 	Key             string                `json:"key,omitempty"`
 	To              WorkerMessageTo       `json:"to"`
 	From            *Actor                `json:"from,omitempty"`
+	Kind            string                `json:"kind,omitempty"`
 	Urgency         string                `json:"urgency"`
 	NotAfter        *time.Time            `json:"not_after,omitempty"`
 	FactsValidUntil *time.Time            `json:"facts_valid_until,omitempty"`

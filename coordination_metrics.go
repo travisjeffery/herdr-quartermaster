@@ -1,0 +1,269 @@
+package main
+
+import (
+	"fmt"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+)
+
+// The coordination section of `quartermaster desk metrics`: whether
+// sideways delivery (the sibling digest and the worker verb,
+// siblingdigest.go) is being used, and the figures it would move if it
+// helped. Everything comes from records Quartermaster already keeps —
+// typed messages, tasks, review loops, and the worker session records the
+// tokens section reads — so there is no second counter to drift from the
+// thing it counts.
+//
+// What to compare, and against what, lives in docs/configuration.md. The
+// one baseline worth remembering here: when the digest was built, four of
+// 105 typed messages had ever come from a worker.
+
+type coordinationRecords struct {
+	Messages []messageRecord
+	Tasks    []Task
+	Reviews  []ReviewLoopState
+	Err      error
+}
+
+func loadCoordinationRecords(since time.Time) *coordinationRecords {
+	recs := &coordinationRecords{}
+	fail := func(what string, err error) *coordinationRecords {
+		recs.Err = fmt.Errorf("%s: %w", what, err)
+		return recs
+	}
+	var err error
+	if recs.Messages, err = listMessages(); err != nil {
+		return fail("messages", err)
+	}
+	open, err := Tasks{readonly: true}.NonClosed()
+	if err != nil {
+		return fail("tasks", err)
+	}
+	// Closed a lookback early, so a session that started in the window on
+	// a task since closed still finds its task.
+	closed, err := Tasks{readonly: true}.list("--status", StatusClosed,
+		"--closed-after", since.Add(-deskMetricsLookback).UTC().Format(time.RFC3339))
+	if err != nil {
+		return fail("closed tasks", err)
+	}
+	seen := map[string]bool{}
+	for _, b := range append(open, closed...) {
+		if !seen[b.ID] {
+			seen[b.ID] = true
+			recs.Tasks = append(recs.Tasks, b)
+		}
+	}
+	if recs.Reviews, err = listReviewLoops(); err != nil {
+		return fail("review loops", err)
+	}
+	return recs
+}
+
+type coordinationMetrics struct {
+	Unavailable bool   `json:"unavailable,omitempty"`
+	Error       string `json:"error,omitempty"`
+	// Messages created in the window, and digests delivered in it (a
+	// digest delivered now may have been queued before the window, so
+	// the two are counted on their own stamps).
+	WorkerMessages          int            `json:"worker_messages"`
+	WorkerMessagesDelivered int            `json:"worker_messages_delivered"`
+	DigestsQueued           int            `json:"digests_queued"`
+	DigestsDelivered        int            `json:"digests_delivered"`
+	DigestStates            map[string]int `json:"digest_states,omitempty"`
+	// FirstEdit covers fresh worker sessions on parallel tasks that
+	// started in the window; see firstEditMetrics.
+	FirstEdit *firstEditMetrics `json:"first_edit,omitempty"`
+	// Review rounds requested in the window, and rounds per task for the
+	// tasks that had one.
+	ReviewRounds       int      `json:"review_rounds"`
+	ReviewRoundsByTask deskDist `json:"review_rounds_by_task"`
+	// Closures in the window, and the ones whose reason says the work
+	// duplicated or was superseded by another task. Nothing records a
+	// closure kind, so the second figure is derived from the reason's
+	// words and only catches the closures that said so plainly.
+	Closures            int `json:"closures"`
+	DuplicateSuperseded int `json:"duplicate_or_superseded_closures_derived"`
+}
+
+// firstEditMetrics is how much a fresh worker session on a parallel task
+// spent before it changed anything. Parallel means the task has a parent,
+// a blocks/related edge, or a task depending on it — the tasks a digest
+// can reach. Sessions with calls before the read window are left out, as
+// are Codex sessions (the tokens section doesn't read them) and sessions
+// whose task can't be named. An edit is an edit/write tool call, so work
+// done through a shell command doesn't count as one.
+type firstEditMetrics struct {
+	Sessions    int      `json:"sessions"`
+	WithoutEdit int      `json:"sessions_without_edit"`
+	Tokens      deskDist `json:"tokens_to_first_edit"`
+	ToolCalls   deskDist `json:"tool_calls_to_first_edit"`
+	ModelCalls  deskDist `json:"model_calls_to_first_edit"`
+}
+
+var editToolNames = map[string]bool{
+	"edit": true, "write": true,
+	"Edit": true, "Write": true, "MultiEdit": true, "NotebookEdit": true,
+}
+
+// duplicateClosureRE catches a close reason that says plainly the work
+// was duplicated or superseded. It stays narrow on purpose: a reason
+// that merely mentions another task isn't evidence.
+var duplicateClosureRE = regexp.MustCompile(`(?i)\b(duplicate of|duplicated by|superseded by|superseded:|already (done|landed|merged|implemented|fixed) (by|in|on)|same (work|change) as|no longer needed because)\b`)
+
+func computeCoordinationMetrics(r coordinationRecords, sessions *tokenSessionRecords, since, now time.Time) *coordinationMetrics {
+	out := &coordinationMetrics{}
+	if r.Err != nil {
+		out.Unavailable, out.Error = true, r.Err.Error()
+		return out
+	}
+	in := func(t time.Time) bool { return !t.IsZero() && !t.Before(since) && !t.After(now) }
+	states := map[string]int{}
+	for _, m := range r.Messages {
+		worker := m.Kind == messageKindWorkerTell || (m.From != nil && m.From.Kind == qmpKindWorker)
+		switch {
+		case m.Kind == messageKindSiblingDigest:
+			if in(m.CreatedAt) {
+				out.DigestsQueued++
+				states[m.State]++
+			}
+			if m.DeliveredAt != nil && in(*m.DeliveredAt) {
+				out.DigestsDelivered++
+			}
+		case worker:
+			if in(m.CreatedAt) {
+				out.WorkerMessages++
+			}
+			if m.DeliveredAt != nil && in(*m.DeliveredAt) {
+				out.WorkerMessagesDelivered++
+			}
+		}
+	}
+	if len(states) > 0 {
+		out.DigestStates = states
+	}
+
+	parallel := parallelTasks(r.Tasks)
+	for _, b := range r.Tasks {
+		if b.Status == StatusClosed && in(b.ClosedAt) {
+			out.Closures++
+			if duplicateClosureRE.MatchString(b.CloseReason) {
+				out.DuplicateSuperseded++
+			}
+		}
+	}
+	var byTask []float64
+	for _, loop := range r.Reviews {
+		n := 0
+		for _, round := range loop.Rounds {
+			if in(round.RequestedAt) {
+				n++
+			}
+		}
+		if n > 0 {
+			out.ReviewRounds += n
+			byTask = append(byTask, float64(n))
+		}
+	}
+	out.ReviewRoundsByTask = deskDistOf(byTask)
+
+	if sessions != nil {
+		fe := &firstEditMetrics{}
+		var tokens, tools, models []float64
+		for _, s := range sessions.Sessions {
+			if s.Role != tokenRoleWorker || s.Truncated || !parallel[s.Label] {
+				continue
+			}
+			calls := slices.Clone(s.Calls)
+			slices.SortStableFunc(calls, func(a, b tokenCall) int { return a.At.Compare(b.At) })
+			var main []tokenCall
+			for _, c := range calls {
+				if !c.Side {
+					main = append(main, c)
+				}
+			}
+			if len(main) == 0 || !in(main[0].At) {
+				continue
+			}
+			var spent int64
+			toolN, edited := 0, false
+			for i, c := range main {
+				if c.At.After(now) {
+					break
+				}
+				spent += c.Usage.Input + c.Usage.CacheRead + c.Usage.CacheWrite + c.Usage.Output
+				for _, tool := range c.Tools {
+					toolN++
+					if editToolNames[tool] {
+						edited = true
+						break
+					}
+				}
+				if edited {
+					tokens = append(tokens, float64(spent))
+					tools = append(tools, float64(toolN))
+					models = append(models, float64(i+1))
+					break
+				}
+			}
+			if !edited {
+				fe.WithoutEdit++
+			}
+		}
+		fe.Sessions = len(tokens)
+		fe.Tokens, fe.ToolCalls, fe.ModelCalls = deskDistOf(tokens), deskDistOf(tools), deskDistOf(models)
+		out.FirstEdit = fe
+	}
+	return out
+}
+
+// parallelTasks names the tasks a digest can reach: a parent, or a
+// blocks/related edge either way. Children alone don't make a task
+// parallel, matching what the digest itself relates.
+func parallelTasks(tasks []Task) map[string]bool {
+	out := map[string]bool{}
+	for _, b := range tasks {
+		if len(b.parentIDs()) > 0 {
+			out[b.ID] = true
+		}
+		for _, d := range b.Dependencies {
+			if d.Type == "blocks" || d.Type == "related" {
+				out[b.ID], out[d.DependsOn] = true, true
+			}
+		}
+	}
+	return out
+}
+
+func renderCoordinationMetrics(b *strings.Builder, c coordinationMetrics, since string) {
+	if c.Unavailable {
+		fmt.Fprintf(b, "Coordination: unavailable (%s).\n", c.Error)
+		return
+	}
+	fmt.Fprintf(b, "Coordination since %s: %d sibling %s delivered (%d queued", since,
+		c.DigestsDelivered, plural(c.DigestsDelivered, "digest"), c.DigestsQueued)
+	if len(c.DigestStates) > 0 {
+		fmt.Fprintf(b, ": %s", fmtDeskCounts(c.DigestStates))
+	}
+	fmt.Fprintf(b, "); %d worker-sent %s (%d delivered; the baseline before the verb was four, ever).\n",
+		c.WorkerMessages, plural(c.WorkerMessages, "message"), c.WorkerMessagesDelivered)
+	if fe := c.FirstEdit; fe != nil {
+		if fe.Sessions == 0 {
+			fmt.Fprintf(b, "  First edit on parallel tasks: no fresh worker session edited (%d started and didn't).\n", fe.WithoutEdit)
+		} else {
+			fmt.Fprintf(b, "  First edit on parallel tasks: %d fresh %s, tokens p50 %s, p90 %s; tool calls p50 %.0f, p90 %.0f; model calls p50 %.0f (%d started and didn't edit; shell edits don't count).\n",
+				fe.Sessions, plural(fe.Sessions, "session"), fmtTokenCount(fe.Tokens.P50), fmtTokenCount(fe.Tokens.P90),
+				fe.ToolCalls.P50, fe.ToolCalls.P90, fe.ModelCalls.P50, fe.WithoutEdit)
+		}
+	}
+	if c.ReviewRoundsByTask.N > 0 {
+		fmt.Fprintf(b, "  Review rounds: %d across %d %s, p50 %.0f a task, p90 %.0f, max %.0f.\n",
+			c.ReviewRounds, c.ReviewRoundsByTask.N, plural(c.ReviewRoundsByTask.N, "task"),
+			c.ReviewRoundsByTask.P50, c.ReviewRoundsByTask.P90, c.ReviewRoundsByTask.Max)
+	} else {
+		b.WriteString("  Review rounds: none requested.\n")
+	}
+	fmt.Fprintf(b, "  Closures: %d, of which %d said plainly the work duplicated or was superseded (derived from the close reason; nothing records a closure kind).\n",
+		c.Closures, c.DuplicateSuperseded)
+}

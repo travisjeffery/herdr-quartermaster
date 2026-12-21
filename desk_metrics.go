@@ -114,6 +114,7 @@ func loadDeskMetrics(cfg Config, since, now time.Time) (deskMetricsDoc, error) {
 		sessions := readTokenSessions(cfg, from)
 		recs.Sessions = &sessions
 	}
+	recs.Coordination = loadCoordinationRecords(since)
 	return computeDeskMetrics(recs, since, now), nil
 }
 
@@ -129,6 +130,8 @@ type deskMetricsDoc struct {
 	Delegations deskDelegationMetrics `json:"delegations"`
 	// Tokens is left out when [desk] metrics_sessions is false.
 	Tokens *deskTokenMetrics `json:"tokens,omitempty"`
+	// Coordination is the sideways-delivery readout (coordination_metrics.go).
+	Coordination *coordinationMetrics `json:"coordination,omitempty"`
 }
 
 // deskDist summarizes a set of values: seconds, or counts.
@@ -254,6 +257,9 @@ type deskMetricsRecords struct {
 	// Sessions are the session records; nil when [desk] metrics_sessions
 	// is false, which leaves tokens out of the report.
 	Sessions *tokenSessionRecords
+	// Coordination carries the messages, tasks and review loops the
+	// coordination section reads; nil in records built before it existed.
+	Coordination *coordinationRecords
 }
 
 // deskTranscriptEvent is the timing of one desk RPC event: never its
@@ -1065,6 +1071,9 @@ func computeDeskMetrics(r deskMetricsRecords, since, now time.Time) deskMetricsD
 		tokens := computeTokenMetrics(*r.Sessions, since, now)
 		doc.Tokens = &tokens
 	}
+	if r.Coordination != nil {
+		doc.Coordination = computeCoordinationMetrics(*r.Coordination, r.Sessions, since, now)
+	}
 	return doc
 }
 
@@ -1386,6 +1395,9 @@ func renderDeskMetrics(doc deskMetricsDoc, rows int) string {
 	}
 	if doc.Tokens != nil {
 		renderTokenMetrics(&b, *doc.Tokens, since, rows)
+	}
+	if doc.Coordination != nil {
+		renderCoordinationMetrics(&b, *doc.Coordination, since)
 	}
 	return b.String()
 }

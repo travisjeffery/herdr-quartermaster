@@ -6,7 +6,7 @@
 
 Reporting (ticker and coordinator read task state, not your chat):
 - Keep the task current with `quartermaster task note`: baseline, best metric, decisions, blockers.
-{{if .UseGitHub}}- After clean finalization, open a PR and run `quartermaster task note {{.ID}} "PR: <url>"`. Merge only when the task or profile calls for it and the ticker reports it ready (never `--admin`; never arm `--auto` where the base branch requires no approving review; never bypass `gh` shims).
+{{template "siblings.md" .}}{{if .UseGitHub}}- After clean finalization, open a PR and run `quartermaster task note {{.ID}} "PR: <url>"`. Merge only when the task or profile calls for it and the ticker reports it ready (never `--admin`; never arm `--auto` where the base branch requires no approving review; never bypass `gh` shims).
 {{else}}- After clean finalization, push and record the finalized commit SHA in `quartermaster task note {{.ID}}`.
 {{end}}- On budget cap or plateau, or when carrying on would spend past the bound the task authorized: call `ask_user` (or write `QUESTION:` / `OPTIONS:`, with `CRITICAL:` and `STOP: money` for more spend, and `quartermaster task update {{.ID}} --status needs_me`; answers note `NEEDS_ME ANSWERED: ...`) and stop. Human-only commands use `RUN: <exact command>` (a recognised login may be run by a helper; on return, note `RAN: <command> → <result>` and set `in_progress`).
 {{if .UseGitHub}}- Close only after clean finalization (and PR merge if applicable) via `quartermaster close {{.ID}} --by worker --reason "<baseline -> best, constraints & clean diff verified>"` (task commands refuse closing).

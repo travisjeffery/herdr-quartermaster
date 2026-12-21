@@ -184,12 +184,17 @@ var (
 		"qm_signal_emit",
 		"qm_tell",
 	}
+	// qm_tell rides in both worker profiles: telling a related task's
+	// worker that a finding invalidates its premise mutates no repo, and
+	// an investigator is often the one who knows. toolTell scopes a
+	// worker to its parent, siblings and dependencies.
 	mcpROWorkerTools = []string{
 		"qm_ask",
 		"qm_events_poll",
 		"qm_milestone",
 		"qm_query",
 		"qm_report_friction",
+		"qm_tell",
 	}
 	mcpMutatingWorkerTools = []string{
 		"qm_ask",
@@ -201,6 +206,7 @@ var (
 		"qm_query",
 		"qm_report_friction",
 		"qm_signal_emit",
+		"qm_tell",
 	}
 )
 
@@ -3587,7 +3593,8 @@ func mapDelegationWriteError(runID string, d Delegation, err error) error {
 }
 
 // ---------------------------------------------------------------------------
-// 14. qm_tell (coordinator profile only; typed relay message via sendMessage)
+// 14. qm_tell (typed relay message via sendMessage; a worker may tell a
+// related task's worker, the coordinator may tell anyone)
 
 type mcpTellEnvelope struct {
 	V              int           `json:"v"`
@@ -3600,7 +3607,7 @@ type mcpTellEnvelope struct {
 }
 
 func (s *mcpServer) toolTell(raw json.RawMessage, keys map[string]json.RawMessage) (any, *mcpRPCError, error) {
-	if s.profile.Kind != mcpProfileKindCoordinator {
+	if s.profile.Kind != mcpProfileKindCoordinator && s.profile.Kind != mcpProfileKindWorker {
 		return nil, &mcpRPCError{Code: mcpErrInvalidParams, Message: "Unknown tool: qm_tell"}, nil
 	}
 	var in struct {
@@ -3628,6 +3635,29 @@ func (s *mcpServer) toolTell(raw json.RawMessage, keys map[string]json.RawMessag
 	task := strings.TrimSpace(in.Task)
 	if err := checkCoordTask(taskKey, task); err != nil {
 		return nil, nil, err
+	}
+	worker := s.profile.Kind == mcpProfileKindWorker
+	if worker {
+		// A worker tells its own plan, not the fleet. The relation comes
+		// from the two tasks alone (relationBetween), so this needs no
+		// fleet listing and can't be widened by anything in the text.
+		own, oerr := s.taskShow(s.profile.TaskScope)
+		target, terr := s.taskShow(task)
+		if oerr != nil || terr != nil {
+			return nil, nil, qmpErr(qmpNotFound, nil, "task not found")
+		}
+		if relationBetween(own, target) == "" {
+			s.journalScopeDenied(s.profile.TaskScope, "qm_tell", "tell to an unrelated task refused")
+			return nil, nil, qmpErr(qmpInvalidRequest, map[string]any{"field": taskKey},
+				"a worker may tell only its parent, a sibling, or a task it depends on or that depends on it; %s is none of those for %s. Note the finding on your own task with a FINDING: or INTERFACE: line, or ask the coordinator", task, s.profile.TaskScope)
+		}
+		if strings.TrimSpace(in.NotAfter) == "" {
+			// A deadline is what makes the message wait outside the agent
+			// instead of being refused by a busy pane, so a worker's tell
+			// always carries one. Truncated, so a retry under the same
+			// idempotency key resolves to the same request.
+			in.NotAfter = s.now().UTC().Add(4 * time.Hour).Truncate(15 * time.Minute).Format(time.RFC3339)
+		}
 	}
 	if _, err := qmpText("text", in.Text, messageMaxTextRunes); err != nil {
 		return nil, nil, err
@@ -3674,6 +3704,12 @@ func (s *mcpServer) toolTell(raw json.RawMessage, keys map[string]json.RawMessag
 		return nil, nil, err
 	}
 
+	by := s.coordinatorActorName()
+	kind := ""
+	if worker {
+		by, kind = qmpKindWorker, messageKindWorkerTell
+	}
+	from := s.mcpActor()
 	res, err := sendMessage(s.messageEnv, messageSendOpts{
 		Task:            task,
 		Text:            in.Text,
@@ -3681,7 +3717,9 @@ func (s *mcpServer) toolTell(raw json.RawMessage, keys map[string]json.RawMessag
 		FactsValidUntil: in.FactsValidUntil,
 		Urgency:         urgency,
 		Key:             internalKey,
-		By:              s.coordinatorActorName(),
+		By:              by,
+		Kind:            kind,
+		From:            &from,
 	})
 	if err != nil {
 		return nil, nil, mapTellWriteError(clientKey, err)
@@ -4470,7 +4508,7 @@ func buildMCPToolDefs(p mcpProfile) []mcpToolDef {
 		"qm_tell": {
 			Name:        "qm_tell",
 			Title:       "Send Message to Worker",
-			Description: "Send a typed, deadline-aware relay message to a task's worker (coordinator profile only). Supports optional scoped idempotency_key.",
+			Description: "Send a typed, deadline-aware relay message to a task's worker. A worker may tell only its parent, a sibling, or a task it depends on or that depends on it, and its message is framed as another worker's information, not an instruction; the coordinator may tell anyone. Use it when a shared file or interface is about to move, or a finding invalidates a sibling's premise: urgency interrupt steers a running turn, and a worker's message gets a four-hour deadline when not_after is omitted, so a busy recipient holds it instead of refusing it. Supports optional scoped idempotency_key.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,

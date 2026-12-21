@@ -36,8 +36,16 @@ import (
 // Repeated edits coalesce. A change has to sit still for the debounce
 // before anything is sent, so an operator saving a description in pieces
 // produces one notice, not five — with a cap, so edits that never stop
-// still produce one. A task with no live worker gets nothing and keeps no
-// state: its next worker reads the current text at dispatch anyway.
+// still produce one. A task that has never had a live worker gets nothing
+// and keeps no state: its next worker reads the current text at dispatch
+// anyway.
+//
+// The same pass carries the sideways half (siblingdigest.go): a bounded
+// digest when a parent, sibling or dependency closes, merges, or notes a
+// FINDING:/INTERFACE:. That half is why a record now outlives its worker.
+// A replacement reads its own task at dispatch, but nobody re-reads the
+// plan for it, so the related-task cursor and any undelivered digest
+// stay until the task itself leaves the board.
 
 const (
 	// invalidationDebounce is how long a change sits still before the
@@ -75,6 +83,17 @@ type invalidationRecord struct {
 	Pending      *taskFingerprint `json:"pending,omitempty"`
 	PendingSince time.Time        `json:"pending_since,omitzero"`
 	LastChange   time.Time        `json:"last_change,omitzero"`
+	// The sideways half (siblingdigest.go): what each related task had
+	// already produced, the events waiting for a digest, and the digest
+	// handed to the message queue but not yet known delivered. Related
+	// is nil only in a record written before digests existed, which
+	// baselines on first sight rather than delivering history.
+	Related           map[string]relatedCursor `json:"related,omitempty"`
+	SiblingPending    []relatedEvent           `json:"sibling_pending,omitempty"`
+	SiblingSince      time.Time                `json:"sibling_since,omitzero"`
+	SiblingLastChange time.Time                `json:"sibling_last_change,omitzero"`
+	SiblingQueued     *queuedSiblingDigest     `json:"sibling_queued,omitempty"`
+	SiblingLastDigest time.Time                `json:"sibling_last_digest,omitzero"`
 }
 
 type invalidationState struct {
@@ -93,11 +112,20 @@ type invalidationEnv struct {
 	// keeps the state, rather than treating every profile as changed.
 	loadCfg func() (Config, error)
 	show    func(string) (Task, error)
-	// send queues one notice. Key makes a retry after a crash safe, and
-	// notAfter derives from the pending record so the request a key is
-	// bound to never moves between attempts.
-	send func(task, text, key string, notAfter time.Time) error
-	logf func(format string, args ...any)
+	// send queues one notice of the given kind and returns the message
+	// id. Key makes a retry after a crash safe, and notAfter derives
+	// from the pending record so the request a key is bound to never
+	// moves between attempts.
+	send func(task, text, key, kind string, notAfter time.Time) (string, error)
+	// messageState is a queued message's state now, so a sibling digest
+	// isn't settled until the queue says it was delivered. Nil (tests
+	// with a recording sender) counts as delivered.
+	messageState func(id string) (string, error)
+	// breaker and parked gate a sibling digest; nil takes the live
+	// checks.
+	breaker func(id string) bool
+	parked  func(id string) bool
+	logf    func(format string, args ...any)
 }
 
 func init() {
@@ -106,6 +134,13 @@ func init() {
 			loadCfg: loadConfig,
 			show:    t.tasks.Show,
 			send:    invalidationSender(tickerMessageEnv(t, p)),
+			messageState: func(id string) (string, error) {
+				m, err := readMessage(id)
+				if err != nil {
+					return "", err
+				}
+				return m.State, nil
+			},
 		}
 		if t.log != nil {
 			env.logf = t.log.Printf
@@ -120,13 +155,13 @@ func init() {
 // a tripped breaker, an older extension — is held outside the agent and
 // delivered at its next rest. The steer still takes the breaker check and
 // leaves its note, as any steer does.
-func invalidationSender(menv messageEnv) func(task, text, key string, notAfter time.Time) error {
-	return func(task, text, key string, notAfter time.Time) error {
-		_, err := sendMessage(menv, messageSendOpts{
-			Task: task, Text: text, Key: key, By: "ticker",
+func invalidationSender(menv messageEnv) func(task, text, key, kind string, notAfter time.Time) (string, error) {
+	return func(task, text, key, kind string, notAfter time.Time) (string, error) {
+		res, err := sendMessage(menv, messageSendOpts{
+			Task: task, Text: text, Key: key, By: "ticker", Kind: kind,
 			Urgency: messageInterrupt, NotAfter: notAfter.UTC().Format(time.RFC3339),
 		})
-		return err
+		return res.ID, err
 	}
 }
 
@@ -143,74 +178,54 @@ func invalidationPass(env invalidationEnv, p tickPass) error {
 		return err
 	}
 	now := p.Now.UTC()
-	live := map[string]bool{}
+	ix := newSiblingIndex(p, env.show)
 	var errs []error
 	for _, th := range p.Threads {
-		if th.Agent == nil {
+		rec, seen := state.Tasks[th.Task.ID]
+		if th.Agent == nil && !seen {
+			// Never had a worker the ticker saw: its first worker reads
+			// the current task, and the plan's history isn't news.
 			continue
 		}
-		live[th.Task.ID] = true
 		// The list leaves descriptions out, and only a task with a live
-		// worker is worth a show.
+		// worker or a record worth keeping current is worth a show.
 		b, err := env.show(th.Task.ID)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", th.Task.ID, err))
 			continue
 		}
-		worker := workerIdentity(th.Agent)
-		cur := fingerprintTask(cfg, b)
-		rec, seen := state.Tasks[b.ID]
-		if !seen || rec.Worker != worker {
-			// A worker the ticker hasn't seen, or a replacement — a shift,
-			// a rotation, a fresh dispatch. It read the current text when
-			// it started, so this is its baseline, not news.
-			state.Tasks[b.ID] = invalidationRecord{Worker: worker, Known: cur}
+		if !seen {
+			rec = invalidationRecord{Worker: workerIdentity(th.Agent), Known: fingerprintTask(cfg, b), Related: baselineRelated(ix, b)}
+			state.Tasks[b.ID] = rec
 			continue
 		}
-		switch {
-		case cur == rec.Known:
-			// Edited back to what the worker knows, or nothing moved.
-			rec.Pending, rec.PendingSince, rec.LastChange = nil, time.Time{}, time.Time{}
-		case rec.Pending == nil || *rec.Pending != cur:
-			if rec.Pending == nil {
-				rec.PendingSince = now
+		if th.Agent != nil {
+			if err := ownTaskNotice(env, cfg, th, b, &rec, now); err != nil {
+				errs = append(errs, err)
 			}
-			pending := cur
-			rec.Pending, rec.LastChange = &pending, now
 		}
-		if rec.Pending != nil && !now.Before(rec.PendingSince.Add(invalidationNotAfter)) {
-			// The change waited out its whole notice window — a task
-			// needs_me for a week, say. Sending now would name a
-			// not-after already passed, which the queue refuses on every
-			// tick from here. It is a fresh change as far as delivery
-			// goes; the worker still has not heard it.
-			rec.PendingSince, rec.LastChange = now, now.Add(-invalidationDebounce)
-		}
-		if rec.Pending != nil && b.Status == StatusInProgress && invalidationDue(rec, now) {
-			// Only an in-progress task is told. A needs_me worker is waiting
-			// on an answer, and a notice shouldn't start the turn that
-			// answer is supposed to start; the pending change waits, and
-			// goes out when the task is working again.
-			changes := fingerprintChanges(rec.Known, *rec.Pending)
-			text := invalidationNotice(b.ID, changes, rec.Pending.ProfileName)
-			key := invalidationKey(b.ID, worker, rec.Known, *rec.Pending, rec.PendingSince)
-			if err := env.send(b.ID, text, key, rec.PendingSince.Add(invalidationNotAfter)); err != nil {
-				errs = append(errs, fmt.Errorf("%s: notice: %w", b.ID, err))
-			} else {
-				if env.logf != nil {
-					env.logf("invalidation: told %s's worker that %s changed", b.ID, strings.Join(changes, ", "))
-				}
-				rec.Known = *rec.Pending
-				rec.Pending, rec.PendingSince, rec.LastChange = nil, time.Time{}, time.Time{}
-			}
+		// The sideways half runs whether or not a worker is live, so an
+		// event that lands while a worker is dead is already pending
+		// when its replacement starts.
+		if err := siblingDigestPass(env, ix, th, b, &rec, now); err != nil {
+			errs = append(errs, err)
 		}
 		state.Tasks[b.ID] = rec
 	}
 	if p.AgentsComplete {
-		// No live worker, no notice and no state. A partial agent list
+		// A record lives as long as its task is on the board, worker or
+		// not; a closed task is in neither the threads nor the list, and
+		// its cursor has nobody left to tell. A partial agent list
 		// proves nothing about who is gone, so it prunes nothing.
+		onBoard := map[string]bool{}
+		for _, th := range p.Threads {
+			onBoard[th.Task.ID] = true
+		}
+		for _, b := range p.AllTasks {
+			onBoard[b.ID] = true
+		}
 		for id := range state.Tasks {
-			if !live[id] {
+			if !onBoard[id] {
 				delete(state.Tasks, id)
 			}
 		}
@@ -219,6 +234,60 @@ func invalidationPass(env invalidationEnv, p tickPass) error {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
+}
+
+// ownTaskNotice is the downward half for one task with a live worker:
+// fingerprint its task and profile, coalesce what moved, and send the
+// notice once the change has sat still long enough.
+func ownTaskNotice(env invalidationEnv, cfg Config, th Thread, b Task, rec *invalidationRecord, now time.Time) error {
+	worker := workerIdentity(th.Agent)
+	cur := fingerprintTask(cfg, b)
+	if rec.Worker != worker {
+		// A replacement — a shift, a rotation, a fresh dispatch. It read
+		// the current text when it started, so this is its baseline, not
+		// news. Only the fingerprint resets: the related-task cursor and
+		// any undelivered digest are the task's, not the old worker's.
+		rec.Worker, rec.Known = worker, cur
+		rec.Pending, rec.PendingSince, rec.LastChange = nil, time.Time{}, time.Time{}
+		return nil
+	}
+	switch {
+	case cur == rec.Known:
+		// Edited back to what the worker knows, or nothing moved.
+		rec.Pending, rec.PendingSince, rec.LastChange = nil, time.Time{}, time.Time{}
+	case rec.Pending == nil || *rec.Pending != cur:
+		if rec.Pending == nil {
+			rec.PendingSince = now
+		}
+		pending := cur
+		rec.Pending, rec.LastChange = &pending, now
+	}
+	if rec.Pending != nil && !now.Before(rec.PendingSince.Add(invalidationNotAfter)) {
+		// The change waited out its whole notice window — a task
+		// needs_me for a week, say. Sending now would name a
+		// not-after already passed, which the queue refuses on every
+		// tick from here. It is a fresh change as far as delivery
+		// goes; the worker still has not heard it.
+		rec.PendingSince, rec.LastChange = now, now.Add(-invalidationDebounce)
+	}
+	if rec.Pending != nil && b.Status == StatusInProgress && invalidationDue(*rec, now) {
+		// Only an in-progress task is told. A needs_me worker is waiting
+		// on an answer, and a notice shouldn't start the turn that
+		// answer is supposed to start; the pending change waits, and
+		// goes out when the task is working again.
+		changes := fingerprintChanges(rec.Known, *rec.Pending)
+		text := invalidationNotice(b.ID, changes, rec.Pending.ProfileName)
+		key := invalidationKey(b.ID, worker, rec.Known, *rec.Pending, rec.PendingSince)
+		if _, err := env.send(b.ID, text, key, messageKindTaskInvalidation, rec.PendingSince.Add(invalidationNotAfter)); err != nil {
+			return fmt.Errorf("%s: notice: %w", b.ID, err)
+		}
+		if env.logf != nil {
+			env.logf("invalidation: told %s's worker that %s changed", b.ID, strings.Join(changes, ", "))
+		}
+		rec.Known = *rec.Pending
+		rec.Pending, rec.PendingSince, rec.LastChange = nil, time.Time{}, time.Time{}
+	}
+	return nil
 }
 
 func invalidationDue(rec invalidationRecord, now time.Time) bool {

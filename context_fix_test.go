@@ -180,23 +180,27 @@ func TestPromptSizeBudgetsAndProtocolGuards(t *testing.T) {
 	// in words, which is longer than the dial table they replaced and is the
 	// point of the change. The desk guide grew for the settled block and
 	// memory proposals: a correction the desk doesn't know to propose dies
-	// with the turn, which is what the one line it had before allowed.
+	// with the turn, which is what the one line it had before allowed. The
+	// briefs and coordinator guide grew for sideways delivery: a brief that
+	// never names FINDING:/INTERFACE: or the tell command is why four of 105
+	// typed messages had ever come from a worker, and the guide's old plain
+	// tell queued corrections behind a twenty-one-minute turn.
 	budgets := []struct {
 		name     string
 		text     string
 		maxBytes int
 	}{
-		{"coordinatorGuide(direct)", directGuide, 12800},
-		{"coordinatorGuide(delegated)", delegatedGuide, 11350},
+		{"coordinatorGuide(direct)", directGuide, 13600},
+		{"coordinatorGuide(delegated)", delegatedGuide, 12150},
 		{"layer2Guide", l2Section, 2000},
 		{"coordinatorAppGuide", coordinatorAppGuide, 3400},
 		{"deskGuide", desk, 3750},
-		{"brief(defaultConfig(), github=true) body", strings.Replace(impGH, authorityGH, "", 1), 3500},
-		{"brief(defaultConfig(), github=false) body", strings.Replace(impNoGH, authorityNoGH, "", 1), 3200},
-		{"reviewerBrief", rev, 6300},
-		{"investigatorBrief", inv, 5600},
-		{"rolloutBrief(target=dev)", roll, 6200},
-		{"autoresearchBrief", ar, 6200},
+		{"brief(defaultConfig(), github=true) body", strings.Replace(impGH, authorityGH, "", 1), 3850},
+		{"brief(defaultConfig(), github=false) body", strings.Replace(impNoGH, authorityNoGH, "", 1), 3650},
+		{"reviewerBrief", rev, 7100},
+		{"investigatorBrief", inv, 6400},
+		{"rolloutBrief(target=dev)", roll, 7000},
+		{"autoresearchBrief", ar, 7000},
 		{"deskFirstPrompt", deskFirstPrompt, 160},
 		{"layer2FirstPrompt", layer2FirstPrompt, 160},
 		{"layer2Notice", layer2Notice, 280},
