@@ -601,6 +601,14 @@ type WorkerMessage struct {
 	Worktree   string     `json:"worktree,omitempty"`
 	PickedUpBy string     `json:"picked_up_by,omitempty"`
 	ExpiredAt  *time.Time `json:"expired_at,omitempty"`
+
+	// A reviewer's question (reviewquestion.go), on its anchor, beside Text
+	// (the question), Default, Rounds (the round) and Head: the finding the
+	// reviewer was about to write, the implementer's answer as it gave it,
+	// and which round this was, exactly enough to survive an operator reset.
+	Flagging string `json:"flagging,omitempty"`
+	Answer   string `json:"answer,omitempty"`
+	RoundKey string `json:"round_key,omitempty"`
 }
 
 type WorkerMessageEvent struct {
