@@ -418,12 +418,12 @@ func init() {
 			return err
 		}
 		if len(pos) != 2 {
-			return fmt.Errorf("usage: quartermaster tell <task> <text> [--not-after T] [--facts-valid-until T] [--urgency next_turn|interrupt] [--key K]")
+			return fmt.Errorf("usage: quartermaster tell <task> <text> [--for 4h | --not-after T] [--facts-valid-until T] [--urgency next_turn|interrupt] [--key K]")
 		}
 		if err := taskOwnershipFence(os.Getenv, "tell", pos[0]); err != nil {
 			return err
 		}
-		if o := (messageSendOpts{Task: pos[0], Text: pos[1], NotAfter: *g.notAfterFlag, FactsValidUntil: *g.factsFlag, Urgency: *g.urgencyFlag, Key: *g.keyFlag, By: *g.by}); tellMessageFlagged(o) {
+		if o := (messageSendOpts{Task: pos[0], Text: pos[1], NotAfter: *g.notAfterFlag, For: *g.forFlag, FactsValidUntil: *g.factsFlag, Urgency: *g.urgencyFlag, Key: *g.keyFlag, By: *g.by}); tellMessageFlagged(o) {
 			return tellMessageCmd(liveMessageEnv(cfg, h.on(cfg.coordSocket())), o, *g.jsonFlag, os.Stdout) // messages.go
 		}
 		msg, err := tellCmd(cfg, h.on(cfg.coordSocket()), Tasks{}.Show, pos[0], pos[1])

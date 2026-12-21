@@ -92,7 +92,7 @@ func newGenericFlags(cmd string) (*genericFlags, *flag.FlagSet) {
 	g.compactFlag = fs.Bool("compact", false, "context: compact output under 4KB")
 	g.sectionFlag = &sectionList{}
 	fs.Var(g.sectionFlag, "section", "context: sections to render: summary,profiles,inbox,threads,linear,next,ready (comma-separated, repeatable)")
-	g.forFlag = fs.Duration("for", 0, "plan approve: how long the approval lasts (default 1h)")
+	g.forFlag = fs.Duration("for", 0, "tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)")
 	g.expect = fs.String("expect", "", "answer: the hash of the prompt or needs_me question being answered")
 	g.questionFlag = fs.Bool("question", false, "answer: answer a task's structured needs_me QUESTION/OPTIONS note instead of a live pane approval prompt")
 	g.questionsFlag = fs.Bool("questions", false, "inbox: list live approval prompts and needs_me OPTIONS questions")

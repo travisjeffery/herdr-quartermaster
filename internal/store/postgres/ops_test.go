@@ -445,13 +445,13 @@ func opxTestOpsStoreAllOperationalDomains(t *testing.T, e *opxEnv) {
 		t.Fatalf("SaveMessage: %v", err)
 	}
 	if err := o.SaveMessage(ctx, store.WorkerMessage{ID: "msg-2", To: store.WorkerMessageTo{Task: "unknown-task"}, Text: "later", State: "queued", CreatedAt: now.Add(time.Second), Kind: "broadcast_delivery", Broadcasts: []string{"msg-a", "msg-b"}, LateBroadcasts: []string{"msg-b"}, Supersedes: []string{"msg-old"}, ReplyTo: "msg-q", Default: "I'll assume per request", Late: true,
-		AnswerID: "msg-a1", AnsweredAt: &now, DefaultedAt: &now, LateAnswerID: "msg-a2", LateAt: &now, Location: "ops.go", Rounds: 2, WithinSeconds: 1800, Counter: "G()", CounterReason: "redundant", Final: "F()", FinalReason: "callers", Agreement: "G()", SettledAt: &now, Resource: "file:abc", Hint: "task-2", Evidence: "dirty", Boundary: true, LeaseSeconds: 7200, LeaseID: "lease-1", KeepReason: "half-migrated"}); err != nil {
+		AnswerID: "msg-a1", AnsweredAt: &now, DefaultedAt: &now, LateAnswerID: "msg-a2", LateAt: &now, Location: "ops.go", Rounds: 2, WithinSeconds: 1800, Counter: "G()", CounterReason: "redundant", Final: "F()", FinalReason: "callers", Agreement: "G()", SettledAt: &now, Resource: "file:abc", Hint: "task-2", Evidence: "dirty", Boundary: true, LeaseSeconds: 7200, LeaseID: "lease-1", KeepReason: "half-migrated", Proven: "tests", Unproven: "cancel", Stopped: "mid-refactor", Plan: true, Branch: "tj/b-1", Head: "aaaa", Worktree: "/wt/b-1", PickedUpBy: "b-2", ExpiredAt: &now}); err != nil {
 		t.Fatalf("SaveMessage unknown task: %v", err)
 	}
 	if m, ok, err := o.GetMessage(ctx, "msg-2"); err != nil || !ok || m.To.Task != "unknown-task" || m.V != store.ProtocolVersion ||
 		m.Kind != "broadcast_delivery" || len(m.Broadcasts) != 2 || len(m.LateBroadcasts) != 1 || len(m.Supersedes) != 1 ||
 		m.ReplyTo != "msg-q" || m.Default == "" || !m.Late || m.AnswerID != "msg-a1" || m.AnsweredAt == nil ||
-		m.DefaultedAt == nil || m.LateAnswerID != "msg-a2" || m.LateAt == nil || m.Location != "ops.go" || m.Rounds != 2 || m.WithinSeconds != 1800 || m.Counter == "" || m.CounterReason == "" || m.Final == "" || m.FinalReason == "" || m.Agreement == "" || m.SettledAt == nil || m.Resource == "" || m.Hint == "" || m.Evidence == "" || !m.Boundary || m.LeaseSeconds != 7200 || m.LeaseID == "" || m.KeepReason == "" {
+		m.DefaultedAt == nil || m.LateAnswerID != "msg-a2" || m.LateAt == nil || m.Location != "ops.go" || m.Rounds != 2 || m.WithinSeconds != 1800 || m.Counter == "" || m.CounterReason == "" || m.Final == "" || m.FinalReason == "" || m.Agreement == "" || m.SettledAt == nil || m.Resource == "" || m.Hint == "" || m.Evidence == "" || !m.Boundary || m.LeaseSeconds != 7200 || m.LeaseID == "" || m.KeepReason == "" || m.Proven == "" || m.Unproven == "" || m.Stopped == "" || !m.Plan || m.Branch == "" || m.Head == "" || m.Worktree == "" || m.PickedUpBy == "" || m.ExpiredAt == nil {
 		t.Fatalf("GetMessage: %+v ok=%v err=%v", m, ok, err)
 	}
 	if ms, err := o.ListMessages(ctx); err != nil || len(ms) != 2 || ms[0].ID != "msg-2" {
