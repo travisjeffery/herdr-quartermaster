@@ -550,6 +550,13 @@ func hasNote(notes []string, prefix string) bool {
 	return slices.ContainsFunc(notes, func(n string) bool { return strings.HasPrefix(n, prefix) })
 }
 
+// mutableClock gives env a clock the test moves, for guards that expire.
+func mutableClock(env *closeEnv) *time.Time {
+	now := env.now()
+	env.now = func() time.Time { return now }
+	return &now
+}
+
 func TestClosePass(t *testing.T) {
 	f := &fakeClose{task: noPRTask(), outs: []string{passOut}}
 	if err := closeTask(defaultConfig(), f.env(), "backend-ab12", "audited", "worker", io.Discard); err != nil {
@@ -672,9 +679,11 @@ func TestCloseRefusals(t *testing.T) {
 	if err := closeTask(defaultConfig(), (&fakeClose{task: noPRTask()}).env(), "backend-ab12", " ", "worker", io.Discard); err == nil {
 		t.Fatal("want an error without a reason")
 	}
-	// A verifier that fails to run spends no round and closes nothing.
+	// A verifier that fails to run spends no round and closes nothing. The
+	// close still goes where an unverified close goes, rather than parking
+	// the task with nobody holding it.
 	f = &fakeClose{task: noPRTask(), runErr: errors.New("claude: not found")}
-	if err := closeTask(defaultConfig(), f.env(), "backend-ab12", "r", "worker", io.Discard); !errors.Is(err, errVerifyUnavailable) || f.closed != "" || f.status != "" || len(f.notes) != 0 {
+	if err := closeTask(defaultConfig(), f.env(), "backend-ab12", "r", "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) || f.closed != "" || f.status != StatusNeedsMe || !hasNote(f.notes, "VERIFY: unverifiable [verifier], escalated to human. No verifier could run") {
 		t.Fatalf("err=%v closed=%q status=%q notes=%q", err, f.closed, f.status, f.notes)
 	}
 	if fails, _ := verifyRounds(f.journal, "backend-ab12", time.Time{}); fails != 0 {
@@ -1008,31 +1017,41 @@ func TestCloseInfraIsJournaledAndAlertsOncePerEpisode(t *testing.T) {
 	cfg := defaultConfig()
 	infra := errors.New("verifier claude: exit status 1: 429 too many requests")
 	f := &fakeClose{task: noPRTask(), runErr: infra}
+	env := f.env()
+	clock := mutableClock(&env)
 	rounds := 0
 	closeInfra := func(n int) {
 		t.Helper()
-		err := closeTask(cfg, f.env(), f.task.ID, "audited", "worker", io.Discard)
-		if !errors.Is(err, errVerifyUnavailable) || !errors.Is(err, infra) || errors.Is(err, errVerifyFailed) {
+		// Each close is more than verifyInfraRetryAfter after the one before
+		// it: the guard an unverifiable run leaves expires when a verifier
+		// could not run, so the chain is tried again in case the provider is
+		// back.
+		*clock = clock.Add(verifyInfraRetryAfter + time.Minute)
+		err := closeTask(cfg, env, f.task.ID, "audited", "worker", io.Discard)
+		if !errors.Is(err, errVerifyUnverifiable) || errors.Is(err, errVerifyFailed) {
 			t.Fatalf("infra failure %d: err=%v", n, err)
 		}
-		if f.closed != "" || f.status != "" || len(f.notes) != 0 {
-			t.Fatalf("infra failure %d changed the task: closed=%q status=%q notes=%q", n, f.closed, f.status, f.notes)
+		// The close went to the operator, as any unverified close does in this
+		// configuration. Nothing closed and no round was spent.
+		if f.closed != "" || f.status != StatusNeedsMe {
+			t.Fatalf("infra failure %d: closed=%q status=%q", n, f.closed, f.status)
 		}
-		// The newest failure record; the one alert marker of a run of
-		// failures may follow it.
-		at := len(f.journal) - 1
-		if f.journal[at].Action == verifyInfraAlerted {
-			at--
-		}
-		last := f.journal[at]
-		if last.Kind != journalVerifyInfra || last.Action != "close" || last.Pass || last.Task != f.task.ID || !strings.Contains(last.Text, "claude infra (verifier claude: exit status 1: 429 too many requests)") {
-			t.Fatalf("infra failure %d not journaled: %+v", n, last)
+		last, ok := latestVerifierRecord(f.journal, f.task.ID)
+		if !ok || last.Kind != journalVerifyUnverifiable || last.Pass ||
+			len(recordedUnavailableVerifiers(last.Text)) != 1 ||
+			!strings.Contains(last.Text, "claude could not run (verifier claude: exit status 1: 429 too many requests)") {
+			t.Fatalf("infra failure %d not recorded as unverifiable: %+v", n, last)
 		}
 		if fails, fresh := verifyRounds(f.journal, f.task.ID, time.Time{}); fails != rounds || fresh {
 			t.Fatalf("infra failure %d counted as a round: fails=%d fresh=%v", n, fails, fresh)
 		}
 	}
 	closeInfra(1)
+	// Inside the retry window the same chain is not run again.
+	prompts := len(f.prompts)
+	if err := closeTask(cfg, env, f.task.ID, "audited", "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) || len(f.prompts) != prompts {
+		t.Fatalf("repeat inside the retry window ran the verifier: err=%v prompts=%d", err, len(f.prompts))
+	}
 	closeInfra(2)
 	if len(f.events) != 0 {
 		t.Fatalf("inbox event before the third failure: %+v", f.events)
@@ -1044,7 +1063,7 @@ func TestCloseInfraIsJournaledAndAlertsOncePerEpisode(t *testing.T) {
 	ev := f.events[0]
 	if ev.Kind != EventVerifierDown || string(ev.Kind) != "verify_unavailable" || ev.Task != f.task.ID ||
 		!strings.Contains(ev.Summary, "3 times in a row") || !strings.Contains(ev.Summary, "429 too many requests") ||
-		!strings.Contains(ev.Summary, "`quartermaster close backend-ab12 --by human --reason \"...\"`") {
+		!strings.Contains(ev.Summary, "The task itself is not stuck") {
 		t.Fatalf("inbox event: %+v", ev)
 	}
 	if c := defaultInboxCondition(ev); c.Kind != "task_closed" || c.Task != f.task.ID {
@@ -1052,15 +1071,18 @@ func TestCloseInfraIsJournaledAndAlertsOncePerEpisode(t *testing.T) {
 	}
 	closeInfra(4)
 	closeInfra(5)
-	// Five failures and the one marker that says the alert was raised.
-	if n, alerted := verifyInfraRun(f.journal, f.task.ID); len(f.events) != 1 || len(f.journal) != 6 || n != 5 || !alerted {
+	// Five failures, the unverifiable record of each, and the one marker that
+	// says the alert was raised.
+	if n, alerted := verifyInfraRun(f.journal, f.task.ID); len(f.events) != 1 || len(f.journal) != 11 || n != 5 || !alerted {
 		t.Fatalf("later failures in the same episode wrote more events: events=%d journal=%d run=%d alerted=%v", len(f.events), len(f.journal), n, alerted)
 	}
 
 	// A verdict ends the episode. Its round count ignores the infra records,
 	// and three more failures after it alert once more.
 	f.runErr, f.outs = nil, []string{failOut}
-	if err := closeTask(cfg, f.env(), f.task.ID, "audited", "worker", io.Discard); !errors.Is(err, errVerifyFailed) || !hasNote(f.notes, "VERIFY: fail [verifier] round 1/2:") {
+	*clock = clock.Add(verifyInfraRetryAfter + time.Minute)
+	f.task.Status = StatusInProgress
+	if err := closeTask(cfg, env, f.task.ID, "audited", "worker", io.Discard); !errors.Is(err, errVerifyFailed) || !hasNote(f.notes, "VERIFY: fail [verifier] round 1/2:") {
 		t.Fatalf("fail after infra: err=%v notes=%q", err, f.notes)
 	}
 	f.runErr, f.notes, rounds = infra, nil, 1
@@ -1078,6 +1100,7 @@ func TestCloseInfraIsJournaledAndAlertsOncePerEpisode(t *testing.T) {
 	// failure instead of being lost for the whole run of failures.
 	g := &fakeClose{task: noPRTask(), runErr: infra}
 	genv := g.env()
+	gclock := mutableClock(&genv)
 	failing := true
 	genv.event = func(e Event) error {
 		if failing {
@@ -1086,15 +1109,19 @@ func TestCloseInfraIsJournaledAndAlertsOncePerEpisode(t *testing.T) {
 		g.events = append(g.events, e)
 		return nil
 	}
-	for range 3 {
+	closeG := func() {
+		*gclock = gclock.Add(verifyInfraRetryAfter + time.Minute)
 		_ = closeTask(cfg, genv, g.task.ID, "audited", "worker", io.Discard)
+	}
+	for range 3 {
+		closeG()
 	}
 	if _, alerted := verifyInfraRun(g.journal, g.task.ID); len(g.events) != 0 || alerted {
 		t.Fatalf("a failed inbox write was marked as raised: events=%d alerted=%v", len(g.events), alerted)
 	}
 	failing = false
-	_ = closeTask(cfg, genv, g.task.ID, "audited", "worker", io.Discard)
-	_ = closeTask(cfg, genv, g.task.ID, "audited", "worker", io.Discard)
+	closeG()
+	closeG()
 	if len(g.events) != 1 || !strings.Contains(g.events[0].Summary, "4 times in a row") {
 		t.Fatalf("the alert was not retried exactly once: %+v", g.events)
 	}
@@ -1116,7 +1143,7 @@ func TestCloseInfraIsJournaledAndAlertsOncePerEpisode(t *testing.T) {
 		{Kind: journalVerifyInfra, Task: h.task.ID, Action: "close"},
 		{Kind: journalVerifyInfra, Task: h.task.ID, Action: "close"},
 	}
-	if err := closeTask(cfg, henv, h.task.ID, "audited", "worker", io.Discard); !errors.Is(err, errVerifyUnavailable) || len(h.events) != 1 {
+	if err := closeTask(cfg, henv, h.task.ID, "audited", "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) || len(h.events) != 1 {
 		t.Fatalf("overlapping closes lost the alert: err=%v events=%d", err, len(h.events))
 	}
 }
@@ -1127,8 +1154,10 @@ func TestCloseInfraJournalAndInboxOnDisk(t *testing.T) {
 	f := &fakeClose{task: noPRTask(), runErr: errors.New("verifier claude: signal: killed")}
 	env := f.env()
 	env.journal, env.record, env.event = readJournal, appendJournal, writeEvent
+	clock := mutableClock(&env)
 	for range 4 {
-		if err := closeTask(defaultConfig(), env, f.task.ID, "audited", "worker", io.Discard); !errors.Is(err, errVerifyUnavailable) {
+		*clock = clock.Add(verifyInfraRetryAfter + time.Minute)
+		if err := closeTask(defaultConfig(), env, f.task.ID, "audited", "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) {
 			t.Fatal(err)
 		}
 	}
@@ -1153,8 +1182,10 @@ func TestCloseInfraJournalAndInboxOnDisk(t *testing.T) {
 // task status.
 func TestCloseOutcomesOnPostgresStore(t *testing.T) {
 	env := newStorePGTestEnv(t)
+	clock := time.Now()
 	workerClose := func(id string, verify func(string, string) (string, error)) error {
 		cenv := liveCloseEnv(env.cfg)
+		cenv.now = func() time.Time { return clock }
 		cenv.verify = verify
 		// The reason's PR URL reaches the stored notes with the escalation.
 		return closeTask(env.cfg, cenv, id, "worker close, merged in https://github.com/o/r/pull/7", "worker", io.Discard)
@@ -1165,10 +1196,11 @@ func TestCloseOutcomesOnPostgresStore(t *testing.T) {
 
 	down := env.create(t, "verifier down")
 	for i := range 4 {
+		clock = clock.Add(verifyInfraRetryAfter + time.Minute)
 		err := workerClose(down, func(string, string) (string, error) {
 			return "", errors.New("verifier claude: exit status 1: 429 too many requests")
 		})
-		if !errors.Is(err, errVerifyUnavailable) {
+		if !errors.Is(err, errVerifyUnverifiable) {
 			t.Fatalf("infra failure %d: %v", i+1, err)
 		}
 		env.restart()
@@ -1180,8 +1212,12 @@ func TestCloseOutcomesOnPostgresStore(t *testing.T) {
 	if got := count("inbox_items", down, string(EventVerifierDown)); got != "1" {
 		t.Fatalf("%s verify_unavailable inbox items after four failures, want 1", got)
 	}
-	if got := env.sql(t, "SELECT status FROM qm_core.tasks WHERE id = '"+down+"';"); got != StatusOpen {
-		t.Fatalf("infra failures changed the task status to %q", got)
+	// Nobody verified it, so it is with the operator, and each close said so.
+	if got := env.sql(t, "SELECT status FROM qm_core.tasks WHERE id = '"+down+"';"); got != StatusNeedsMe {
+		t.Fatalf("infra failures left the task %q, want needs_me", got)
+	}
+	if got := count("journal_entries", down, journalVerifyUnverifiable); got != "4" {
+		t.Fatalf("%s unverifiable records after four failures, want 4", got)
 	}
 
 	blocked := env.create(t, "verifier blocked")
@@ -1222,7 +1258,7 @@ func TestCloseFallbackChain(t *testing.T) {
 		if len(f.journal) != 1 || f.journal[0].Kind != journalVerify || !f.journal[0].Pass {
 			t.Fatalf("journal: %+v", f.journal)
 		}
-		audit := "[verifier backend claude after fallback: pi infra (verifier pi: exit status 1: 429 quota exhausted)]"
+		audit := "[verifier backend claude after fallback: pi could not run (verifier pi: exit status 1: 429 quota exhausted)]"
 		if !strings.Contains(f.journal[0].Text, audit) || !slices.ContainsFunc(f.notes, func(n string) bool {
 			return strings.HasPrefix(n, "VERIFY: pass [verifier]") && strings.Contains(n, audit)
 		}) {
@@ -1258,14 +1294,14 @@ func TestCloseFallbackChain(t *testing.T) {
 		if !errors.Is(err, errVerifyFailed) || f.closed != "" || f.status != "" {
 			t.Fatalf("err=%v closed=%q status=%q", err, f.closed, f.status)
 		}
-		audit := "[verifier backend claude after fallback: pi unverifiable (command(curl))]"
+		audit := "[verifier backend claude after fallback: pi could not check the evidence (command(curl))]"
 		if len(f.journal) != 1 || f.journal[0].Kind != journalVerify || f.journal[0].Pass || !strings.Contains(f.journal[0].Text, "✗ run green — run 123 failed "+audit) {
 			t.Fatalf("journal: %+v", f.journal)
 		}
 		if len(f.notes) != 1 || !strings.HasPrefix(f.notes[0], "VERIFY: fail [verifier] round 1/2:") || !strings.Contains(f.notes[0], audit) {
 			t.Fatalf("notes: %q", f.notes)
 		}
-		if !strings.Contains(out.String(), "pi unverifiable (command(curl)); running fallback verifier claude") {
+		if !strings.Contains(out.String(), "pi could not check the evidence (command(curl)); running fallback verifier claude") {
 			t.Fatalf("stdout does not say why the fallback ran: %s", out.String())
 		}
 	})
@@ -1293,7 +1329,7 @@ func TestCloseFallbackChain(t *testing.T) {
 		if len(f.fallbackRuns) != 2 || f.fallbackRuns[0].Backend != "agy" || f.fallbackRuns[1].Backend != "pi" {
 			t.Fatalf("fallback order: %+v", f.fallbackRuns)
 		}
-		if want := "[verifier backend pi after fallback: claude infra (claude: not found); agy unverifiable (command(curl))]"; !strings.Contains(f.journal[0].Text, want) {
+		if want := "[verifier backend pi after fallback: claude could not run (claude: not found); agy could not check the evidence (command(curl))]"; !strings.Contains(f.journal[0].Text, want) {
 			t.Fatalf("journal text %q lacks %q", f.journal[0].Text, want)
 		}
 	})
@@ -1304,7 +1340,7 @@ func TestCloseFallbackChain(t *testing.T) {
 		if !errors.Is(err, errVerifyUnverifiable) || f.status != StatusNeedsMe || f.closed != "" {
 			t.Fatalf("err=%v status=%q closed=%q", err, f.status, f.closed)
 		}
-		if len(f.journal) != 1 || f.journal[0].Kind != journalVerifyUnverifiable || !strings.Contains(f.journal[0].Text, "[verifier backend claude after fallback: pi unverifiable (command(curl))]") {
+		if len(f.journal) != 1 || f.journal[0].Kind != journalVerifyUnverifiable || !strings.Contains(f.journal[0].Text, "[verifier backend claude after fallback: pi could not check the evidence (command(curl))]") {
 			t.Fatalf("journal: %+v", f.journal)
 		}
 		if fails, _ := verifyRounds(f.journal, f.task.ID, time.Time{}); fails != 0 || len(f.notes) != 1 || !strings.HasPrefix(f.notes[0], "VERIFY: unverifiable [verifier], escalated to human") {
@@ -1338,7 +1374,7 @@ func TestCloseFallbackChain(t *testing.T) {
 		env.verifierInstalled = func(v VerifierConfig) bool { return v.Backend != "claude" || claudeInstalled }
 		missing := "claude not installed where this close ran (program not found on PATH)"
 		err := closeTask(piWithClaude(), env, f.task.ID, "audited", "worker", io.Discard)
-		if !errors.Is(err, errVerifyUnverifiable) || errors.Is(err, errVerifyUnavailable) || f.status != StatusNeedsMe || f.closed != "" || len(f.fallbackRuns) != 0 {
+		if !errors.Is(err, errVerifyUnverifiable) || f.status != StatusNeedsMe || f.closed != "" || len(f.fallbackRuns) != 0 {
 			t.Fatalf("err=%v status=%q closed=%q fallbackRuns=%d", err, f.status, f.closed, len(f.fallbackRuns))
 		}
 		if len(f.journal) != 1 || f.journal[0].Kind != journalVerifyUnverifiable || !strings.Contains(f.journal[0].Text, "[fallback not run: "+missing+"]") || strings.Contains(f.journal[0].Text, "after fallback") {
@@ -1371,7 +1407,7 @@ func TestCloseFallbackChain(t *testing.T) {
 	t.Run("a fallback found missing only when run is passed over too", func(t *testing.T) {
 		f := &fakeClose{task: noPRTask(), outs: []string{blockedOut}, fallback: map[string]fakeVerifierRun{"claude": {err: notInstalled}}}
 		err := closeTask(piWithClaude(), f.env(), f.task.ID, "audited", "worker", io.Discard)
-		if !errors.Is(err, errVerifyUnverifiable) || errors.Is(err, errVerifyUnavailable) || f.status != StatusNeedsMe || len(f.fallbackRuns) != 1 {
+		if !errors.Is(err, errVerifyUnverifiable) || f.status != StatusNeedsMe || len(f.fallbackRuns) != 1 {
 			t.Fatalf("err=%v status=%q fallbackRuns=%d", err, f.status, len(f.fallbackRuns))
 		}
 		if len(f.journal) != 1 || f.journal[0].Kind != journalVerifyUnverifiable || !strings.Contains(f.journal[0].Text, "[fallback not run: "+absent+"]") {
@@ -1381,15 +1417,22 @@ func TestCloseFallbackChain(t *testing.T) {
 
 	t.Run("an absent fallback leaves the primary's infrastructure failure", func(t *testing.T) {
 		f := &fakeClose{task: noPRTask(), runErr: infra, fallback: map[string]fakeVerifierRun{"claude": {err: notInstalled}}}
-		err := closeTask(piWithClaude(), f.env(), f.task.ID, "audited", "worker", io.Discard)
-		if !errors.Is(err, errVerifyUnavailable) || f.status != "" || f.closed != "" || len(f.notes) != 0 {
+		var out strings.Builder
+		err := closeTask(piWithClaude(), f.env(), f.task.ID, "audited", "worker", &out)
+		if !errors.Is(err, errVerifyUnverifiable) || f.status != StatusNeedsMe || f.closed != "" {
 			t.Fatalf("err=%v status=%q closed=%q notes=%q", err, f.status, f.closed, f.notes)
 		}
-		if !strings.Contains(err.Error(), "429 quota exhausted") {
-			t.Fatalf("error is not the primary's: %v", err)
+		if !strings.Contains(out.String(), "No verifier could run, so nothing was checked: pi could not run (verifier pi: exit status 1: 429 quota exhausted)") {
+			t.Fatalf("output does not say why: %s", out.String())
 		}
-		if len(f.journal) != 1 || f.journal[0].Kind != journalVerifyInfra || f.journal[0].Text != "pi infra (verifier pi: exit status 1: 429 quota exhausted); "+absent {
+		if len(f.journal) != 2 || f.journal[0].Kind != journalVerifyInfra || f.journal[0].Text != "pi could not run (verifier pi: exit status 1: 429 quota exhausted); "+absent ||
+			f.journal[1].Kind != journalVerifyUnverifiable {
 			t.Fatalf("journal: %+v", f.journal)
+		}
+		// Only the backend that started and failed is recorded as unavailable:
+		// an hour passing will not install the other one.
+		if u := recordedUnavailableVerifiers(f.journal[1].Text); len(u) != 1 || u[0].Backend != "pi" {
+			t.Fatalf("unavailable verifiers: %+v", u)
 		}
 	})
 
@@ -1403,7 +1446,7 @@ func TestCloseFallbackChain(t *testing.T) {
 		if err := closeTask(cfg, f.env(), f.task.ID, "audited", "worker", io.Discard); err != nil || f.closed != "audited" {
 			t.Fatalf("err=%v closed=%q", err, f.closed)
 		}
-		if want := "[verifier backend agy after fallback: pi unverifiable (command(curl)); " + absent + "]"; len(f.journal) != 1 || !f.journal[0].Pass || !strings.Contains(f.journal[0].Text, want) {
+		if want := "[verifier backend agy after fallback: pi could not check the evidence (command(curl)); " + absent + "]"; len(f.journal) != 1 || !f.journal[0].Pass || !strings.Contains(f.journal[0].Text, want) {
 			t.Fatalf("journal %+v lacks %q", f.journal, want)
 		}
 	})
@@ -1441,29 +1484,46 @@ func TestCloseFallbackChain(t *testing.T) {
 		if want := "[fallback not run: claude not installed where this close ran (program not found on PATH); agy not installed where this close ran (program not found on PATH)]"; !strings.HasSuffix(f.journal[0].Text, want) || strings.Contains(f.journal[0].Text, "after fallback") {
 			t.Fatalf("journal text %q, want suffix %q", f.journal[0].Text, want)
 		}
-		// An infra primary with every fallback absent stays infra.
+		// An infra primary with every fallback absent verified nothing either.
 		g := &fakeClose{task: noPRTask(), runErr: infra}
 		genv := g.env()
 		genv.verifierInstalled = func(VerifierConfig) bool { return false }
-		if err := closeTask(cfg, genv, g.task.ID, "audited", "worker", io.Discard); !errors.Is(err, errVerifyUnavailable) || g.status != "" || len(g.journal) != 1 || g.journal[0].Kind != journalVerifyInfra {
+		if err := closeTask(cfg, genv, g.task.ID, "audited", "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) || g.status != StatusNeedsMe || len(g.journal) != 2 || g.journal[0].Kind != journalVerifyInfra || g.journal[1].Kind != journalVerifyUnverifiable {
 			t.Fatalf("infra primary, absent fallbacks: err=%v status=%q journal=%+v", err, g.status, g.journal)
 		}
 	})
 
-	t.Run("an infrastructure failure in the chain is never an escalation", func(t *testing.T) {
+	// The case that kept reaching the operator: the filesystem-only primary
+	// cannot see the live evidence, and the live fallback is out of quota. The
+	// primary's verdict stands, the close goes where an unverified close goes,
+	// and the record says who could not run.
+	t.Run("a verifier that could not run does not outrank one that could not check", func(t *testing.T) {
 		f := &fakeClose{task: noPRTask(), outs: []string{blockedOut}, fallback: map[string]fakeVerifierRun{"claude": {err: errors.New("verifier claude: exit status 1: 503 service unavailable")}}}
-		err := closeTask(piWithClaude(), f.env(), f.task.ID, "audited", "worker", io.Discard)
-		if !errors.Is(err, errVerifyUnavailable) || errors.Is(err, errVerifyUnverifiable) || f.status != "" || f.closed != "" || len(f.notes) != 0 {
+		var out strings.Builder
+		err := closeTask(piWithClaude(), f.env(), f.task.ID, "audited", "worker", &out)
+		if !errors.Is(err, errVerifyUnverifiable) || f.status != StatusNeedsMe || f.closed != "" || len(f.notes) != 1 {
 			t.Fatalf("err=%v status=%q closed=%q notes=%q", err, f.status, f.closed, f.notes)
 		}
-		if !strings.Contains(err.Error(), "503 service unavailable") || !strings.Contains(err.Error(), "pi unverifiable (command(curl))") {
-			t.Fatalf("error does not carry the chain: %v", err)
+		if !strings.Contains(out.String(), "The verifiers that ran could not check these criteria, and the rest could not run at all: claude could not run (verifier claude: exit status 1: 503 service unavailable). None failed on live evidence.") {
+			t.Fatalf("output: %s", out.String())
 		}
-		if len(f.journal) != 1 || f.journal[0].Kind != journalVerifyInfra ||
-			f.journal[0].Text != "pi unverifiable (command(curl)); claude infra (verifier claude: exit status 1: 503 service unavailable)" {
+		if len(f.journal) != 2 || f.journal[0].Kind != journalVerifyInfra ||
+			f.journal[0].Text != "pi could not check the evidence (command(curl)); claude could not run (verifier claude: exit status 1: 503 service unavailable)" {
 			t.Fatalf("journal: %+v", f.journal)
 		}
+		last := f.journal[1]
+		if last.Kind != journalVerifyUnverifiable || !strings.Contains(last.Text, "command(curl)") ||
+			!strings.Contains(last.Text, "[also tried after that verdict: claude could not run (") {
+			t.Fatalf("the primary's verdict was hidden by the fallback that could not run: %+v", last)
+		}
+		if u := recordedUnavailableVerifiers(last.Text); len(u) != 1 || u[0].Backend != "claude" || !strings.Contains(u[0].Reason, "503") {
+			t.Fatalf("unavailable verifiers: %+v", u)
+		}
+		if fails, _ := verifyRounds(f.journal, f.task.ID, time.Time{}); fails != 0 {
+			t.Fatalf("a verifier that could not run spent a round")
+		}
 	})
+
 }
 
 // Only a program that could not be found or executed at all counts as not
@@ -2966,7 +3026,7 @@ func TestVerifierPolicyVsEvidenceDiagnostics(t *testing.T) {
 		if !errors.Is(err, errVerifyUnverifiable) || errors.Is(err, errVerifyFailed) || f.closed != "" || f.status != StatusNeedsMe {
 			t.Fatalf("err=%v closed=%q status=%q", err, f.closed, f.status)
 		}
-		if !strings.Contains(out.String(), "could not check these criteria") || !strings.Contains(out.String(), "None failed on live evidence") {
+		if !strings.Contains(out.String(), "could not check these criteria") || !strings.Contains(out.String(), "none failed on live evidence") {
 			t.Fatalf("stdout unclear: %s", out.String())
 		}
 		if len(f.notes) != 1 || !strings.Contains(f.notes[0], "VERIFY: unverifiable [verifier], escalated to human") ||

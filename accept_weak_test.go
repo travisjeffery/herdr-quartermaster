@@ -248,7 +248,7 @@ func TestWeakRepeatGuardAndSupersession(t *testing.T) {
 	if n, alerted := verifyInfraRun([]journalRecord{{Kind: journalVerifyInfra, Task: "t1"}, {Kind: journalVerifyWeak, Task: "t1"}}, "t1"); n != 0 || alerted {
 		t.Fatalf("expected verifyInfraRun reset on verify_weak, got n=%d alerted=%v", n, alerted)
 	}
-	if unverifiableEscalated([]journalRecord{{Kind: journalVerifyUnverifiable, Task: "t1", VerifierContext: "ctx"}, {Kind: journalVerifyWeak, Task: "t1"}}, "t1", "ctx") {
+	if unverifiableEscalated([]journalRecord{{Kind: journalVerifyUnverifiable, Task: "t1", VerifierContext: "ctx"}, {Kind: journalVerifyWeak, Task: "t1"}}, "t1", "ctx", time.Now()) {
 		t.Fatal("expected unverifiableEscalated to reset on verify_weak")
 	}
 }

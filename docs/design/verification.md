@@ -44,7 +44,7 @@ These work, and every slice keeps them:
 
 - every close not made by the operator runs the verifier; the operator's
   own close skips it;
-- four outcomes (pass, fail, unverifiable, infra), and only a fail spends a
+- a verdict on the evidence or an unverifiable close, and only a fail spends a
   round toward `max_rounds`, after which the task goes to the operator;
 - a fresh context: the verifier sees the task, the criteria and evidence
   pointers (PR and Actions run URLs, `RAN:` results), never the worker's
@@ -246,9 +246,10 @@ verdict. If it agrees, the task closes and both verdicts are recorded
 - the second's fail is a failed round, with both verdicts in the note;
 - if the second is unverifiable, its blocked criteria go to attested close
   or the operator, as today;
-- if the second hits an infrastructure failure, the close fails as infra
-  and can be retried. The first pass is recorded but is not reused on its
-  own.
+- if the second cannot run at all, the close is unverifiable like any other
+  close nobody could verify, and goes to the coordinator or the operator with
+  the first pass recorded beside it. A provider being out of quota must not
+  park the task, and a close an hour later tries the chain again.
 
 It ships as `[verifier] second_opinion = "consequential"`, off by default
 until a week of journal data shows its cost and how often it disagrees.

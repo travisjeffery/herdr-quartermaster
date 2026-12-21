@@ -206,19 +206,23 @@ func TestPiVerifierCloseRoundsAndCache(t *testing.T) {
 	if err := closeTask(cfg, f.env(), f.task.ID, "done", "worker", io.Discard); !errors.Is(err, errVerifyFailed) || len(f.prompts) != 2 {
 		t.Fatalf("different model reused pass: %v", err)
 	}
-	// Malformed output retains the existing two-round escalation; launch
-	// failure is journaled as infrastructure and never spends a
-	// failed-verdict round.
+	// Malformed output retains the existing two-round escalation; a launch
+	// failure is journaled as infrastructure beside the unverifiable close it
+	// caused, and never spends a failed-verdict round.
 	f = &fakeClose{task: noPRTask(), runErr: errors.New("pi launch failed")}
-	if err := closeTask(cfg, f.env(), f.task.ID, "done", "worker", io.Discard); !errors.Is(err, errVerifyUnavailable) || f.closed != "" {
+	env := f.env()
+	clock := mutableClock(&env)
+	if err := closeTask(cfg, env, f.task.ID, "done", "worker", io.Discard); !errors.Is(err, errVerifyUnverifiable) || f.closed != "" {
 		t.Fatalf("launch failure certified work: %v", err)
 	}
-	if fails, _ := verifyRounds(f.journal, f.task.ID, time.Time{}); fails != 0 || len(f.journal) != 1 || f.journal[0].Kind != journalVerifyInfra {
+	if fails, _ := verifyRounds(f.journal, f.task.ID, time.Time{}); fails != 0 || len(f.journal) != 2 || f.journal[0].Kind != journalVerifyInfra || f.journal[1].Kind != journalVerifyUnverifiable {
 		t.Fatalf("launch failure spent a round or went unrecorded: %+v", f.journal)
 	}
 	f.runErr = errVerifierOutput
+	*clock = clock.Add(verifyInfraRetryAfter + time.Minute)
+	f.task.Status = StatusInProgress
 	for round := 1; round <= 2; round++ {
-		if err := closeTask(cfg, f.env(), f.task.ID, "done", "worker", io.Discard); !errors.Is(err, errVerifyFailed) || f.closed != "" || len(f.journal) != 1+round {
+		if err := closeTask(cfg, env, f.task.ID, "done", "worker", io.Discard); !errors.Is(err, errVerifyFailed) || f.closed != "" || len(f.journal) != 2+round {
 			t.Fatalf("malformed round %d: %+v, %v", round, f, err)
 		}
 	}
@@ -815,9 +819,13 @@ func TestClassifyPiInfraFailure(t *testing.T) {
 		"model not found":      {err: errors.New("Error: model provider/one not found"), want: piInfraModelNotFound},
 		"malformed with quota": {err: errVerifierOutput, want: ""},
 		"verdict-ish failure":  {err: errors.New("criterion not met"), want: ""},
-		"auth is not infra":    {err: errors.New("401 unauthorized: invalid api key"), want: ""},
-		"length stop":          {err: errors.New(`pi verifier did not complete (stop reason "length")`), want: ""},
-		"caller canceled":      {err: errors.New("429 quota"), ctx: context.Canceled, want: ""},
+		// Each family signs in somewhere else, so a broken sign-in is this
+		// provider's problem and the next family is worth trying.
+		"auth":            {err: errors.New("401 unauthorized: invalid api key"), want: piInfraAuth},
+		"oauth refresh":   {err: errors.New("OAuth refresh failed for google-ai-ultra: your plan sign-in is no longer valid"), want: piInfraAuth},
+		"no api key":      {err: errors.New("No API key found for acp"), want: piInfraAuth},
+		"length stop":     {err: errors.New(`pi verifier did not complete (stop reason "length")`), want: ""},
+		"caller canceled": {err: errors.New("429 quota"), ctx: context.Canceled, want: ""},
 	}
 	for name, tc := range cases {
 		got, ok := classifyPiInfraFailure(tc.err, tc.ctx)
@@ -1049,23 +1057,28 @@ func TestPiVerifierModelFamiliesCloseMaxRoundsEndToEnd(t *testing.T) {
 		return runVerifier(cfg.Verifier, repoDir, prompt)
 	}
 
-	// 1. All-families infra exhaustion spends 0 rounds and writes no VERIFY
-	// note; its one journal record is infrastructure, never a failed round.
+	// 1. All-families infra exhaustion spends 0 rounds. The close is
+	// unverifiable — nobody checked anything — with the infrastructure
+	// failure journaled beside it, never as a failed round.
+	clock := mutableClock(&env)
 	writePiAttempt(t, dir, 1, piErrorTranscript("429 quota exhausted on neon"))
 	writePiAttempt(t, dir, 2, piErrorTranscript("503 service unavailable on muse"))
-	err := closeTask(cfg, env, f.task.ID, "done", "worker", io.Discard)
-	if err == nil || errors.Is(err, errVerifyFailed) {
-		t.Fatalf("infra exhaustion should return infra error (not errVerifyFailed): %v", err)
+	var out strings.Builder
+	err := closeTask(cfg, env, f.task.ID, "done", "worker", &out)
+	if !errors.Is(err, errVerifyUnverifiable) || errors.Is(err, errVerifyFailed) {
+		t.Fatalf("infra exhaustion should be unverifiable (not errVerifyFailed): %v", err)
 	}
-	if !strings.Contains(err.Error(), "429 quota exhausted on neon") {
-		t.Fatalf("exhaustion error lost first failure: %v", err)
+	if !strings.Contains(out.String(), "No verifier could run") || !strings.Contains(out.String(), "429 quota exhausted on neon") {
+		t.Fatalf("exhaustion output lost first failure: %s", out.String())
 	}
-	if fails, _ := verifyRounds(f.journal, f.task.ID, time.Time{}); fails != 0 || len(f.notes) != 0 || f.status != "" || f.closed != "" {
-		t.Fatalf("infra exhaustion spent round or mutated task: journal=%+v notes=%v status=%q closed=%q", f.journal, f.notes, f.status, f.closed)
+	if fails, _ := verifyRounds(f.journal, f.task.ID, time.Time{}); fails != 0 || f.status != StatusNeedsMe || f.closed != "" {
+		t.Fatalf("infra exhaustion spent round: journal=%+v notes=%v status=%q closed=%q", f.journal, f.notes, f.status, f.closed)
 	}
-	if len(f.journal) != 1 || f.journal[0].Kind != journalVerifyInfra || !strings.Contains(f.journal[0].Text, "429 quota exhausted on neon") {
+	if len(f.journal) != 2 || f.journal[0].Kind != journalVerifyInfra || !strings.Contains(f.journal[0].Text, "429 quota exhausted on neon") || f.journal[1].Kind != journalVerifyUnverifiable {
 		t.Fatalf("infra exhaustion not journaled as infrastructure: %+v", f.journal)
 	}
+	*clock = clock.Add(verifyInfraRetryAfter + time.Minute)
+	f.task.Status, f.status, f.notes = StatusInProgress, "", nil
 
 	// 2. Round 1: quota fallback to muse-wonderful (:high) followed by a fail verdict
 	// spends exactly 1 round and carries the audit into the VERIFY: fail note.
@@ -1075,7 +1088,7 @@ func TestPiVerifierModelFamiliesCloseMaxRoundsEndToEnd(t *testing.T) {
 	if !errors.Is(err, errVerifyFailed) {
 		t.Fatalf("round 1 fail verdict = %v, want errVerifyFailed", err)
 	}
-	if len(f.journal) != 2 || f.journal[1].Kind != journalVerify || f.journal[1].Pass || f.status != "" || f.closed != "" {
+	if len(f.journal) != 3 || f.journal[2].Kind != journalVerify || f.journal[2].Pass || f.status != "" || f.closed != "" {
 		t.Fatalf("round 1 state unexpected: journal=%+v status=%q closed=%q", f.journal, f.status, f.closed)
 	}
 	if len(f.notes) != 1 ||
@@ -1091,7 +1104,7 @@ func TestPiVerifierModelFamiliesCloseMaxRoundsEndToEnd(t *testing.T) {
 	if !errors.Is(err, errVerifyFailed) {
 		t.Fatalf("round 2 fail verdict = %v, want errVerifyFailed", err)
 	}
-	if len(f.journal) != 3 || f.status != StatusNeedsMe || f.closed != "" {
+	if len(f.journal) != 4 || f.status != StatusNeedsMe || f.closed != "" {
 		t.Fatalf("round 2 did not escalate: journal=%d status=%q closed=%q", len(f.journal), f.status, f.closed)
 	}
 	if len(f.notes) != 2 || !strings.HasPrefix(f.notes[1], "VERIFY: fail [verifier] round 2/2, escalated to") ||
@@ -1145,7 +1158,7 @@ func TestPiVerifierFamiliesExhaustedThenBackendFallback(t *testing.T) {
 		t.Fatalf("fallback claude prompt: %v\n%s", err, prompt)
 	}
 	if len(f.journal) != 1 || f.journal[0].Kind != journalVerify || !f.journal[0].Pass ||
-		!strings.Contains(f.journal[0].Text, "[verifier backend claude after fallback: pi infra (") ||
+		!strings.Contains(f.journal[0].Text, "[verifier backend claude after fallback: pi could not run (") ||
 		!strings.Contains(f.journal[0].Text, "429 quota exhausted on neon") {
 		t.Fatalf("journal: %+v", f.journal)
 	}

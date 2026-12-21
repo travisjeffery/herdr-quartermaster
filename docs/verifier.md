@@ -35,16 +35,29 @@ non-`GET`/`HEAD` HTTP methods, and credential/secret reads.
 
 ## Run outcomes
 
-A verifier run ends in one of five ways. Only a pass closes a task, and only a
-fail spends a round toward `max_rounds`.
+A verifier chain ends in one of four ways: a verdict on the evidence, or
+nobody could verify the close. Only a pass closes a task, and only a fail
+spends a round toward `max_rounds`.
 
 | Outcome | Meaning | What `quartermaster close` does |
 |---|---|---|
 | **pass** | Every criterion was confirmed from evidence the verifier observed itself. | Records the pass and closes. A pass in the last hour is reused by a retried close. |
 | **fail** | At least one criterion failed on live evidence (or the output was malformed). A fail that also has policy-blocked or weak criteria is still a fail. | Records a failed round and returns the findings to the worker; `max_rounds` fails in a row set `needs_me`. |
 | **weak** | The supplied criteria, as a set, could all pass without the task's goal being met (`criteria_weak`), and nothing failed on live evidence. | Spends no round, ends the chain, journals `verify_weak`, notes `VERIFY: weak criteria [verifier]` with suggested criteria, and leaves the task open. A repeated close with unchanged title and description is refused without running. |
-| **unverifiable** | Every non-passing criterion is `policy_blocked`: the verifier could not check it, or passed it only on a report or an inference ([Observed evidence](#observed-evidence)), and nothing failed. | Spends no round. Tries the next `fallback` backend; with none left, escalates to the operator at once, or with `on_unverifiable = "coordinator"` hands the close to the coordinator (below). |
-| **infra** | The verifier produced no verdict: it could not be launched, its provider failed (for example 429 or quota), or it timed out. | Spends no round. Tries the next `fallback` backend; with none left, journals the failure and leaves the task as it was (below). |
+| **unverifiable** | Nobody verified the close, for whatever mix of reasons: the verifiers that ran could not check the criteria (every non-passing one is `policy_blocked`, or passed only on a report or an inference — [Observed evidence](#observed-evidence)), the rest could not run at all, or no verifier ran. Nothing failed. | Spends no round. Escalates to the operator at once, or with `on_unverifiable = "coordinator"` hands the close to the coordinator (below). |
+
+A backend that **could not run** — quota, a spend limit, a broken sign-in, a
+missing program, a timeout, an outage — is one attempt's outcome (`infra`, or
+`absent` for a program that is not installed here), never the chain's. It
+checked nothing, exactly as a backend whose policy blocked every check
+checked nothing, so it does not outrank a verdict another backend did produce
+and it never parks the task. Close tries the next `fallback` backend, and with
+none left the close is unverifiable and goes where `on_unverifiable` sends it.
+Treating it as an outcome of its own made that route unreachable whenever a
+provider was out of quota: the filesystem-only primary could not see the live
+evidence, the live fallback hit a spend limit, and a task whose criteria had
+all been checked by hand sat waiting for a person who had no decision to
+make.
 
 ### Fallback chain (`fallback`)
 
@@ -113,7 +126,7 @@ The recorded verdict names the backend that produced it and why each earlier
 backend was passed over, in both the journal record and the `VERIFY:` note:
 
 ```
-VERIFY: pass [verifier] ✓ run green — run 123 succeeded [verifier backend claude after fallback: pi unverifiable (command(curl))]
+VERIFY: pass [verifier] ✓ run green — run 123 succeeded [verifier backend claude after fallback: pi could not check the evidence (command(curl))]
 ```
 
 A pass recorded with a chain configured is bound to the whole chain, so adding,
@@ -198,34 +211,41 @@ task.
 
 ### When the chain is exhausted
 
-- **Unverifiable** (every backend ran and none could check): the task goes to
-  the operator at once, the same way an exhausted `max_rounds` does, as a
-  `VERIFY: unverifiable [verifier], escalated to <operator>` note with the
-  criteria the verifier could not check, the worker's close reason, a
-  recommendation naming `quartermaster close <task> --by <operator> --reason
-  "..."`, and a `CLASS: 3` line, and the task is set to `needs_me`. It is
-  recorded in the journal as `verify_unverifiable`, never as a failed round,
-  and the worker is told the work did not fail and not to retry. While the
-  task stays `needs_me`, a repeated close is refused without running the
-  chain again as long as the chain, the criteria, the evidence pointers (PR,
-  Actions run and `RAN:` notes) and the set of fallbacks installed where the
-  close runs are unchanged. The operator closes it, or widens what the
-  verifier can reach (`fallback`, or `mode = "live-readonly"` allowlists) and
-  has close run again. Once the operator hands the task back (or it is
-  reopened after a close), the next close runs the chain again, so a task is
-  never refused by an escalation nobody is holding. A recorded pass is not
-  reused after a later run could not check the task. With
-  `on_unverifiable = "coordinator"` the close goes to the coordinator instead
-  ([Attested close](#attested-close-on_unverifiable)).
-- **Infra** (at least one backend could not run and none reached a verdict on
-  the evidence): the close fails with the first infrastructure error, the
-  failure is journaled as `verify_infra` with each backend's reason, and the
-  task's status and notes are unchanged, so a later close can retry. The third
-  such failure in a row for one task, with no verdict in between, writes one
-  `verify_unavailable` inbox item for the coordinator and a `verify_infra`
-  journal record with the action `alerted`; later failures in the same run of
-  failures write none, and a verdict of any kind starts a new one. If the
-  inbox item cannot be written, the next failure tries again.
+Nobody verified the close. The note leads with one plain sentence saying why —
+who could not see the evidence, who could not run at all and what their
+provider said, and that nothing failed — so whoever reads it on a phone knows
+what unblocks the task without reading a verdict dump.
+
+By default the task goes to the operator at once, the same way an exhausted
+`max_rounds` does, as a `VERIFY: unverifiable [verifier], escalated to
+<operator>` note with that sentence, the criteria nobody checked, the
+verifier's verdict where there is one, the worker's close reason and a
+recommendation naming `quartermaster close <task> --by <operator> --reason
+"..."`, and the task is set to `needs_me`. It is recorded in the journal as
+`verify_unverifiable`, never as a failed round, and the worker is told the work
+did not fail. With `on_unverifiable = "coordinator"` the close goes to the
+coordinator instead ([Attested close](#attested-close-on_unverifiable)).
+
+A repeated close does not run the chain again while the chain, the criteria,
+the evidence pointers (PR, Actions run and `RAN:` notes) and the set of
+fallbacks installed where the close runs are unchanged — with one exception. A
+run in which a verifier **could not run** stops holding the task after an hour,
+because quota and outages come back and a real verdict beats an attestation.
+A run in which every installed verifier answered keeps its guard: there is
+nothing an hour could change. Handing the task back (or reopening it after a
+close) also runs the chain again, so a task is never refused by an escalation
+nobody is holding, and a recorded pass is not reused after a later run could
+not check the task.
+
+A backend that could not run still gets journaled, as `verify_infra` beside the
+unverifiable record, so its health stays visible and countable. The third such
+close in a row for one task, with no clean run between them, writes one
+`verify_unavailable` inbox item for the coordinator and a `verify_infra`
+record with the action `alerted`. That item says the backend needs fixing and
+that the task itself is not stuck, because it isn't: every one of those closes
+already went to the coordinator or the operator. Later failures in the same
+run write none, a clean run starts a new one, and a failed inbox write is
+tried again by the next failure.
 
 Both kinds are separate from `verify` in the journal, so they can be counted
 without ever being read as a failed round.
@@ -241,19 +261,26 @@ cannot reach waits for them. With
 on_unverifiable = "coordinator"
 ```
 
-it goes to the coordinator instead, which checks the blocked criteria itself
-and closes on what it observed. Config load rejects any other value.
+it goes to the coordinator instead, which checks the unchecked criteria itself
+and closes on what it observed. Config load rejects any other value. Every
+unverified close goes this way in this mode, including one where no verifier
+ran at all.
 
 When the chain ends unverifiable in this mode:
 
-- The task's status is left as it was; it does not go to `needs_me`.
+- The task's status is left as it was; it does not go to `needs_me`. A task an
+  earlier unverified close had already parked at `needs_me` (or `blocked`)
+  comes back to `in_progress` with the hand-off, so the attestation the
+  hand-off asks for isn't refused by the status it was left in.
 - The note is `VERIFY: unverifiable [verifier], handed to the coordinator`,
-  with the verifier's verdict, each blocked criterion and what blocked it, the
-  worker's close reason, and the command below.
+  with why nobody verified it, each unchecked criterion and what blocked it,
+  the worker's close reason, the verifier's verdict where there is one, and
+  the command below.
 - The run is journaled as `verify_unverifiable` with the action `handoff`.
-  Its text ends with a `blocked_criteria:` line holding the blocked criteria
-  as JSON (exact criterion text and `blocked_by`), so an attestation can be
-  checked against the run. The journal schema is unchanged.
+  Its text carries a `verifiers_unavailable:` line naming each verifier that
+  could not run and why, then ends with a `blocked_criteria:` line holding the
+  unchecked criteria as JSON (exact criterion text and `blocked_by`), so an
+  attestation can be checked against the run. The journal schema is unchanged.
 - One `verify_unverifiable` inbox item asks the coordinator to check them. It
   clears when the task closes.
 - The worker is told what it is told today: the work did not fail, do not
@@ -262,13 +289,21 @@ When the chain ends unverifiable in this mode:
   status, while the latest verifier record is that hand-off under the same
   guard context (chain, criteria, evidence pointers, installed fallbacks). It
   writes no second note, record or inbox item. Any change to those runs the
-  chain again.
+  chain again, and so does an hour passing when a verifier could not run. The
+  hand-off stays answerable either way: an attestation is never bound by that
+  hour.
 
-The hand-off needs a verdict the coordinator can answer: explicit
-`## Acceptance` criteria, each reported exactly once in order, and each
-either passed or policy-blocked. A run on derived criteria, one that left a
-criterion out, or one whose only verdict is a policy-denied run still goes to
-the operator.
+What the coordinator has to cover depends on what the run actually established.
+The last verdict that cleanly covers the task wins — explicit criteria each
+reported exactly once in order, or the criteria a verifier derived on a task
+with none, and each either passed or policy-blocked — so criteria a verifier
+did pass stay passed and only the ones it could not check are asked for. With
+no such verdict nothing is credited and every criterion is asked for: a
+verdict that left a criterion out, one whose only criterion is a policy-denied
+run, and a close where no verifier ran at all all read the same way, with
+`blocked_by` saying which. A task with no criteria and no verdict asks for the
+goal itself, `the task's goal, as its description states it, is met`, with the
+evidence for it.
 
 The coordinator then closes with
 
@@ -294,16 +329,18 @@ reason and nothing changes:
    equals the current one. A later `verify` record, or any change to the
    criteria, evidence pointers (a PR, Actions run or `RAN:` note), chain or
    installed fallbacks, voids it.
-4. The attestation names every criterion the run reported as policy-blocked,
-   by exact text, once, each with non-empty `evidence` and `source`, and
-   nothing else.
+4. The attestation names every criterion the run left unchecked, by exact
+   text, once, each with non-empty `evidence` and `source`, and nothing else.
+   Where no verifier ran, that is every criterion: there is no pass to lean
+   on, so a partial attestation is refused.
 5. The task's circuit breaker hasn't tripped, the same check as every
    coordinator close. It is checked last.
 6. The task is `open` or `in_progress`.
 
 On accept it notes `VERIFY: attested [coordinator]`, one line per criterion
 (`✓ (attested) <criterion> — <evidence> [<source>]`, whitespace collapsed to
-one line) and what the verifier could not check; closes the task exactly as a
+one line), what the verifier could not check, and which verifiers could not
+run on that close and why; closes the task exactly as a
 verified close does (labels, `rolling-out` cleared); journals `verify_attested`
 (action `close`, pass true); and notes `AUTO: [coordinator]
 closed <task> on attestation — <k> criteria the verifier could not check`. A
@@ -538,15 +575,17 @@ they never resolve.
 At most one attempt per family runs, each the same filesystem-only pi
 invocation with only `--model` changed. The chain advances only on a
 classified **infrastructure** failure: quota/rate-limit, provider
-unavailable, transport, timeout, or pi reporting the model as not found at
-startup. A `pass`, `fail`, or `policy_blocked` verdict **never** falls back,
-and neither do malformed output or authentication failures. A family missing
+unavailable, transport, timeout, a broken or expired sign-in, or pi reporting
+the model as not found at startup. Each family signs in somewhere else, so one
+provider's dead sign-in is no reason to stop the chain. A `pass`, `fail`, or
+`policy_blocked` verdict **never** falls back, and neither does malformed
+output. A family missing
 from the listing is skipped and audited (`skipped_missing`), not an error,
 unless no family resolves at all. All attempts share the run's `minutes`
 budget (listing and backoff included) and together spend at most one
-`max_rounds` round; infrastructure exhaustion spends none and ends the run as
-**infra** (see [Run outcomes](#run-outcomes)), surfacing the first
-infrastructure error. Each family's name, resolved model,
+`max_rounds` round; infrastructure exhaustion spends none, and pi's attempt
+ends as one that could not run, so the next `[verifier] fallback` backend runs
+or the close ends unverifiable (see [Run outcomes](#run-outcomes)). Each family's name, resolved model,
 effort, error class, and duration are recorded in the verdict, the journal,
 and the `VERIFY:` note. Full resolution rules and the per-family availability
 check under the exact verifier flags are in
@@ -629,7 +668,7 @@ came back:
 ```
 backend-ab12: verifier passed (claude):
   ✓ [live] run green — gh run view 123: conclusion success
-  [verifier backend claude after fallback: pi unverifiable (not observed (reported evidence))]
+  [verifier backend claude after fallback: pi could not check the evidence (not observed (reported evidence))]
 ```
 
 Passing evidence is shortened there; failing evidence is printed whole. The
@@ -648,15 +687,16 @@ through (the exit status still says which):
     "backend": "claude",
     "criteria": [{"criterion": "run green", "kind": "live", "source": "observed", "pass": true, "evidence": "gh run view 123: conclusion success"}],
     "attempts": [
-      {"backend": "pi", "outcome": "unverifiable", "reason": "pi unverifiable (not observed (reported evidence))"},
+      {"backend": "pi", "outcome": "unverifiable", "reason": "pi could not check the evidence (not observed (reported evidence))"},
       {"backend": "claude", "outcome": "pass"}
     ]
   }
 }
 ```
 
-`verifier.outcome` is `pass`, `fail`, `weak`, `unverifiable` or `infra` for a
-run, `reused` for a pass recorded within the hour, `refused` when an earlier
+`verifier.outcome` is `pass`, `fail`, `weak` or `unverifiable` for a run — a
+verifier that could not run appears in `attempts` with the outcome `infra` and
+its reason, and `detail` says in a sentence why nobody verified the close — `reused` for a pass recorded within the hour, `refused` when an earlier
 unverifiable or weak run still holds the task, `rejected` when a candidate
 pass failed the coverage checks, and `skipped` when the operator closed it. A
 fail carries `round` and `max_rounds`; a weak verdict (or a fail that also

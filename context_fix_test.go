@@ -184,14 +184,17 @@ func TestPromptSizeBudgetsAndProtocolGuards(t *testing.T) {
 	// briefs and coordinator guide grew for sideways delivery: a brief that
 	// never names FINDING:/INTERFACE: or the tell command is why four of 105
 	// typed messages had ever come from a worker, and the guide's old plain
-	// tell queued corrections behind a twenty-one-minute turn.
+	// tell queued corrections behind a twenty-one-minute turn. The guide grew
+	// again for a close nobody could verify: without being told a provider
+	// out of quota is never the operator's decision, a coordinator parks the
+	// task for them, which is the failure the route exists to end.
 	budgets := []struct {
 		name     string
 		text     string
 		maxBytes int
 	}{
-		{"coordinatorGuide(direct)", directGuide, 13600},
-		{"coordinatorGuide(delegated)", delegatedGuide, 12150},
+		{"coordinatorGuide(direct)", directGuide, 14000},
+		{"coordinatorGuide(delegated)", delegatedGuide, 12700},
 		{"layer2Guide", l2Section, 2000},
 		{"coordinatorAppGuide", coordinatorAppGuide, 3400},
 		{"deskGuide", desk, 3750},
