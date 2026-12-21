@@ -95,6 +95,16 @@ type coordinationMetrics struct {
 	QuestionsLate       int      `json:"questions_answered_late"`
 	QuestionsOpen       int      `json:"questions_still_open"`
 	TimeToAnswerMinutes deskDist `json:"time_to_answer_minutes"`
+	// Interface negotiations (negotiation.go), as a cohort like questions:
+	// proposed in the window, and where those stand now. NegotiationRounds
+	// is rounds used by the ones that ended, so a flow that always needs
+	// both rounds reads differently from one that mostly agrees at once.
+	NegotiationsProposed  int      `json:"negotiations_proposed"`
+	NegotiationsAgreed    int      `json:"negotiations_agreed"`
+	NegotiationsDefaulted int      `json:"negotiations_defaulted"`
+	NegotiationsEscalated int      `json:"negotiations_escalated"`
+	NegotiationsOpen      int      `json:"negotiations_still_open"`
+	NegotiationRounds     deskDist `json:"negotiation_rounds_used"`
 	// FirstEdit covers fresh worker sessions on parallel tasks that
 	// started in the window; see firstEditMetrics.
 	FirstEdit *firstEditMetrics `json:"first_edit,omitempty"`
@@ -143,7 +153,7 @@ func computeCoordinationMetrics(r coordinationRecords, sessions *tokenSessionRec
 	}
 	in := func(t time.Time) bool { return !t.IsZero() && !t.Before(since) && !t.After(now) }
 	states := map[string]int{}
-	var answerMinutes []float64
+	var answerMinutes, negotiationRounds []float64
 	for _, m := range r.Messages {
 		worker := m.Kind == messageKindWorkerTell || (m.From != nil && m.From.Kind == qmpKindWorker)
 		switch {
@@ -191,6 +201,25 @@ func computeCoordinationMetrics(r coordinationRecords, sessions *tokenSessionRec
 					out.QuestionsOpen++
 				}
 			}
+		case m.Kind == messageKindInterfaceNegotiation:
+			if in(m.CreatedAt) {
+				out.NegotiationsProposed++
+				switch m.State {
+				case messageAgreed:
+					out.NegotiationsAgreed++
+				case messageDefaulted:
+					out.NegotiationsDefaulted++
+				case messageEscalated:
+					out.NegotiationsEscalated++
+				default:
+					out.NegotiationsOpen++
+				}
+				if m.State != messageOpen {
+					negotiationRounds = append(negotiationRounds, float64(m.Rounds))
+				}
+			}
+		case m.Kind == messageKindNegotiationDelivery || m.Kind == messageKindNegotiationOutcome:
+			// Counted through their negotiation, like a question's copies.
 		case m.Kind == messageKindQuestionDelivery || m.Kind == messageKindQuestionAnswer || m.Kind == messageKindQuestionDefault:
 			// The copies and outcomes are counted through their question,
 			// and an answer from a worker mustn't inflate the worker-sent
@@ -208,6 +237,7 @@ func computeCoordinationMetrics(r coordinationRecords, sessions *tokenSessionRec
 		out.DigestStates = states
 	}
 	out.TimeToAnswerMinutes = deskDistOf(answerMinutes)
+	out.NegotiationRounds = deskDistOf(negotiationRounds)
 
 	parallel := parallelTasks(r.Tasks)
 	for _, b := range r.Tasks {
@@ -326,6 +356,14 @@ func renderCoordinationMetrics(b *strings.Builder, c coordinationMetrics, since 
 				c.TimeToAnswerMinutes.P50, c.TimeToAnswerMinutes.P90, c.TimeToAnswerMinutes.Max)
 		}
 		b.WriteString(". A default isn't a failure by itself — it's the outcome the asker chose — but a high share of them says recipients can't be reached inside the deadline.\n")
+	}
+	if c.NegotiationsProposed > 0 {
+		fmt.Fprintf(b, "  Interface negotiations: %d proposed, %d agreed, %d took the stated default unanswered, %d escalated to the coordinator, %d still open",
+			c.NegotiationsProposed, c.NegotiationsAgreed, c.NegotiationsDefaulted, c.NegotiationsEscalated, c.NegotiationsOpen)
+		if c.NegotiationRounds.N > 0 {
+			fmt.Fprintf(b, "; rounds used p50 %.0f, max %.0f of 2", c.NegotiationRounds.P50, c.NegotiationRounds.Max)
+		}
+		b.WriteString(". Escalations aren't the cap failing — they're the cap working — but a high share of them says the plan split an interface nobody should have had to negotiate.\n")
 	}
 	if fe := c.FirstEdit; fe != nil {
 		if fe.Sessions == 0 {

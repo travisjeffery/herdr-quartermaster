@@ -687,7 +687,7 @@ func TestBriefSiblingTellExampleWorks(t *testing.T) {
 			t.Fatal(err)
 		}
 		brief := briefForRole(cfg, b, role, "tj/b-1", "/tmp/wt", "/repos/app", "", "", "")
-		for _, want := range []string{"FINDING:", "INTERFACE:", "quartermaster tell <related-id>", "--urgency interrupt", "your task stays the authority"} {
+		for _, want := range []string{"FINDING:", "INTERFACE:", "quartermaster tell <id>", "--urgency interrupt", "your task stays the authority"} {
 			if !strings.Contains(brief, want) {
 				t.Fatalf("%s brief missing %q", kind, want)
 			}
@@ -695,7 +695,7 @@ func TestBriefSiblingTellExampleWorks(t *testing.T) {
 	}
 	role, _ := cfg.resolveRole(roleImplementer)
 	brief := briefForRole(cfg, b, role, "tj/b-1", "/tmp/wt", "", "", "", "")
-	start := strings.Index(brief, "`quartermaster tell <related-id>")
+	start := strings.Index(brief, "`quartermaster tell <id>")
 	if start < 0 {
 		t.Fatal("no example command")
 	}

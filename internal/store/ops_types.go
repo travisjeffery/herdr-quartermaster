@@ -564,6 +564,15 @@ type WorkerMessage struct {
 	DefaultedAt     *time.Time            `json:"defaulted_at,omitempty"`
 	LateAnswerID    string                `json:"late_answer_id,omitempty"`
 	LateAt          *time.Time            `json:"late_at,omitempty"`
+	Location        string                `json:"location,omitempty"`
+	Rounds          int                   `json:"rounds,omitempty"`
+	WithinSeconds   int64                 `json:"within_seconds,omitempty"`
+	Counter         string                `json:"counter,omitempty"`
+	CounterReason   string                `json:"counter_reason,omitempty"`
+	Final           string                `json:"final_position,omitempty"`
+	FinalReason     string                `json:"final_reason,omitempty"`
+	Agreement       string                `json:"agreement,omitempty"`
+	SettledAt       *time.Time            `json:"settled_at,omitempty"`
 }
 
 type WorkerMessageEvent struct {

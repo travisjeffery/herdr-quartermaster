@@ -597,6 +597,8 @@ func TestMCPRoleProfileExhaustiveTable(t *testing.T) {
 	roWorkerTools := []string{
 		"qm_ask",
 		"qm_events_poll",
+		"qm_interface_propose",
+		"qm_interface_respond",
 		"qm_milestone",
 		"qm_query",
 		"qm_question_answer",
@@ -607,6 +609,8 @@ func TestMCPRoleProfileExhaustiveTable(t *testing.T) {
 	mutatingWorkerTools := []string{
 		"qm_ask",
 		"qm_events_poll",
+		"qm_interface_propose",
+		"qm_interface_respond",
 		"qm_lease_acquire",
 		"qm_lease_release",
 		"qm_lease_renew",
@@ -674,6 +678,8 @@ func TestMCPRoleProfileExhaustiveTable(t *testing.T) {
 		"qm_tell",
 		"qm_question_ask",
 		"qm_question_answer",
+		"qm_interface_propose",
+		"qm_interface_respond",
 		"qm_signal_emit",
 		"qm_lease_acquire",
 		"qm_lease_renew",
