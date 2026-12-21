@@ -83,6 +83,18 @@ type coordinationMetrics struct {
 	BroadcastLateJoinerDeliveries int `json:"broadcast_late_joiner_deliveries"`
 	BroadcastsWaiting             int `json:"broadcast_copies_waiting"`
 	BroadcastsCurrent             int `json:"broadcasts_current"`
+	// Worker questions (question.go), as a cohort: the questions asked
+	// in the window, and where those questions stand now. Counting
+	// outcomes on their own stamps would put a question asked before the
+	// window in the numerator and out of the denominator, and the figure
+	// worth reading is what share of questions get an answer at all.
+	// TimeToAnswerMinutes covers the answers that arrived in time.
+	QuestionsAsked      int      `json:"questions_asked"`
+	QuestionsAnswered   int      `json:"questions_answered"`
+	QuestionsDefaulted  int      `json:"questions_defaulted"`
+	QuestionsLate       int      `json:"questions_answered_late"`
+	QuestionsOpen       int      `json:"questions_still_open"`
+	TimeToAnswerMinutes deskDist `json:"time_to_answer_minutes"`
 	// FirstEdit covers fresh worker sessions on parallel tasks that
 	// started in the window; see firstEditMetrics.
 	FirstEdit *firstEditMetrics `json:"first_edit,omitempty"`
@@ -131,6 +143,7 @@ func computeCoordinationMetrics(r coordinationRecords, sessions *tokenSessionRec
 	}
 	in := func(t time.Time) bool { return !t.IsZero() && !t.Before(since) && !t.After(now) }
 	states := map[string]int{}
+	var answerMinutes []float64
 	for _, m := range r.Messages {
 		worker := m.Kind == messageKindWorkerTell || (m.From != nil && m.From.Kind == qmpKindWorker)
 		switch {
@@ -160,6 +173,28 @@ func computeCoordinationMetrics(r coordinationRecords, sessions *tokenSessionRec
 			if m.State == messageQueued {
 				out.BroadcastsWaiting++
 			}
+		case m.Kind == messageKindWorkerQuestion:
+			if in(m.CreatedAt) {
+				out.QuestionsAsked++
+				switch m.State {
+				case messageAnswered:
+					out.QuestionsAnswered++
+					if m.AnsweredAt != nil {
+						answerMinutes = append(answerMinutes, m.AnsweredAt.Sub(m.CreatedAt).Minutes())
+					}
+				case messageDefaulted:
+					out.QuestionsDefaulted++
+					if m.LateAnswerID != "" {
+						out.QuestionsLate++
+					}
+				default:
+					out.QuestionsOpen++
+				}
+			}
+		case m.Kind == messageKindQuestionDelivery || m.Kind == messageKindQuestionAnswer || m.Kind == messageKindQuestionDefault:
+			// The copies and outcomes are counted through their question,
+			// and an answer from a worker mustn't inflate the worker-sent
+			// figure the tell verb is judged by.
 		case worker:
 			if in(m.CreatedAt) {
 				out.WorkerMessages++
@@ -172,6 +207,7 @@ func computeCoordinationMetrics(r coordinationRecords, sessions *tokenSessionRec
 	if len(states) > 0 {
 		out.DigestStates = states
 	}
+	out.TimeToAnswerMinutes = deskDistOf(answerMinutes)
 
 	parallel := parallelTasks(r.Tasks)
 	for _, b := range r.Tasks {
@@ -281,6 +317,15 @@ func renderCoordinationMetrics(b *strings.Builder, c coordinationMetrics, since 
 		fmt.Fprintf(b, "  Plan broadcasts: %d sent, delivered to workers %d %s, of which %d reached a late joiner in its brief or after its task joined the plan (%d still current, %d %s waiting for a worker to come to rest).\n",
 			c.BroadcastsSent, c.BroadcastDeliveries, plural(c.BroadcastDeliveries, "time"),
 			c.BroadcastLateJoinerDeliveries, c.BroadcastsCurrent, c.BroadcastsWaiting, plural(c.BroadcastsWaiting, "copy"))
+	}
+	if c.QuestionsAsked > 0 {
+		fmt.Fprintf(b, "  Worker questions: %d asked, %d answered, %d took the asker's stated default (%d of those had a late answer delivered afterwards), %d still open",
+			c.QuestionsAsked, c.QuestionsAnswered, c.QuestionsDefaulted, c.QuestionsLate, c.QuestionsOpen)
+		if c.TimeToAnswerMinutes.N > 0 {
+			fmt.Fprintf(b, "; time to answer p50 %.0fm, p90 %.0fm, max %.0fm",
+				c.TimeToAnswerMinutes.P50, c.TimeToAnswerMinutes.P90, c.TimeToAnswerMinutes.Max)
+		}
+		b.WriteString(". A default isn't a failure by itself — it's the outcome the asker chose — but a high share of them says recipients can't be reached inside the deadline.\n")
 	}
 	if fe := c.FirstEdit; fe != nil {
 		if fe.Sessions == 0 {

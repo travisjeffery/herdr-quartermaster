@@ -590,12 +590,17 @@ func TestMCPRoleProfileExhaustiveTable(t *testing.T) {
 	}
 
 	// qm_tell is in both worker profiles: it mutates no repo, and
-	// toolTell scopes a worker to its related tasks.
+	// toolTell scopes a worker to its related tasks. The question tools
+	// are there for the same reason; asking needs a stated default, so it
+	// can't leave a worker blocked. The coordinator answers but doesn't
+	// ask, because an answer goes to a task's worker.
 	roWorkerTools := []string{
 		"qm_ask",
 		"qm_events_poll",
 		"qm_milestone",
 		"qm_query",
+		"qm_question_answer",
+		"qm_question_ask",
 		"qm_report_friction",
 		"qm_tell",
 	}
@@ -607,6 +612,8 @@ func TestMCPRoleProfileExhaustiveTable(t *testing.T) {
 		"qm_lease_renew",
 		"qm_milestone",
 		"qm_query",
+		"qm_question_answer",
+		"qm_question_ask",
 		"qm_report_friction",
 		"qm_signal_emit",
 		"qm_tell",
@@ -618,6 +625,7 @@ func TestMCPRoleProfileExhaustiveTable(t *testing.T) {
 		"qm_lease_release",
 		"qm_lease_renew",
 		"qm_query",
+		"qm_question_answer",
 		"qm_report_friction",
 		"qm_run_cancel",
 		"qm_run_reply",
@@ -664,6 +672,8 @@ func TestMCPRoleProfileExhaustiveTable(t *testing.T) {
 		"qm_run_cancel",
 		"qm_run_reply",
 		"qm_tell",
+		"qm_question_ask",
+		"qm_question_answer",
 		"qm_signal_emit",
 		"qm_lease_acquire",
 		"qm_lease_renew",

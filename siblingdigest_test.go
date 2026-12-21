@@ -716,7 +716,7 @@ func TestBriefSiblingTellExampleWorks(t *testing.T) {
 	if err != nil || time.Until(deadline) < 3*time.Hour || time.Until(deadline) > 5*time.Hour {
 		t.Fatalf("deadline %q (%v)", out, err)
 	}
-	for _, want := range []string{`--key b-1-<short-name>`, "--by worker", `"From b-1:`} {
+	for _, want := range []string{`--key b-1-<short>`, "--by worker", `"From b-1:`} {
 		if !strings.Contains(cmd, want) {
 			t.Fatalf("example %q missing %q", cmd, want)
 		}
