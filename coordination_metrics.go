@@ -105,6 +105,18 @@ type coordinationMetrics struct {
 	NegotiationsEscalated int      `json:"negotiations_escalated"`
 	NegotiationsOpen      int      `json:"negotiations_still_open"`
 	NegotiationRounds     deskDist `json:"negotiation_rounds_used"`
+	// File claims (claim.go), as a cohort. ClaimsGranted is the share
+	// nobody had to be asked about, which is the figure that says whether
+	// checking leases and worktrees first is worth it; ClaimsBoundaries
+	// counts releases against a file the owner's task text named.
+	ClaimsMade         int      `json:"claims_made"`
+	ClaimsGranted      int      `json:"claims_granted_unowned"`
+	ClaimsReleased     int      `json:"claims_released"`
+	ClaimsKept         int      `json:"claims_kept"`
+	ClaimsExpired      int      `json:"claims_expired"`
+	ClaimsOpen         int      `json:"claims_still_open"`
+	ClaimsBoundaries   int      `json:"claims_released_against_task_text"`
+	ClaimAnswerMinutes deskDist `json:"claim_time_to_answer_minutes"`
 	// FirstEdit covers fresh worker sessions on parallel tasks that
 	// started in the window; see firstEditMetrics.
 	FirstEdit *firstEditMetrics `json:"first_edit,omitempty"`
@@ -153,7 +165,7 @@ func computeCoordinationMetrics(r coordinationRecords, sessions *tokenSessionRec
 	}
 	in := func(t time.Time) bool { return !t.IsZero() && !t.Before(since) && !t.After(now) }
 	states := map[string]int{}
-	var answerMinutes, negotiationRounds []float64
+	var answerMinutes, negotiationRounds, claimMinutes []float64
 	for _, m := range r.Messages {
 		worker := m.Kind == messageKindWorkerTell || (m.From != nil && m.From.Kind == qmpKindWorker)
 		switch {
@@ -218,6 +230,31 @@ func computeCoordinationMetrics(r coordinationRecords, sessions *tokenSessionRec
 					negotiationRounds = append(negotiationRounds, float64(m.Rounds))
 				}
 			}
+		case m.Kind == messageKindFileClaim:
+			if in(m.CreatedAt) {
+				out.ClaimsMade++
+				switch m.State {
+				case messageGranted:
+					out.ClaimsGranted++
+				case messageReleased:
+					out.ClaimsReleased++
+					if m.Boundary {
+						out.ClaimsBoundaries++
+					}
+				case messageKept:
+					out.ClaimsKept++
+				case messageExpired:
+					out.ClaimsExpired++
+				default:
+					out.ClaimsOpen++
+				}
+				// Time to answer covers the owners who answered, not the
+				// ticker granting an unowned file in one pass.
+				if (m.State == messageReleased || m.State == messageKept) && m.SettledAt != nil {
+					claimMinutes = append(claimMinutes, m.SettledAt.Sub(m.CreatedAt).Minutes())
+				}
+			}
+		case m.Kind == messageKindClaimDelivery || m.Kind == messageKindClaimOutcome:
 		case m.Kind == messageKindNegotiationDelivery || m.Kind == messageKindNegotiationOutcome:
 			// Counted through their negotiation, like a question's copies.
 		case m.Kind == messageKindQuestionDelivery || m.Kind == messageKindQuestionAnswer || m.Kind == messageKindQuestionDefault:
@@ -238,6 +275,7 @@ func computeCoordinationMetrics(r coordinationRecords, sessions *tokenSessionRec
 	}
 	out.TimeToAnswerMinutes = deskDistOf(answerMinutes)
 	out.NegotiationRounds = deskDistOf(negotiationRounds)
+	out.ClaimAnswerMinutes = deskDistOf(claimMinutes)
 
 	parallel := parallelTasks(r.Tasks)
 	for _, b := range r.Tasks {
@@ -364,6 +402,14 @@ func renderCoordinationMetrics(b *strings.Builder, c coordinationMetrics, since 
 			fmt.Fprintf(b, "; rounds used p50 %.0f, max %.0f of 2", c.NegotiationRounds.P50, c.NegotiationRounds.Max)
 		}
 		b.WriteString(". Escalations aren't the cap failing — they're the cap working — but a high share of them says the plan split an interface nobody should have had to negotiate.\n")
+	}
+	if c.ClaimsMade > 0 {
+		fmt.Fprintf(b, "  File claims: %d made, %d granted because nobody owned the file, %d released by the owner (%d of those against a file its task text named), %d kept with a reason, %d expired unanswered, %d still open",
+			c.ClaimsMade, c.ClaimsGranted, c.ClaimsReleased, c.ClaimsBoundaries, c.ClaimsKept, c.ClaimsExpired, c.ClaimsOpen)
+		if c.ClaimAnswerMinutes.N > 0 {
+			fmt.Fprintf(b, "; time to answer p50 %.0fm, p90 %.0fm, max %.0fm", c.ClaimAnswerMinutes.P50, c.ClaimAnswerMinutes.P90, c.ClaimAnswerMinutes.Max)
+		}
+		b.WriteString(". Expired claims are the ones that cost: the claimant still doesn't have the file and the coordinator has to reassign it.\n")
 	}
 	if fe := c.FirstEdit; fe != nil {
 		if fe.Sessions == 0 {

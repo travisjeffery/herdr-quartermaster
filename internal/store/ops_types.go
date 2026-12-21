@@ -573,6 +573,18 @@ type WorkerMessage struct {
 	FinalReason     string                `json:"final_reason,omitempty"`
 	Agreement       string                `json:"agreement,omitempty"`
 	SettledAt       *time.Time            `json:"settled_at,omitempty"`
+
+	// A file claim (claim.go), on its anchor, beside Location (the path)
+	// and Text (why): the lease resource, the claimant's owner guess, the
+	// evidence the ticker resolved the owner from, whether the owner's
+	// task text names the file, and how it ended.
+	Resource     string `json:"resource,omitempty"`
+	Hint         string `json:"owner_hint,omitempty"`
+	Evidence     string `json:"evidence,omitempty"`
+	Boundary     bool   `json:"boundary,omitempty"`
+	LeaseSeconds int64  `json:"lease_seconds,omitempty"`
+	LeaseID      string `json:"lease_id,omitempty"`
+	KeepReason   string `json:"keep_reason,omitempty"`
 }
 
 type WorkerMessageEvent struct {

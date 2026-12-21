@@ -173,6 +173,7 @@ var (
 	}
 	mcpCoordinatorTools = []string{
 		"qm_ask",
+		"qm_claim_respond",
 		"qm_events_poll",
 		"qm_lease_acquire",
 		"qm_lease_release",
@@ -199,6 +200,8 @@ var (
 	// would invite it to become a third round.
 	mcpROWorkerTools = []string{
 		"qm_ask",
+		"qm_claim_file",
+		"qm_claim_respond",
 		"qm_events_poll",
 		"qm_interface_propose",
 		"qm_interface_respond",
@@ -211,6 +214,8 @@ var (
 	}
 	mcpMutatingWorkerTools = []string{
 		"qm_ask",
+		"qm_claim_file",
+		"qm_claim_respond",
 		"qm_events_poll",
 		"qm_interface_propose",
 		"qm_interface_respond",
@@ -1413,6 +1418,10 @@ func (s *mcpServer) dispatchTool(ctx context.Context, name string, raw json.RawM
 		return s.toolInterfacePropose(raw, keys)
 	case "qm_interface_respond":
 		return s.toolInterfaceRespond(raw, keys)
+	case "qm_claim_file":
+		return s.toolClaimFile(raw, keys)
+	case "qm_claim_respond":
+		return s.toolClaimRespond(raw, keys)
 	case "qm_signal_emit":
 		return s.toolSignalEmit(raw, keys)
 	case "qm_lease_acquire":
@@ -3790,6 +3799,8 @@ func scrubMessageRecord(m messageRecord, clientKey string, red *redactionTracker
 	m.Final = red.scrubText(m.Final)
 	m.FinalReason = red.scrubText(m.FinalReason)
 	m.Agreement = red.scrubText(m.Agreement)
+	m.Evidence = red.scrubText(m.Evidence)
+	m.KeepReason = red.scrubText(m.KeepReason)
 	if m.From != nil {
 		cp := *m.From
 		if cp.Kind == qmpKindOperator {
@@ -4628,6 +4639,43 @@ func buildMCPToolDefs(p mcpProfile) []mcpToolDef {
 					"reason":      map[string]any{"type": "string", "description": "Counter only: what the proposal breaks or can't express. Required to counter."},
 				},
 				"required": []string{"negotiation", "action"},
+			},
+			Annotations: wrAnn,
+		},
+		"qm_claim_file": {
+			Name:        "qm_claim_file",
+			Title:       "Claim a File a Sibling Owns",
+			Description: "Claim a repository-relative file another task owns, saying what you must change in it, instead of editing it and finding out at merge time. The ticker checks the leases and who's actually touched the file in a running worktree before it asks anybody: an unowned file comes back as your lease at once, and an owned one goes to its owner, who releases it or keeps it with a reason. Keep working elsewhere meanwhile and don't edit the file yet — the answer, or the claim's expiry, interrupts you. An unanswered claim expires whatever the owner was doing and lands in the coordinator's inbox. Supports optional scoped idempotency_key.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"v":               map[string]any{"type": "integer", "const": qmpVersion},
+					"path":            map[string]any{"type": "string", "description": "The file, repository-relative."},
+					"why":             map[string]any{"type": "string", "description": "What you need to change, and why your task can't land without it. Required."},
+					"owner":           map[string]any{"type": "string", "description": "The related task you believe owns it, when you know. A lease or a worktree that says otherwise wins."},
+					"within":          map[string]any{"type": "string", "description": "How long the owner has to answer (30m by default)."},
+					"for":             map[string]any{"type": "string", "description": "How long you want the lease (2h by default)."},
+					"idempotency_key": map[string]any{"type": "string"},
+				},
+				"required": []string{"path", "why"},
+			},
+			Annotations: wrAnn,
+		},
+		"qm_claim_respond": {
+			Name:        "qm_claim_respond",
+			Title:       "Release or Keep a Claimed File",
+			Description: "Answer a claim on a file that's yours, by its msg- id. Release gives the claimant the lease at once, with the fencing token rising; keep needs a reason saying what's still in flight and when you'll be out, because the claimant has to plan around your answer. Your task stays the authority — if its text names the file, a release surfaces to the coordinator rather than quietly rewriting the plan. The coordinator may answer too, which is how an expired claim gets reassigned as a lease.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"v":      map[string]any{"type": "integer", "const": qmpVersion},
+					"claim":  map[string]any{"type": "string", "description": "The claim's msg- id, from the message that interrupted you."},
+					"action": map[string]any{"type": "string", "enum": []string{"release", "keep"}},
+					"reason": map[string]any{"type": "string", "description": "Keep only: what's still in flight, and when you'll be out. Required to keep."},
+				},
+				"required": []string{"claim", "action"},
 			},
 			Annotations: wrAnn,
 		},

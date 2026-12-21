@@ -596,6 +596,8 @@ func TestMCPRoleProfileExhaustiveTable(t *testing.T) {
 	// ask, because an answer goes to a task's worker.
 	roWorkerTools := []string{
 		"qm_ask",
+		"qm_claim_file",
+		"qm_claim_respond",
 		"qm_events_poll",
 		"qm_interface_propose",
 		"qm_interface_respond",
@@ -608,6 +610,8 @@ func TestMCPRoleProfileExhaustiveTable(t *testing.T) {
 	}
 	mutatingWorkerTools := []string{
 		"qm_ask",
+		"qm_claim_file",
+		"qm_claim_respond",
 		"qm_events_poll",
 		"qm_interface_propose",
 		"qm_interface_respond",
@@ -624,6 +628,7 @@ func TestMCPRoleProfileExhaustiveTable(t *testing.T) {
 	}
 	coordinatorTools := []string{
 		"qm_ask",
+		"qm_claim_respond",
 		"qm_events_poll",
 		"qm_lease_acquire",
 		"qm_lease_release",
@@ -680,6 +685,8 @@ func TestMCPRoleProfileExhaustiveTable(t *testing.T) {
 		"qm_question_answer",
 		"qm_interface_propose",
 		"qm_interface_respond",
+		"qm_claim_file",
+		"qm_claim_respond",
 		"qm_signal_emit",
 		"qm_lease_acquire",
 		"qm_lease_renew",

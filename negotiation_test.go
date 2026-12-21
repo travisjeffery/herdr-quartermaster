@@ -328,7 +328,7 @@ func TestNegotiationVerbsAndTheBriefExample(t *testing.T) {
 		}
 		brief := briefForRole(cfg, b.tasks["b-1"], role, "tj/b-1", "/tmp/wt", "/repos/app", "", "", "")
 		for _, want := range []string{"quartermaster interface propose <id>", "--at \"<where>\"",
-			"two rounds max", "silence takes your default", "shared signature/schema"} {
+			"two rounds, then the coordinator", "silence ends it", "Shared signature/schema"} {
 			if !strings.Contains(brief, want) {
 				t.Fatalf("%s brief missing %q", kind, want)
 			}
