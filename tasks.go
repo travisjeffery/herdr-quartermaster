@@ -595,6 +595,19 @@ func (b Tasks) SetLabel(id, label string, on bool) error {
 	return err
 }
 
+// Close closes a task with the given reason via Postgres when active or the
+// configured tasks CLI otherwise.
+func (b Tasks) Close(id, reason string) error {
+	if rt, pg, err := openRuntimePG(context.Background()); pg || err != nil {
+		if err != nil {
+			return err
+		}
+		return rt.tasks.Close(context.Background(), id, b.effectiveActor(), reason)
+	}
+	_, err := b.run("close", id, "--reason", reason)
+	return err
+}
+
 // TaskCreateOpts configures task creation for helper commands such as
 // chained rollout tasks and spawned reviewer tasks.
 type TaskCreateOpts struct {

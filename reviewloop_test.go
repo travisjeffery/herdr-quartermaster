@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,8 +12,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 )
 
 const (
@@ -1317,13 +1314,80 @@ func TestReviewUncappedDefaultAndExplicitMaxRounds(t *testing.T) {
 	})
 }
 
-func TestV2AuthC_ReviewLoopHelperOnlyViaApplyWait(t *testing.T) {
-	// 1. liveReviewLoopEnv.closeTask refuses unconditionally without ApplyWait (503).
+func TestReviewLoopLiveCleanupClosesReviewerTask(t *testing.T) {
+	stateDir := t.TempDir()
+	binDir := t.TempDir()
+	t.Setenv("QUARTERMASTER_STATE_DIR", stateDir)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv(tasksCommandEnv, "tasks-stub")
+
+	tasksLog := filepath.Join(stateDir, "tasks.log")
+	stubScript := `#!/bin/sh
+echo "$*" >> ` + shellQuote(tasksLog) + `
+case "$1" in
+  show)
+    case "$2" in
+      task-live)
+        printf '%s\n' '[{"id":"task-live","title":"Implementer","status":"in_progress"}]'
+        ;;
+      rev-helper-1)
+        printf '%s\n' '[{"id":"rev-helper-1","title":"Reviewer helper","status":"in_progress","labels":["role:reviewer"]}]'
+        ;;
+      task-other)
+        printf '%s\n' '[{"id":"task-other","title":"Non-reviewer task","status":"in_progress"}]'
+        ;;
+    esac
+    ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(binDir, "tasks-stub"), []byte(stubScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := saveReviewLoop(ReviewLoopState{
+		Version:          reviewLoopSchemaVersion,
+		Task:             "task-live",
+		ReviewerTask:     "rev-helper-1",
+		ReviewerSpawned:  true,
+		SpawnedReviewers: []string{"rev-helper-1", "task-other"},
+		MaxRounds:        2,
+		State:            reviewStatePending,
+		CurrentRound:     1,
+		LastHeadSHA:      testHeadSHA1,
+		Rounds:           []ReviewRound{{Round: 1, HeadSHA: testHeadSHA1}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	liveEnv := liveReviewLoopEnv(defaultConfig(), Herdr{})
-	errLive := liveEnv.closeTask("rev-helper-1", "done")
-	var perrLive *protocol.ProtocolError
-	if !errors.As(errLive, &perrLive) || perrLive.Code != protocol.CodeUnsupportedAuthority || perrLive.HTTPStatus() != http.StatusServiceUnavailable {
-		t.Fatalf("liveReviewLoopEnv.closeTask without ApplyWait must refuse 503, got %v", errLive)
+	res, err := recordReviewVerdict(liveEnv, "task-live", ReviewVerdictInput{
+		Verdict: "can_merge",
+		HeadSHA: testHeadSHA1,
+		Summary: "LGTM",
+	})
+	if err != nil {
+		t.Fatalf("recordReviewVerdict(liveEnv): %v", err)
+	}
+	if !slices.Equal(res.ReviewerClosed, []string{"rev-helper-1"}) {
+		t.Fatalf("expected rev-helper-1 closed, got %v (cleanup=%q)", res.ReviewerClosed, res.ReviewerCleanup)
+	}
+	if strings.Contains(res.ReviewerCleanup, "unsupported_authority") {
+		t.Fatalf("unexpected unsupported_authority in cleanup: %q", res.ReviewerCleanup)
+	}
+	if !strings.Contains(res.ReviewerCleanup, "cleanup refused for task-other (not a reviewer role)") {
+		t.Fatalf("expected non-reviewer task-other to be refused, got cleanup=%q", res.ReviewerCleanup)
+	}
+
+	rawLog, err := os.ReadFile(tasksLog)
+	if err != nil {
+		t.Fatalf("read tasks.log: %v", err)
+	}
+	logText := string(rawLog)
+	if !strings.Contains(logText, "close rev-helper-1 --reason Review passed (can_merge) for task-live round 1/2 at "+short(testHeadSHA1)+": LGTM") {
+		t.Fatalf("expected tasks-stub close call for rev-helper-1, got:\n%s", logText)
+	}
+	if strings.Contains(logText, "close task-other") {
+		t.Fatalf("must never close non-reviewer task-other, got:\n%s", logText)
 	}
 }
 

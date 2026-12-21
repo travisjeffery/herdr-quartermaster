@@ -21,7 +21,6 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/travisjeffery/herdr-quartermaster/internal/protocol"
 	"github.com/travisjeffery/herdr-quartermaster/internal/store"
 )
 
@@ -858,10 +857,7 @@ func liveReviewLoopEnv(cfg Config, h Herdr) reviewLoopEnv {
 		note:       bd.Note,
 		setStatus:  bd.SetStatus,
 		createTask: bd.Create,
-		closeTask: func(id, reason string) error {
-			perr := protocol.RefuseHelperClose("reviewloop")
-			return perr
-		},
+		closeTask:  bd.Close,
 		resolveReviewer: func(id string) (string, error) {
 			return resolve(cfg, hh, id, false)
 		},
