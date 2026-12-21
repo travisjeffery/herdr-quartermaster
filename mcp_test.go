@@ -589,12 +589,15 @@ func TestMCPRoleProfileExhaustiveTable(t *testing.T) {
 		roleReviewer:     {Brief: roleImplementer},
 	}
 
+	// qm_tell is in both worker profiles: it mutates no repo, and
+	// toolTell scopes a worker to its related tasks.
 	roWorkerTools := []string{
 		"qm_ask",
 		"qm_events_poll",
 		"qm_milestone",
 		"qm_query",
 		"qm_report_friction",
+		"qm_tell",
 	}
 	mutatingWorkerTools := []string{
 		"qm_ask",
@@ -606,6 +609,7 @@ func TestMCPRoleProfileExhaustiveTable(t *testing.T) {
 		"qm_query",
 		"qm_report_friction",
 		"qm_signal_emit",
+		"qm_tell",
 	}
 	coordinatorTools := []string{
 		"qm_ask",
@@ -2962,7 +2966,8 @@ func TestMCPRunReplyCoordinatorFloorsCanonicalIDAndRedaction(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// 14. Stage T4-Write: qm_tell (coordinator only, deadlines, scoped idempotency)
+// 14. Stage T4-Write: qm_tell (deadlines, scoped idempotency; a worker's
+// scoped tell is in siblingdigest_test.go)
 
 func TestMCPTellCoordinatorDeadlinesIdempotencyAndSafety(t *testing.T) {
 	stateDir := t.TempDir()

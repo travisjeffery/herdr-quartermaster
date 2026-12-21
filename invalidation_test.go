@@ -10,8 +10,8 @@ import (
 )
 
 type sentNotice struct {
-	task, text, key string
-	notAfter        time.Time
+	task, text, key, kind string
+	notAfter              time.Time
 }
 
 // invalidationFixture is one task with a live worker, a config the test can
@@ -57,12 +57,12 @@ func (f *invalidationFixture) env() invalidationEnv {
 			}
 			return Task{}, fmt.Errorf("%w: %s", errTaskNotFound, id)
 		},
-		send: func(task, text, key string, notAfter time.Time) error {
+		send: func(task, text, key, kind string, notAfter time.Time) (string, error) {
 			if f.sendErr != nil {
-				return f.sendErr
+				return "", f.sendErr
 			}
-			f.sent = append(f.sent, sentNotice{task, text, key, notAfter})
-			return nil
+			f.sent = append(f.sent, sentNotice{task, text, key, kind, notAfter})
+			return fmt.Sprintf("msg-%012d", len(f.sent)), nil
 		},
 		logf: f.t.Logf,
 	}

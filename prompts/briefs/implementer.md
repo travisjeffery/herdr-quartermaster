@@ -4,7 +4,7 @@ Start with `quartermaster task prime` (skip if already injected by a session hoo
 
 Reporting (ticker and coordinator read task state, not your chat):
 - Keep the task current with `quartermaster task note`: findings, decisions, blockers.
-{{if .UseGitHub}}- After opening a PR, run `quartermaster task note {{.ID}} "PR: <url>"` so the ticker tracks checks, reviews, and merge.
+{{template "siblings.md" .}}{{if .UseGitHub}}- After opening a PR, run `quartermaster task note {{.ID}} "PR: <url>"` so the ticker tracks checks, reviews, and merge.
 - Merging follows the task and the profile below, and the mechanics there are the whole rule: native auto-merge only where the base requires an approving review, direct merge only once the ticker reports it ready, never `--admin`, never around a shim. Leave auto-merge off on drafts.
 {{else}}- This repository is not using GitHub forge automation: push on {{if .Branch}}branch `{{.Branch}}`{{else}}your branch{{end}} and record branch, SHA, or review URL in `quartermaster task note {{.ID}}`.
 - Merge into the target branch only when the task or profile calls for it, after tests and any required review pass on the exact current commit.

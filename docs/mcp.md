@@ -66,7 +66,7 @@ launcher environment at startup and on every `tools/call`:
 
 | `--profile` | Required launcher environment | Scope | Tools exposed (`tools/list`) |
 | --- | --- | --- | --- |
-| `investigator`, `reviewer`, or custom `[roles.<name>]` with `brief = "investigator" \| "reviewer"` | `QUARTERMASTER_TASK=<id>` and `QUARTERMASTER_ROLE=<profile>` (no layer env) | Assigned task only (read-only) | `qm_query`, `qm_events_poll`, `qm_ask`, `qm_milestone`, `qm_report_friction` |
+| `investigator`, `reviewer`, or custom `[roles.<name>]` with `brief = "investigator" \| "reviewer"` | `QUARTERMASTER_TASK=<id>` and `QUARTERMASTER_ROLE=<profile>` (no layer env) | Assigned task only (read-only) | `qm_query`, `qm_events_poll`, `qm_ask`, `qm_milestone`, `qm_report_friction`, `qm_tell` (related tasks only) |
 | `implementer` | `QUARTERMASTER_TASK=<id>` and `QUARTERMASTER_ROLE` unset or `"implementer"` (no layer env) | Assigned task only | Read-only worker set above + own-task `qm_signal_emit`, `qm_lease_acquire`, `qm_lease_renew`, `qm_lease_release` |
 | `rollout`, `autoresearch`, or custom mutating `[roles.<name>]` | `QUARTERMASTER_TASK=<id>` and `QUARTERMASTER_ROLE=<profile>` (no layer env) | Assigned task only | Same mutating worker tool set above (own task only) |
 | `coordinator` | `QUARTERMASTER_LAYER=exec` (or `QUARTERMASTER_COORDINATOR_LAYER=exec`), no `QUARTERMASTER_TASK` | Fleet coordination | Fleet-scoped `qm_query`, `qm_events_poll` + `qm_ask`, `qm_report_friction`, `qm_run_cancel` (non-operator queued runs), `qm_run_reply`, `qm_tell`, `qm_signal_emit`, `qm_lease_acquire`, `qm_lease_renew`, `qm_lease_release` (no `qm_run_submit`, no `qm_milestone`) |
@@ -171,7 +171,8 @@ mutating tool:
 
 - **Distinct static role allowlists:** each write capability belongs to a
   specific subset of functional profiles (`qm_run_submit` is `desk`-only;
-  `qm_run_reply` and `qm_tell` are `coordinator`-only; `qm_milestone` is
+  `qm_run_reply` is `coordinator`-only, and `qm_tell` reaches the fleet
+  for the coordinator but only related tasks for a worker; `qm_milestone` is
   worker-only; `qm_signal_emit` and `qm_lease_*` are excluded from read-only
   worker roles and `desk`; `qm_ask` is excluded from `desk`). Keeping them
   separate ensures `tools/list` and static profile allowlists enforce least
@@ -231,10 +232,19 @@ mutating tool:
   Enforces `RunResult` floors (`invalid_result` on failure, including rejecting
   caller-supplied `verified`), Safe URL Handling on `result.changes[].url`,
   desk inbox event delivery, and agent-redacted `WorkRunEnvelope` projection.
-- **`qm_tell`** (`coordinator` profile only): sends a typed, deadline-aware
-  relay message (`next_turn` or dial-gated `interrupt`) to a worker task with
-  optional principal-scoped `idempotency_key`. Stamped strictly as the
-  background coordinator agent (never operator); past `not_after` fails with
+- **`qm_tell`** (`coordinator` and worker profiles): sends a typed,
+  deadline-aware relay message (`next_turn` or `interrupt`) to a worker task
+  with optional principal-scoped `idempotency_key`. The coordinator may tell
+  anyone and is stamped strictly as the background coordinator agent (never
+  operator). A worker may tell only its parent, a sibling, or a task it
+  depends on or that depends on it — the relation comes from the two tasks
+  alone, so nothing in the text can widen it — and its message is stamped as
+  that worker, carries kind `worker_tell`, and is framed in the header as
+  another worker's information rather than an instruction, since task text
+  stays the authority. A worker's message gets a four-hour deadline when
+  `not_after` is omitted (truncated, so a retry under the same key resolves
+  to the same request), because a deadline is what makes a busy recipient
+  hold it instead of refusing it. Past `not_after` fails with
   `message_expired`, busy pane workers without `not_after` fail with
   `worker_working`, and responses scrub `/tap/` and credentialed URLs without
   exposing internal key hashes or foreign IDs.
@@ -262,9 +272,12 @@ mutating tool:
   `qm_run_lookup_by_key`, `qm_run_amend`, and `qm_decision_withdraw` are absent
   from every profile and fail with `-32602` if called directly. Callers poll
   via `qm_query` (`kind: "run"`) or `qm_events_poll`.
-- **Read-only worker roles stay strictly read-only:** `investigator`,
+- **Read-only worker roles stay read-only about the repo:** `investigator`,
   `reviewer`, and read-only custom roles never receive `qm_signal_emit`,
-  `qm_lease_*`, `qm_run_submit`, `qm_run_cancel`, `qm_run_reply`, or `qm_tell`.
+  `qm_lease_*`, `qm_run_submit`, `qm_run_cancel`, or `qm_run_reply`. They do
+  receive `qm_tell`, scoped to related tasks, because telling a sibling that
+  a finding invalidates its premise mutates nothing and an investigator is
+  often the one who knows.
 - **Same-UID caveat:** launcher environment variables (`QUARTERMASTER_TASK`,
   `QUARTERMASTER_ROLE`, `QUARTERMASTER_LAYER`) provide bounded attribution and
   guardrails on a single Unix user account, not cryptographic isolation between

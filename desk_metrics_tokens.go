@@ -119,12 +119,20 @@ type tokenCall struct {
 	Usage tokenUsage
 	// Side marks a call outside the session's main context.
 	Side bool
+	// Tools are the names of the tool calls the message made, in order.
+	// Names only, never arguments: the coordination section needs to
+	// know when a worker first edited, and nothing more.
+	Tools []string
 }
 
 // tokenSession is one session's calls, as read.
 type tokenSession struct {
 	Role, Harness, Session, Label string
 	Calls                         []tokenCall
+	// Truncated marks a session with main-context calls before the read
+	// window, so a first-edit figure never mistakes a resumed session
+	// for a fresh one.
+	Truncated bool
 }
 
 // tokenSessionRecords is what desk metrics read from the session records.
@@ -234,7 +242,7 @@ func readTokenSessions(cfg Config, from time.Time) tokenSessionRecords {
 		if id == "" {
 			id = strings.TrimSuffix(filepath.Base(f.Path), ".jsonl")
 		}
-		recs.Sessions = append(recs.Sessions, tokenSession{Role: f.Role, Harness: tokenHarnessPi, Session: id, Label: f.Label, Calls: r.Calls})
+		recs.Sessions = append(recs.Sessions, tokenSession{Role: f.Role, Harness: tokenHarnessPi, Session: id, Label: f.Label, Calls: r.Calls, Truncated: r.Truncated})
 		recs.DeskSpans = append(recs.DeskSpans, r.Spans...)
 	}
 	root, _ := resolveWorktreeRoot(cfg)
@@ -245,7 +253,7 @@ func readTokenSessions(cfg Config, from time.Time) tokenSessionRecords {
 		}
 	}
 	for _, path := range claudeTokenSessionFiles(root, from) {
-		cwd, calls, err := readClaudeTranscriptUsage(path, from, false)
+		cwd, calls, truncated, err := readClaudeTranscriptUsage(path, from, false)
 		if err != nil {
 			recs.Unreadable++
 			continue
@@ -256,7 +264,7 @@ func readTokenSessions(cfg Config, from time.Time) tokenSessionRecords {
 		}
 		id := strings.TrimSuffix(filepath.Base(path), ".jsonl")
 		for _, sub := range jsonlFiles(filepath.Join(strings.TrimSuffix(path, ".jsonl"), "subagents"), from) {
-			_, side, err := readClaudeTranscriptUsage(sub, from, true)
+			_, side, _, err := readClaudeTranscriptUsage(sub, from, true)
 			if err != nil {
 				recs.Unreadable++
 				continue
@@ -269,7 +277,7 @@ func readTokenSessions(cfg Config, from time.Time) tokenSessionRecords {
 				label = filepath.Base(cwd)
 			}
 		}
-		recs.Sessions = append(recs.Sessions, tokenSession{Role: role, Harness: tokenHarnessClaude, Session: id, Label: label, Calls: calls})
+		recs.Sessions = append(recs.Sessions, tokenSession{Role: role, Harness: tokenHarnessClaude, Session: id, Label: label, Calls: calls, Truncated: truncated})
 	}
 	return recs
 }
@@ -373,16 +381,17 @@ func tokenRoleOfCwd(cwd, root string) string {
 // side when it is a subagent's. Claude Code writes a line per content
 // block, each with its message's usage, so a message counts once, with
 // its last line's usage.
-func readClaudeTranscriptUsage(path string, from time.Time, side bool) (string, []tokenCall, error) {
+func readClaudeTranscriptUsage(path string, from time.Time, side bool) (string, []tokenCall, bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", nil, err
+		return "", nil, false, err
 	}
 	defer f.Close()
 	var (
-		cwd   string
-		calls []tokenCall
-		byID  = map[string]int{}
+		cwd       string
+		calls     []tokenCall
+		truncated bool
+		byID      = map[string]int{}
 	)
 	forEachLine(f, deskDaemonRPCMaxRecord, func(line []byte) bool {
 		if cwd == "" && bytes.Contains(line, []byte(`"cwd":"`)) {
@@ -410,21 +419,39 @@ func readClaudeTranscriptUsage(path string, from time.Time, side bool) (string, 
 					CacheRead  int64 `json:"cache_read_input_tokens"`
 					Output     int64 `json:"output_tokens"`
 				} `json:"usage"`
+				Content []struct {
+					Type string `json:"type"`
+					Name string `json:"name"`
+				} `json:"content"`
 			} `json:"message"`
 		}
-		if json.Unmarshal(line, &e) != nil || e.Type != "assistant" || e.Message.Usage == nil || e.Timestamp.Before(from) {
+		if json.Unmarshal(line, &e) != nil || e.Type != "assistant" || e.Message.Usage == nil {
 			return true
 		}
 		u := tokenUsage{Input: e.Message.Usage.Input, CacheRead: e.Message.Usage.CacheRead, CacheWrite: e.Message.Usage.CacheWrite, Output: e.Message.Usage.Output}
 		if u == (tokenUsage{}) {
 			return true // a synthetic message: no model call
 		}
+		if e.Timestamp.Before(from) {
+			if !side && !e.IsSidechain {
+				truncated = true
+			}
+			return true
+		}
 		c := tokenCall{At: e.Timestamp, Model: e.Message.Model, Usage: u, Side: side || e.IsSidechain}
+		for _, b := range e.Message.Content {
+			if b.Type == "tool_use" && b.Name != "" {
+				c.Tools = append(c.Tools, b.Name)
+			}
+		}
 		key := e.Message.ID
 		if key == "" {
 			key = e.RequestID
 		}
 		if i, ok := byID[key]; ok && key != "" {
+			// A line per content block: keep the last line's usage and
+			// every block's tool.
+			c.Tools = append(calls[i].Tools, c.Tools...)
 			calls[i] = c
 			return true
 		}
@@ -432,7 +459,7 @@ func readClaudeTranscriptUsage(path string, from time.Time, side bool) (string, 
 		calls = append(calls, c)
 		return true
 	})
-	return cwd, calls, nil
+	return cwd, calls, truncated, nil
 }
 
 // piSessionUsage is what desk metrics read from a pi session file.
@@ -441,6 +468,9 @@ type piSessionUsage struct {
 	Calls []tokenCall
 	// Spans are kept when asked for.
 	Spans []deskSessionSpan
+	// Truncated marks main-context calls before the read window (a
+	// fork's copied entries, before its header, don't count).
+	Truncated bool
 }
 
 // piTokenUsage is a pi message's or compaction's usage.
@@ -470,6 +500,7 @@ func readPiSessionUsage(path string, from time.Time, spans bool) (piSessionUsage
 	}
 	defer f.Close()
 	var out piSessionUsage
+	var header time.Time
 	layer2 := map[string]string{} // tool call id -> its Layer 2 call
 	forEachLine(f, deskDaemonRPCMaxRecord, func(line []byte) bool {
 		switch {
@@ -481,6 +512,7 @@ func readPiSessionUsage(path string, from time.Time, spans bool) (piSessionUsage
 			}
 			if json.Unmarshal(line, &h) == nil && h.Type == "session" {
 				out.ID = h.ID
+				header = h.Timestamp
 				if h.Timestamp.After(from) {
 					from = h.Timestamp
 				}
@@ -504,6 +536,10 @@ func readPiSessionUsage(path string, from time.Time, spans bool) (piSessionUsage
 				DurationMs int64         `json:"durationMs"`
 				ToolCallID string        `json:"toolCallId"`
 				ToolName   string        `json:"toolName"`
+				Content    []struct {
+					Type string `json:"type"`
+					Name string `json:"name"`
+				} `json:"content"`
 			} `json:"message"`
 		}
 		if json.Unmarshal(line, &e) != nil {
@@ -521,9 +557,24 @@ func readPiSessionUsage(path string, from time.Time, spans bool) (piSessionUsage
 		}
 		switch m.Role {
 		case "assistant":
-			if m.Usage != nil && !e.Timestamp.Before(from) {
+			if m.Usage != nil {
 				if u := m.Usage.usage(); u != (tokenUsage{}) {
-					out.Calls = append(out.Calls, tokenCall{At: e.Timestamp, Model: m.Model, Usage: u})
+					if e.Timestamp.Before(from) {
+						// Before the header is a fork's copied
+						// source; between header and window is this
+						// session's own earlier work.
+						if header.IsZero() || !e.Timestamp.Before(header) {
+							out.Truncated = true
+						}
+					} else {
+						c := tokenCall{At: e.Timestamp, Model: m.Model, Usage: u}
+						for _, b := range m.Content {
+							if b.Type == "toolCall" && b.Name != "" {
+								c.Tools = append(c.Tools, b.Name)
+							}
+						}
+						out.Calls = append(out.Calls, c)
+					}
 				}
 			}
 			if !spans {
