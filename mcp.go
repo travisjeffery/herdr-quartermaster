@@ -178,6 +178,7 @@ var (
 		"qm_lease_release",
 		"qm_lease_renew",
 		"qm_query",
+		"qm_question_answer",
 		"qm_report_friction",
 		"qm_run_cancel",
 		"qm_run_reply",
@@ -187,12 +188,19 @@ var (
 	// qm_tell rides in both worker profiles: telling a related task's
 	// worker that a finding invalidates its premise mutates no repo, and
 	// an investigator is often the one who knows. toolTell scopes a
-	// worker to its parent, siblings and dependencies.
+	// worker to its parent, siblings and dependencies. The question
+	// tools ride along for the same reason (question.go): asking needs a
+	// stated default, so it can't leave a worker blocked, and answering
+	// is how a recipient keeps that default from standing. The
+	// coordinator gets answering alone, because an answer goes to a
+	// task's worker and the coordinator has no task.
 	mcpROWorkerTools = []string{
 		"qm_ask",
 		"qm_events_poll",
 		"qm_milestone",
 		"qm_query",
+		"qm_question_answer",
+		"qm_question_ask",
 		"qm_report_friction",
 		"qm_tell",
 	}
@@ -204,6 +212,8 @@ var (
 		"qm_lease_renew",
 		"qm_milestone",
 		"qm_query",
+		"qm_question_answer",
+		"qm_question_ask",
 		"qm_report_friction",
 		"qm_signal_emit",
 		"qm_tell",
@@ -1388,6 +1398,10 @@ func (s *mcpServer) dispatchTool(ctx context.Context, name string, raw json.RawM
 		return s.toolRunReply(raw, keys)
 	case "qm_tell":
 		return s.toolTell(raw, keys)
+	case "qm_question_ask":
+		return s.toolQuestionAsk(raw, keys)
+	case "qm_question_answer":
+		return s.toolQuestionAnswer(raw, keys)
 	case "qm_signal_emit":
 		return s.toolSignalEmit(raw, keys)
 	case "qm_lease_acquire":
@@ -3758,6 +3772,7 @@ func scrubMessageRecord(m messageRecord, clientKey string, red *redactionTracker
 	m.Text = red.scrubText(m.Text)
 	m.Reason = red.scrubText(m.Reason)
 	m.Degraded = red.scrubText(m.Degraded)
+	m.Default = red.scrubText(m.Default)
 	if m.From != nil {
 		cp := *m.From
 		if cp.Kind == qmpKindOperator {
@@ -4522,6 +4537,42 @@ func buildMCPToolDefs(p mcpProfile) []mcpToolDef {
 					"idempotency_key":   map[string]any{"type": "string"},
 				},
 				"required": []string{compatTaskKey, "text"},
+			},
+			Annotations: wrAnn,
+		},
+		"qm_question_ask": {
+			Name:        "qm_question_ask",
+			Title:       "Ask a Related Worker",
+			Description: "Ask a related task's worker a question only it can answer, with the default you'll take if nobody does. The default is required, because a question without one leaves you blocked on a worker who may be dead, paused or never dispatched. Keep working on something else meanwhile: the ticker interrupts the recipient, and at the deadline quartermaster interrupts you with the answer or with your own default. A worker may ask only its parent, a sibling, or a task it depends on or that depends on it. Supports optional scoped idempotency_key.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"v":               map[string]any{"type": "integer", "const": qmpVersion},
+					compatTaskKey:     map[string]any{"type": "string", "description": "The related task whose worker can answer."},
+					"text":            map[string]any{"type": "string", "description": "The question, and what you're building on the answer."},
+					"default":         map[string]any{"type": "string", "description": "What you'll assume if nobody answers, and why. Required."},
+					"within":          map[string]any{"type": "string", "description": "How long to wait (30m by default, a day at most)."},
+					"idempotency_key": map[string]any{"type": "string"},
+				},
+				"required": []string{compatTaskKey, "text", "default"},
+			},
+			Annotations: wrAnn,
+		},
+		"qm_question_answer": {
+			Name:        "qm_question_answer",
+			Title:       "Answer a Worker's Question",
+			Description: "Answer a question another worker asked yours, by its msg- id. A short answer now beats a complete one after the deadline, and saying you don't know yet is a real answer. An answer that arrives after the question defaulted is still delivered, labelled late with the default the asker took; a second answer is refused. The coordinator may answer for a recipient who isn't there. Supports optional scoped idempotency_key.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"v":               map[string]any{"type": "integer", "const": qmpVersion},
+					"question":        map[string]any{"type": "string", "description": "The question's msg- id, from the message that interrupted you."},
+					"text":            map[string]any{"type": "string", "description": "The answer, and how you know."},
+					"idempotency_key": map[string]any{"type": "string"},
+				},
+				"required": []string{"question", "text"},
 			},
 			Annotations: wrAnn,
 		},

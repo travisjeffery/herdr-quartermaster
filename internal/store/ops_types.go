@@ -556,6 +556,14 @@ type WorkerMessage struct {
 	LateBroadcasts  []string              `json:"late_broadcasts,omitempty"`
 	Supersedes      []string              `json:"supersedes,omitempty"`
 	SupersededBy    string                `json:"superseded_by,omitempty"`
+	ReplyTo         string                `json:"reply_to,omitempty"`
+	Default         string                `json:"default,omitempty"`
+	Late            bool                  `json:"late,omitempty"`
+	AnswerID        string                `json:"answer_id,omitempty"`
+	AnsweredAt      *time.Time            `json:"answered_at,omitempty"`
+	DefaultedAt     *time.Time            `json:"defaulted_at,omitempty"`
+	LateAnswerID    string                `json:"late_answer_id,omitempty"`
+	LateAt          *time.Time            `json:"late_at,omitempty"`
 }
 
 type WorkerMessageEvent struct {

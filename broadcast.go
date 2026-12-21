@@ -594,7 +594,13 @@ func init() {
 // nothing queued, and it picks the broadcast up when it returns to work,
 // with interrupt urgency, if the broadcast is still current then.
 func (env broadcastEnv) broadcastEligible(th Thread, now time.Time) bool {
-	breaker, parked := env.breaker, env.parked
+	return coordinationEligible(th, now, env.breaker, env.parked)
+}
+
+// coordinationEligible is that check itself, shared by the flows that
+// queue a copy only once a worker is live and working (broadcasts here,
+// questions in question.go).
+func coordinationEligible(th Thread, now time.Time, breaker, parked func(string) bool) bool {
 	if breaker == nil {
 		breaker = breakerTripped
 	}

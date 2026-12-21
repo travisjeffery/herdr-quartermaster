@@ -66,10 +66,10 @@ launcher environment at startup and on every `tools/call`:
 
 | `--profile` | Required launcher environment | Scope | Tools exposed (`tools/list`) |
 | --- | --- | --- | --- |
-| `investigator`, `reviewer`, or custom `[roles.<name>]` with `brief = "investigator" \| "reviewer"` | `QUARTERMASTER_TASK=<id>` and `QUARTERMASTER_ROLE=<profile>` (no layer env) | Assigned task only (read-only) | `qm_query`, `qm_events_poll`, `qm_ask`, `qm_milestone`, `qm_report_friction`, `qm_tell` (related tasks only) |
+| `investigator`, `reviewer`, or custom `[roles.<name>]` with `brief = "investigator" \| "reviewer"` | `QUARTERMASTER_TASK=<id>` and `QUARTERMASTER_ROLE=<profile>` (no layer env) | Assigned task only (read-only) | `qm_query`, `qm_events_poll`, `qm_ask`, `qm_milestone`, `qm_report_friction`, `qm_tell`, `qm_question_ask`, `qm_question_answer` (related tasks only) |
 | `implementer` | `QUARTERMASTER_TASK=<id>` and `QUARTERMASTER_ROLE` unset or `"implementer"` (no layer env) | Assigned task only | Read-only worker set above + own-task `qm_signal_emit`, `qm_lease_acquire`, `qm_lease_renew`, `qm_lease_release` |
 | `rollout`, `autoresearch`, or custom mutating `[roles.<name>]` | `QUARTERMASTER_TASK=<id>` and `QUARTERMASTER_ROLE=<profile>` (no layer env) | Assigned task only | Same mutating worker tool set above (own task only) |
-| `coordinator` | `QUARTERMASTER_LAYER=exec` (or `QUARTERMASTER_COORDINATOR_LAYER=exec`), no `QUARTERMASTER_TASK` | Fleet coordination | Fleet-scoped `qm_query`, `qm_events_poll` + `qm_ask`, `qm_report_friction`, `qm_run_cancel` (non-operator queued runs), `qm_run_reply`, `qm_tell`, `qm_signal_emit`, `qm_lease_acquire`, `qm_lease_renew`, `qm_lease_release` (no `qm_run_submit`, no `qm_milestone`) |
+| `coordinator` | `QUARTERMASTER_LAYER=exec` (or `QUARTERMASTER_COORDINATOR_LAYER=exec`), no `QUARTERMASTER_TASK` | Fleet coordination | Fleet-scoped `qm_query`, `qm_events_poll` + `qm_ask`, `qm_report_friction`, `qm_run_cancel` (non-operator queued runs), `qm_run_reply`, `qm_tell`, `qm_question_answer`, `qm_signal_emit`, `qm_lease_acquire`, `qm_lease_renew`, `qm_lease_release` (no `qm_run_submit`, no `qm_milestone`) |
 | `desk` | `QUARTERMASTER_LAYER=desk`, no `QUARTERMASTER_TASK` | Fleet read + own run submit/cancel | Fleet-scoped `qm_query`, `qm_events_poll` + `qm_report_friction`, `qm_run_submit` (bounded `goal` + single-target `STATUS`) + `qm_run_cancel` (own queued runs only) |
 | `verifier`, `inbox-runner` | **Forbidden** | None | **Fails startup closed** (even if listed in `[roles.<name>]` or when `QUARTERMASTER_INBOX_RUNNER` / `QUARTERMASTER_VERIFIER` is set) |
 
@@ -248,6 +248,21 @@ mutating tool:
   `message_expired`, busy pane workers without `not_after` fail with
   `worker_working`, and responses scrub `/tap/` and credentialed URLs without
   exposing internal key hashes or foreign IDs.
+- **`qm_question_ask` / `qm_question_answer`** (worker profiles, plus
+  `coordinator` for answering): a question to a related task's worker, with
+  the default the asker will take unanswered. `default` is required by the
+  schema and refused blank by the tool, because a question without one
+  leaves a worker blocked on a worker who may be dead, paused or never
+  dispatched. The scope is the `qm_tell` scope, `within` defaults to thirty
+  minutes and caps at a day, and the ticker interrupts the recipient and
+  settles the question at its deadline whether or not anyone answered. An
+  answer names the question's `msg-` id; only the recipient's worker may
+  give one, plus the coordinator stepping in for a worker who isn't there,
+  and the coordinator has no asking tool because an answer goes to a task's
+  worker. A late answer is delivered labelled late rather than dropped, a
+  second answer is refused, and both tools take an optional principal-scoped
+  `idempotency_key` and scrub their responses like `qm_tell`. See
+  [docs/configuration.md](configuration.md#a-question-that-always-ends).
 - **`qm_signal_emit`** (mutating workers own task only; `coordinator` with
   explicit `task`): records an `asserted` coordination signal with optional
   safe evidence URLs / `commit:<sha>` and optional principal-scoped
@@ -275,9 +290,10 @@ mutating tool:
 - **Read-only worker roles stay read-only about the repo:** `investigator`,
   `reviewer`, and read-only custom roles never receive `qm_signal_emit`,
   `qm_lease_*`, `qm_run_submit`, `qm_run_cancel`, or `qm_run_reply`. They do
-  receive `qm_tell`, scoped to related tasks, because telling a sibling that
-  a finding invalidates its premise mutates nothing and an investigator is
-  often the one who knows.
+  receive `qm_tell` and the question tools, scoped to related tasks, because
+  telling a sibling that a finding invalidates its premise mutates nothing
+  and an investigator is often the one who knows. Asking can't block them
+  either: the verb requires the default they'll take unanswered.
 - **Same-UID caveat:** launcher environment variables (`QUARTERMASTER_TASK`,
   `QUARTERMASTER_ROLE`, `QUARTERMASTER_LAYER`) provide bounded attribution and
   guardrails on a single Unix user account, not cryptographic isolation between
