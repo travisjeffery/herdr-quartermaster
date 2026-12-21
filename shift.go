@@ -567,6 +567,7 @@ func buildShiftBriefWithForge(cfg Config, b Task, role EffectiveRole, h ShiftHan
 	// previous session read. A fresh context hasn't read it, which makes
 	// the handoff brief the place it has to appear (broadcast.go).
 	base += liveBroadcastBriefSection(cfg, b, false)
+	base += liveWorkHandoffBriefSection(cfg, b, false)
 	var s strings.Builder
 	s.WriteString(base)
 	fmt.Fprintf(&s, "\n## Shift Handoff (Shift #%d — Fresh Context)\n\n", h.ShiftNumber)

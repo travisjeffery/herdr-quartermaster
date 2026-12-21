@@ -27,7 +27,7 @@ func init() {
 // tellMessageFlagged reports whether a tell carries any message flag, which
 // makes it a message; without one tell is exactly the tell it was.
 func tellMessageFlagged(o messageSendOpts) bool {
-	return o.NotAfter != "" || o.FactsValidUntil != "" || o.Urgency != "" || o.Key != ""
+	return o.NotAfter != "" || o.For != 0 || o.FactsValidUntil != "" || o.Urgency != "" || o.Key != ""
 }
 
 // tellMessageCmd is tell with a message's flags: one status line (held,

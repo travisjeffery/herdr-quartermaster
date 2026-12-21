@@ -117,6 +117,17 @@ type coordinationMetrics struct {
 	ClaimsOpen         int      `json:"claims_still_open"`
 	ClaimsBoundaries   int      `json:"claims_released_against_task_text"`
 	ClaimAnswerMinutes deskDist `json:"claim_time_to_answer_minutes"`
+	// Partial-work handoffs (workhandoff.go), as a cohort. Expired counts
+	// the ones that reached the coordinator unclaimed, including any that
+	// were picked up afterwards, so it doesn't shrink when somebody
+	// finally takes the work. Plan handoffs are their own figure because
+	// they're the case where the receiving task didn't exist yet.
+	HandoffsMade       int      `json:"handoffs_made"`
+	HandoffsPlan       int      `json:"handoffs_left_on_a_plan"`
+	HandoffsPickedUp   int      `json:"handoffs_picked_up"`
+	HandoffsExpired    int      `json:"handoffs_expired_to_coordinator"`
+	HandoffsOpen       int      `json:"handoffs_still_open"`
+	HandoffPickupHours deskDist `json:"handoff_time_to_pickup_hours"`
 	// FirstEdit covers fresh worker sessions on parallel tasks that
 	// started in the window; see firstEditMetrics.
 	FirstEdit *firstEditMetrics `json:"first_edit,omitempty"`
@@ -165,7 +176,7 @@ func computeCoordinationMetrics(r coordinationRecords, sessions *tokenSessionRec
 	}
 	in := func(t time.Time) bool { return !t.IsZero() && !t.Before(since) && !t.After(now) }
 	states := map[string]int{}
-	var answerMinutes, negotiationRounds, claimMinutes []float64
+	var answerMinutes, negotiationRounds, claimMinutes, pickupHours []float64
 	for _, m := range r.Messages {
 		worker := m.Kind == messageKindWorkerTell || (m.From != nil && m.From.Kind == qmpKindWorker)
 		switch {
@@ -254,6 +265,26 @@ func computeCoordinationMetrics(r coordinationRecords, sessions *tokenSessionRec
 					claimMinutes = append(claimMinutes, m.SettledAt.Sub(m.CreatedAt).Minutes())
 				}
 			}
+		case m.Kind == messageKindPartialHandoff:
+			if in(m.CreatedAt) {
+				out.HandoffsMade++
+				if m.Plan {
+					out.HandoffsPlan++
+				}
+				if m.ExpiredAt != nil {
+					out.HandoffsExpired++
+				}
+				switch m.State {
+				case messagePickedUp:
+					out.HandoffsPickedUp++
+					if m.SettledAt != nil {
+						pickupHours = append(pickupHours, m.SettledAt.Sub(m.CreatedAt).Hours())
+					}
+				case messageOpen:
+					out.HandoffsOpen++
+				}
+			}
+		case m.Kind == messageKindWorkHandoffDelivery || m.Kind == messageKindWorkHandoffOutcome:
 		case m.Kind == messageKindClaimDelivery || m.Kind == messageKindClaimOutcome:
 		case m.Kind == messageKindNegotiationDelivery || m.Kind == messageKindNegotiationOutcome:
 			// Counted through their negotiation, like a question's copies.
@@ -276,6 +307,7 @@ func computeCoordinationMetrics(r coordinationRecords, sessions *tokenSessionRec
 	out.TimeToAnswerMinutes = deskDistOf(answerMinutes)
 	out.NegotiationRounds = deskDistOf(negotiationRounds)
 	out.ClaimAnswerMinutes = deskDistOf(claimMinutes)
+	out.HandoffPickupHours = deskDistOf(pickupHours)
 
 	parallel := parallelTasks(r.Tasks)
 	for _, b := range r.Tasks {
@@ -410,6 +442,14 @@ func renderCoordinationMetrics(b *strings.Builder, c coordinationMetrics, since 
 			fmt.Fprintf(b, "; time to answer p50 %.0fm, p90 %.0fm, max %.0fm", c.ClaimAnswerMinutes.P50, c.ClaimAnswerMinutes.P90, c.ClaimAnswerMinutes.Max)
 		}
 		b.WriteString(". Expired claims are the ones that cost: the claimant still doesn't have the file and the coordinator has to reassign it.\n")
+	}
+	if c.HandoffsMade > 0 {
+		fmt.Fprintf(b, "  Partial-work handoffs: %d made (%d left on a plan for whoever picked them up), %d picked up, %d reached the coordinator unclaimed, %d still open",
+			c.HandoffsMade, c.HandoffsPlan, c.HandoffsPickedUp, c.HandoffsExpired, c.HandoffsOpen)
+		if c.HandoffPickupHours.N > 0 {
+			fmt.Fprintf(b, "; time to pickup p50 %.1fh, p90 %.1fh, max %.1fh", c.HandoffPickupHours.P50, c.HandoffPickupHours.P90, c.HandoffPickupHours.Max)
+		}
+		b.WriteString(". Unclaimed handoffs are the ones that cost: the work has no owner, and the risk isn't delay, it's somebody doing it again from scratch.\n")
 	}
 	if fe := c.FirstEdit; fe != nil {
 		if fe.Sessions == 0 {

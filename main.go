@@ -169,9 +169,10 @@ Usage:
   quartermaster tell <task> <text>                     prompt the task's worker: a pi worker over its control
                                                        socket, queued behind a running turn; others typed into
                                                        the pane, only when at rest
-                [--not-after T] [--facts-valid-until T] any of these sends a message (msg- id, typed header):
-                [--urgency next_turn|interrupt]        --not-after holds it until the worker is at rest and drops
-                [--key K] [--json]                     it undelivered after T; interrupt steers a native-RPC
+                [--for 4h | --not-after T]             any of these sends a message (msg- id, typed header):
+                [--facts-valid-until T]                the deadline holds it until the worker is at rest and drops
+                [--urgency next_turn|interrupt]        it undelivered after then; --for says how long it stays true
+                [--key K] [--json]                     and --not-after the moment it stops; interrupt steers a native-RPC
                                                        worker, or a pi worker whose control socket offers it, if
                                                        the steer check passes; message get|cancel <id>
   quartermaster prompt <task>                          the approval prompt the task's worker is showing, with

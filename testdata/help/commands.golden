@@ -31,7 +31,7 @@ Usage of action:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -133,7 +133,7 @@ Usage of answer:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -238,7 +238,7 @@ Usage of board:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -340,7 +340,7 @@ Usage of catchup:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -442,7 +442,7 @@ Usage of close:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -544,7 +544,7 @@ Usage of configure:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -646,7 +646,7 @@ Usage of context:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -748,7 +748,7 @@ Usage of coordinator:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -850,7 +850,7 @@ Usage of desk:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -952,7 +952,7 @@ Usage of digest:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -1054,7 +1054,7 @@ Usage of dispatch:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -1156,7 +1156,7 @@ Usage of executor:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -1258,7 +1258,7 @@ Usage of focus:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -1360,7 +1360,7 @@ Usage of headless:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -1462,7 +1462,7 @@ Usage of host:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -1564,7 +1564,7 @@ Usage of inbox:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -1666,7 +1666,7 @@ Usage of memory:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -1768,7 +1768,7 @@ Usage of plan:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -1870,7 +1870,7 @@ Usage of prompt:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -1972,7 +1972,7 @@ Usage of report:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -2074,7 +2074,7 @@ Usage of resolve:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -2176,7 +2176,7 @@ Usage of resume:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -2278,7 +2278,7 @@ Usage of roles:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -2380,7 +2380,7 @@ Usage of router:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -2482,7 +2482,7 @@ Usage of rpc:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -2584,7 +2584,7 @@ Usage of show:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -2686,7 +2686,7 @@ Usage of stale:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -2788,7 +2788,7 @@ Usage of startup:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -2890,7 +2890,7 @@ Usage of sweep:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -2992,7 +2992,7 @@ Usage of tell:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -3094,7 +3094,7 @@ Usage of tick:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -3196,7 +3196,7 @@ Usage of ticker:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -3298,7 +3298,7 @@ Usage of unconfigure:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -3400,7 +3400,7 @@ Usage of verify:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -3500,7 +3500,7 @@ $ quartermaster prompt
 error: usage: quartermaster prompt <task>
 
 $ quartermaster tell x
-error: usage: quartermaster tell <task> <text> [--not-after T] [--facts-valid-until T] [--urgency next_turn|interrupt] [--key K]
+error: usage: quartermaster tell <task> <text> [--for 4h | --not-after T] [--facts-valid-until T] [--urgency next_turn|interrupt] [--key K]
 
 $ quartermaster answer x
 error: usage: quartermaster answer <task> <choice> --expect <hash> [--question] [--by coordinator|human] [--reason R]
@@ -3551,7 +3551,7 @@ Usage of dispatch:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string
@@ -3654,7 +3654,7 @@ Usage of report:
   -focus
     	focus the new workspace
   -for duration
-    	plan approve: how long the approval lasts (default 1h)
+    	tell: drop the message undelivered after this long (4h); plan approve: how long the approval lasts (default 1h)
   -force
     	resolve even if the task is open, its agent is working or its worktree is dirty; dispatch despite missing needs: or held lock: labels
   -forge string

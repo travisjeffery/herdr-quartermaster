@@ -585,6 +585,22 @@ type WorkerMessage struct {
 	LeaseSeconds int64  `json:"lease_seconds,omitempty"`
 	LeaseID      string `json:"lease_id,omitempty"`
 	KeepReason   string `json:"keep_reason,omitempty"`
+
+	// A partial-work handoff (workhandoff.go), on its anchor, beside Text
+	// (what the work is) and Evidence (what the harness checked itself):
+	// the sender's three caveats, whether it was left on a plan, the branch
+	// and HEAD those caveats describe, and who took it. ExpiredAt survives a
+	// later pickup, because "nobody took this for a day, then somebody did"
+	// is the fact worth keeping.
+	Proven     string     `json:"proven,omitempty"`
+	Unproven   string     `json:"unproven,omitempty"`
+	Stopped    string     `json:"stopped,omitempty"`
+	Plan       bool       `json:"plan,omitempty"`
+	Branch     string     `json:"branch,omitempty"`
+	Head       string     `json:"head,omitempty"`
+	Worktree   string     `json:"worktree,omitempty"`
+	PickedUpBy string     `json:"picked_up_by,omitempty"`
+	ExpiredAt  *time.Time `json:"expired_at,omitempty"`
 }
 
 type WorkerMessageEvent struct {

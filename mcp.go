@@ -175,6 +175,7 @@ var (
 		"qm_ask",
 		"qm_claim_respond",
 		"qm_events_poll",
+		"qm_handoff_pickup",
 		"qm_lease_acquire",
 		"qm_lease_release",
 		"qm_lease_renew",
@@ -203,6 +204,8 @@ var (
 		"qm_claim_file",
 		"qm_claim_respond",
 		"qm_events_poll",
+		"qm_handoff",
+		"qm_handoff_pickup",
 		"qm_interface_propose",
 		"qm_interface_respond",
 		"qm_milestone",
@@ -217,6 +220,8 @@ var (
 		"qm_claim_file",
 		"qm_claim_respond",
 		"qm_events_poll",
+		"qm_handoff",
+		"qm_handoff_pickup",
 		"qm_interface_propose",
 		"qm_interface_respond",
 		"qm_lease_acquire",
@@ -1422,6 +1427,10 @@ func (s *mcpServer) dispatchTool(ctx context.Context, name string, raw json.RawM
 		return s.toolClaimFile(raw, keys)
 	case "qm_claim_respond":
 		return s.toolClaimRespond(raw, keys)
+	case "qm_handoff":
+		return s.toolWorkHandoff(raw, keys)
+	case "qm_handoff_pickup":
+		return s.toolWorkHandoffPickup(raw, keys)
 	case "qm_signal_emit":
 		return s.toolSignalEmit(raw, keys)
 	case "qm_lease_acquire":
@@ -3801,6 +3810,9 @@ func scrubMessageRecord(m messageRecord, clientKey string, red *redactionTracker
 	m.Agreement = red.scrubText(m.Agreement)
 	m.Evidence = red.scrubText(m.Evidence)
 	m.KeepReason = red.scrubText(m.KeepReason)
+	m.Proven = red.scrubText(m.Proven)
+	m.Unproven = red.scrubText(m.Unproven)
+	m.Stopped = red.scrubText(m.Stopped)
 	if m.From != nil {
 		cp := *m.From
 		if cp.Kind == qmpKindOperator {
@@ -4676,6 +4688,45 @@ func buildMCPToolDefs(p mcpProfile) []mcpToolDef {
 					"reason": map[string]any{"type": "string", "description": "Keep only: what's still in flight, and when you'll be out. Required to keep."},
 				},
 				"required": []string{"claim", "action"},
+			},
+			Annotations: wrAnn,
+		},
+
+		"qm_handoff": {
+			Name:        "qm_handoff",
+			Title:       "Hand Partial Work to a Sibling",
+			Description: "Hand work you're leaving half-done to a related task, or leave it on your plan for whoever picks it up when the receiving task doesn't exist yet. What's proven, what isn't and where you stopped are all required, because a handoff without its caveats is a trap; quartermaster adds what it can check itself, which is the branch, its HEAD, the worktree, the dirty files and the commits since the merge-base. You're free of it once it's recorded. A named recipient who's working is interrupted once, everyone else finds it in their brief, and a handoff nobody claims in time goes to the coordinator and stays pickup-able. The branch isn't frozen, so if you keep committing the recipient is told it moved. Supports optional scoped idempotency_key.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"v":               map[string]any{"type": "integer", "const": qmpVersion},
+					"task":            map[string]any{"type": "string", "description": "The related task taking it, or your parent task with plan set."},
+					"text":            map[string]any{"type": "string", "description": "What the work is."},
+					"proven":          map[string]any{"type": "string", "description": "What you checked, and how. Required; nothing proven is a real answer."},
+					"unproven":        map[string]any{"type": "string", "description": "What you didn't check. Required."},
+					"stopped":         map[string]any{"type": "string", "description": "Where you stopped, and what the next step was. Required."},
+					"plan":            map[string]any{"type": "boolean", "description": "Leave it on your plan instead of naming a recipient. It rides briefs and interrupts nobody."},
+					"within":          map[string]any{"type": "string", "description": "How long before the coordinator hears nobody claimed it (24h by default)."},
+					"idempotency_key": map[string]any{"type": "string"},
+				},
+				"required": []string{"task", "text", "proven", "unproven", "stopped"},
+			},
+			Annotations: wrAnn,
+		},
+		"qm_handoff_pickup": {
+			Name:        "qm_handoff_pickup",
+			Title:       "Pick Up Partial Work",
+			Description: "Claim a partial-work handoff by its msg- id, so nobody else takes the same branch. The answer carries the caveats and the branch evidence, and it says plainly when the branch has moved since the handoff. Verify what you inherited before you build on it: proven is the sender's claim, not something quartermaster watched happen. The coordinator may pick one up for a named task, which is how an unclaimed handoff gets placed.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"v":       map[string]any{"type": "integer", "const": qmpVersion},
+					"handoff": map[string]any{"type": "string", "description": "The handoff's msg- id, from your brief or the message that interrupted you."},
+					"task":    map[string]any{"type": "string", "description": "Coordinator only: the task taking the work."},
+				},
+				"required": []string{"handoff"},
 			},
 			Annotations: wrAnn,
 		},

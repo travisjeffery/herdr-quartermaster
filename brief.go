@@ -44,6 +44,10 @@ func workerBrief(cfg Config, b Task, role EffectiveRole, roleInstructions string
 	// minute into the turn (broadcast.go). Nothing is printed, and the
 	// task store isn't even listed, when no broadcast is current.
 	text += liveBroadcastBriefSection(cfg, b, p.Preview)
+	// Partial work named to this task, or left unclaimed on its plan, for
+	// the same reason: a worker dispatched after somebody put the work down
+	// is the one most likely to do it again from scratch (workhandoff.go).
+	text += liveWorkHandoffBriefSection(cfg, b, p.Preview)
 	if p.RPC {
 		text += rpcTransportBrief
 	}
