@@ -193,10 +193,15 @@ var (
 	// stated default, so it can't leave a worker blocked, and answering
 	// is how a recipient keeps that default from standing. The
 	// coordinator gets answering alone, because an answer goes to a
-	// task's worker and the coordinator has no task.
+	// task's worker and the coordinator has no task. Interface
+	// negotiation is workers alone for a stronger reason: the coordinator
+	// decides escalations with a tell or a broadcast, and a respond tool
+	// would invite it to become a third round.
 	mcpROWorkerTools = []string{
 		"qm_ask",
 		"qm_events_poll",
+		"qm_interface_propose",
+		"qm_interface_respond",
 		"qm_milestone",
 		"qm_query",
 		"qm_question_answer",
@@ -207,6 +212,8 @@ var (
 	mcpMutatingWorkerTools = []string{
 		"qm_ask",
 		"qm_events_poll",
+		"qm_interface_propose",
+		"qm_interface_respond",
 		"qm_lease_acquire",
 		"qm_lease_release",
 		"qm_lease_renew",
@@ -1402,6 +1409,10 @@ func (s *mcpServer) dispatchTool(ctx context.Context, name string, raw json.RawM
 		return s.toolQuestionAsk(raw, keys)
 	case "qm_question_answer":
 		return s.toolQuestionAnswer(raw, keys)
+	case "qm_interface_propose":
+		return s.toolInterfacePropose(raw, keys)
+	case "qm_interface_respond":
+		return s.toolInterfaceRespond(raw, keys)
 	case "qm_signal_emit":
 		return s.toolSignalEmit(raw, keys)
 	case "qm_lease_acquire":
@@ -3773,6 +3784,12 @@ func scrubMessageRecord(m messageRecord, clientKey string, red *redactionTracker
 	m.Reason = red.scrubText(m.Reason)
 	m.Degraded = red.scrubText(m.Degraded)
 	m.Default = red.scrubText(m.Default)
+	m.Location = red.scrubText(m.Location)
+	m.Counter = red.scrubText(m.Counter)
+	m.CounterReason = red.scrubText(m.CounterReason)
+	m.Final = red.scrubText(m.Final)
+	m.FinalReason = red.scrubText(m.FinalReason)
+	m.Agreement = red.scrubText(m.Agreement)
 	if m.From != nil {
 		cp := *m.From
 		if cp.Kind == qmpKindOperator {
@@ -4573,6 +4590,44 @@ func buildMCPToolDefs(p mcpProfile) []mcpToolDef {
 					"idempotency_key": map[string]any{"type": "string"},
 				},
 				"required": []string{"question", "text"},
+			},
+			Annotations: wrAnn,
+		},
+		"qm_interface_propose": {
+			Name:        "qm_interface_propose",
+			Title:       "Propose a Shared Interface",
+			Description: "Settle a shared signature or schema with a related task's worker before either of you builds on a guess, in at most two rounds. State the interface itself, where it lives, and the default you'll build unanswered; all three are required, because silence has to end this too. The other worker can accept or counter once with a reason. Silence in round one puts your default in force; two rounds without agreement escalate both positions to the coordinator while you both keep building on that default. Keep working on what doesn't depend on the answer meanwhile. Supports optional scoped idempotency_key.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"v":               map[string]any{"type": "integer", "const": qmpVersion},
+					compatTaskKey:     map[string]any{"type": "string", "description": "The related task whose worker builds on the other side."},
+					"text":            map[string]any{"type": "string", "description": "The signature or schema itself, in full."},
+					"at":              map[string]any{"type": "string", "description": "Where the interface lives. Required."},
+					"default":         map[string]any{"type": "string", "description": "What you'll build if nobody answers. Required."},
+					"within":          map[string]any{"type": "string", "description": "How long a round waits (30m by default, a day at most)."},
+					"idempotency_key": map[string]any{"type": "string"},
+				},
+				"required": []string{compatTaskKey, "text", "at", "default"},
+			},
+			Annotations: wrAnn,
+		},
+		"qm_interface_respond": {
+			Name:        "qm_interface_respond",
+			Title:       "Accept or Counter an Interface",
+			Description: "Take your one move in an interface negotiation, by its msg- id. Accept settles on whatever is on the table and writes the agreement on both tasks. Counter needs the interface you'd accept, in full, plus a reason saying what the proposal breaks; two rounds is the whole budget and the harness enforces it, so countering back in round two sends no third round — it records your final position and escalates both positions to the coordinator, and both workers build on the stated default meanwhile.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"v":           map[string]any{"type": "integer", "const": qmpVersion},
+					"negotiation": map[string]any{"type": "string", "description": "The negotiation's msg- id, from the message that interrupted you."},
+					"action":      map[string]any{"type": "string", "enum": []string{"accept", "counter"}},
+					"text":        map[string]any{"type": "string", "description": "Counter only: the interface you'd accept, in full."},
+					"reason":      map[string]any{"type": "string", "description": "Counter only: what the proposal breaks or can't express. Required to counter."},
+				},
+				"required": []string{"negotiation", "action"},
 			},
 			Annotations: wrAnn,
 		},
