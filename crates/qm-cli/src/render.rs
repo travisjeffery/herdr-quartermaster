@@ -1,8 +1,8 @@
 use std::fmt::Write as _;
 
 use qm_store::{
-    CatchupData, ConfigCheck, DigestCheckResult, ScheduleEntry, SchemaStatus, TableCounts,
-    TaskDetail, TaskSummary,
+    CatchupData, ConfigCheck, DigestCheckResult, LeaseResult, ResourceLease, ScheduleEntry,
+    SchemaStatus, TableCounts, TaskDetail, TaskHold, TaskNote, TaskSummary, LEASE_STATE_HELD,
 };
 use serde::Serialize;
 
@@ -419,4 +419,269 @@ fn truncate(s: &str, max_chars: usize) -> String {
     } else {
         prefix
     }
+}
+
+#[derive(Debug, Serialize)]
+pub struct TaskStatusOutput {
+    pub id: String,
+    pub status: String,
+    pub assignee: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LabelChangeOutput {
+    pub id: String,
+    pub action: String,
+    pub labels: Vec<String>,
+    pub current_labels: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DepChangeOutput {
+    pub id: String,
+    pub action: String,
+    pub depends_on: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dep_type: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HoldClearOutput {
+    pub task_id: String,
+    pub cleared: bool,
+}
+
+pub fn render_created_task(task: &TaskDetail) -> String {
+    let mut out = format!(
+        "Created {} (status={}, P{}, {}): {}\n",
+        task.id,
+        task.status,
+        task.priority,
+        task.issue_type,
+        single_line(&task.title)
+    );
+    if let Some(parent) = &task.parent_id {
+        let _ = writeln!(out, "  parent: {parent}");
+    }
+    if let Some(repo) = &task.repo {
+        let _ = writeln!(out, "  repo: {repo}");
+    }
+    if !task.assignee.is_empty() {
+        let _ = writeln!(out, "  assignee: {}", task.assignee);
+    }
+    if !task.labels.is_empty() {
+        let _ = writeln!(out, "  labels: {}", task.labels.join(", "));
+    }
+    out
+}
+
+pub fn render_added_note(task_id: &str, note: &TaskNote) -> String {
+    let actor = non_empty_or(&note.actor, "unknown");
+    format!(
+        "Added note #{} to {} (by {}, {})\n",
+        note.seq, task_id, actor, note.created_at
+    )
+}
+
+pub fn render_status_change(out_data: &TaskStatusOutput) -> String {
+    format!("Updated {}: status -> {}\n", out_data.id, out_data.status)
+}
+
+pub fn render_claimed(out_data: &TaskStatusOutput) -> String {
+    format!(
+        "Claimed {}: status -> {}, assignee -> {}\n",
+        out_data.id, out_data.status, out_data.assignee
+    )
+}
+
+pub fn render_unclaimed(out_data: &TaskStatusOutput) -> String {
+    format!(
+        "Unclaimed {}: status -> {}, assignee -> (none)\n",
+        out_data.id, out_data.status
+    )
+}
+
+pub fn render_label_change(out_data: &LabelChangeOutput) -> String {
+    let verb = if out_data.action == "add" {
+        "Added"
+    } else {
+        "Removed"
+    };
+    let current = if out_data.current_labels.is_empty() {
+        "(none)".to_string()
+    } else {
+        out_data.current_labels.join(", ")
+    };
+    format!(
+        "{verb} label(s) {} on {} (labels: {current})\n",
+        out_data.labels.join(", "),
+        out_data.id
+    )
+}
+
+pub fn render_dep_change(out_data: &DepChangeOutput) -> String {
+    if out_data.action == "add" {
+        let kind = out_data.dep_type.as_deref().unwrap_or("blocks");
+        format!(
+            "Added dependency: {} depends on {} ({kind})\n",
+            out_data.id, out_data.depends_on
+        )
+    } else if let Some(kind) = &out_data.dep_type {
+        format!(
+            "Removed dependency: {} no longer depends on {} ({kind})\n",
+            out_data.id, out_data.depends_on
+        )
+    } else {
+        format!(
+            "Removed dependency: {} no longer depends on {}\n",
+            out_data.id, out_data.depends_on
+        )
+    }
+}
+
+pub fn render_hold_set(hold: &TaskHold) -> String {
+    let by = non_empty_or(&hold.by_actor, "unknown");
+    if hold.reason.trim().is_empty() {
+        format!("Held {} (by {}, {})\n", hold.task_id, by, hold.created_at)
+    } else {
+        format!(
+            "Held {} (by {}, {}): {}\n",
+            hold.task_id,
+            by,
+            hold.created_at,
+            single_line(&hold.reason)
+        )
+    }
+}
+
+pub fn render_hold_clear(out_data: &HoldClearOutput) -> String {
+    if out_data.cleared {
+        format!("Cleared hold on {}\n", out_data.task_id)
+    } else {
+        format!("No active hold on {}\n", out_data.task_id)
+    }
+}
+
+pub fn render_hold_show(task_id: &str, hold: Option<&TaskHold>) -> String {
+    match hold {
+        Some(h) => {
+            let by = non_empty_or(&h.by_actor, "unknown");
+            let mut out = format!("{}  held by {} at {}\n", h.task_id, by, h.created_at);
+            if !h.reason.trim().is_empty() {
+                let _ = writeln!(out, "  reason: {}", single_line(&h.reason));
+            }
+            if let Some(job_id) = &h.job_id {
+                let _ = writeln!(out, "  job: {job_id}");
+            }
+            out
+        }
+        None => format!("No active hold on {task_id}\n"),
+    }
+}
+
+pub fn render_holds(holds: &[TaskHold]) -> String {
+    if holds.is_empty() {
+        return "No active holds.\n".to_string();
+    }
+    let id_w = holds
+        .iter()
+        .map(|h| h.task_id.len())
+        .max()
+        .unwrap_or(4)
+        .max("TASK".len());
+    let by_w = holds
+        .iter()
+        .map(|h| non_empty_or(&h.by_actor, "-").len())
+        .max()
+        .unwrap_or(2)
+        .max("BY".len());
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{:<id_w$}  {:<by_w$}  {:<27}  REASON",
+        "TASK", "BY", "SINCE"
+    );
+    for h in holds {
+        let _ = writeln!(
+            out,
+            "{:<id_w$}  {:<by_w$}  {:<27}  {}",
+            h.task_id,
+            non_empty_or(&h.by_actor, "-"),
+            h.created_at,
+            single_line(&h.reason)
+        );
+    }
+    out
+}
+
+pub fn render_lease_result(res: &LeaseResult) -> String {
+    let l = &res.lease;
+    let suffix = if res.deduped { " (deduped)" } else { "" };
+    match res.outcome.as_str() {
+        "acquired" => format!(
+            "Acquired lease {} on {} for {} (fencing {}, expires {}){suffix}\n",
+            l.id, l.resource, l.holder.task, l.fencing, l.expires_at
+        ),
+        "already_held" => format!(
+            "Lease {} on {} already held by {} (fencing {}, expires {}){suffix}\n",
+            l.id, l.resource, l.holder.task, l.fencing, l.expires_at
+        ),
+        "renewed" => format!(
+            "Renewed lease {} on {} for {} (fencing {}, expires {}){suffix}\n",
+            l.id, l.resource, l.holder.task, l.fencing, l.expires_at
+        ),
+        "released" => format!(
+            "Released lease {} on {} (fencing {}){suffix}\n",
+            l.id, l.resource, l.fencing
+        ),
+        "already_ended" => format!(
+            "Lease {} on {} had already ended (state={}){suffix}\n",
+            l.id,
+            non_empty_or(&l.resource, "-"),
+            l.state
+        ),
+        other => format!(
+            "Lease {} on {}: {other} (state={}, fencing {}){suffix}\n",
+            l.id, l.resource, l.state, l.fencing
+        ),
+    }
+}
+
+pub fn render_lease_line(l: &ResourceLease) -> String {
+    let state = if l.state == LEASE_STATE_HELD {
+        format!("held by {} until {}", l.holder.task, l.expires_at)
+    } else if let Some(ended) = &l.ended_at {
+        format!(
+            "{} by {} at {} ({})",
+            l.state,
+            l.holder.task,
+            ended,
+            non_empty_or(&l.end_reason, "-")
+        )
+    } else {
+        format!(
+            "{} by {} ({})",
+            l.state,
+            l.holder.task,
+            non_empty_or(&l.end_reason, "-")
+        )
+    };
+    let mut line = format!("{}  {}  {}  fencing {}", l.resource, state, l.id, l.fencing);
+    if !l.purpose.trim().is_empty() {
+        let _ = write!(line, "  {}", truncate(&single_line(&l.purpose), 80));
+    }
+    line.push('\n');
+    line
+}
+
+pub fn render_leases(leases: &[ResourceLease]) -> String {
+    if leases.is_empty() {
+        return "No leases found.\n".to_string();
+    }
+    let mut out = String::new();
+    for l in leases {
+        out.push_str(&render_lease_line(l));
+    }
+    out
 }

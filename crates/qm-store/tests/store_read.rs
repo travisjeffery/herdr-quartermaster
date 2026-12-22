@@ -6,8 +6,12 @@ use qm_store::{
     EXPECTED_SCHEMA_VERSION,
 };
 use serde::Deserialize;
+use tokio_postgres::{Config as PgConfig, NoTls};
 
 const DEFAULT_SCRATCH_DB: &str = "quartermaster_phase0";
+// Shared/exclusive Postgres advisory lock key coordinating Phase 1 snapshot
+// read tests with Phase 2 scratch write tests during parallel `cargo test --workspace`.
+const PHASE0_TEST_LOCK_KEY: i64 = 0x514d_5048_4153_4532;
 
 #[derive(Deserialize)]
 struct StoreSnapshot {
@@ -64,10 +68,44 @@ fn scratch_config() -> ConnectConfig {
     ConnectConfig::new(host, dbname, user)
 }
 
-async fn connect_scratch_or_skip(test_name: &str) -> Option<Store> {
+struct SharedLockGuard {
+    _client: tokio_postgres::Client,
+    _conn_task: tokio::task::JoinHandle<()>,
+}
+
+async fn acquire_shared_test_lock(cfg: &ConnectConfig) -> SharedLockGuard {
+    let mut pg_cfg = PgConfig::new();
+    pg_cfg.host(&cfg.host);
+    pg_cfg.dbname(&cfg.dbname);
+    pg_cfg.user(&cfg.user);
+    pg_cfg.options("-c default_transaction_read_only=on");
+    let (client, connection) = pg_cfg
+        .connect(NoTls)
+        .await
+        .expect("connect for shared advisory lock");
+    let conn_task = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    client
+        .execute(
+            "SELECT pg_advisory_lock_shared($1)",
+            &[&PHASE0_TEST_LOCK_KEY],
+        )
+        .await
+        .expect("acquire shared advisory lock");
+    SharedLockGuard {
+        _client: client,
+        _conn_task: conn_task,
+    }
+}
+
+async fn connect_scratch_or_skip(test_name: &str) -> Option<(Store, SharedLockGuard)> {
     let cfg = scratch_config();
     match Store::connect(cfg.clone()).await {
-        Ok(store) => Some(store),
+        Ok(store) => {
+            let guard = acquire_shared_test_lock(&cfg).await;
+            Some((store, guard))
+        }
         Err(StoreError::CannotConnect { detail, .. }) => {
             eprintln!(
                 "skipping {test_name}: could not connect to postgres (host={}, dbname={}): {detail}",
@@ -81,7 +119,7 @@ async fn connect_scratch_or_skip(test_name: &str) -> Option<Store> {
 
 #[tokio::test]
 async fn store_read_matches_phase0_snapshot_and_digests() {
-    let Some(store) =
+    let Some((store, _lock)) =
         connect_scratch_or_skip("store_read_matches_phase0_snapshot_and_digests").await
     else {
         return;
@@ -166,7 +204,8 @@ async fn store_read_matches_phase0_snapshot_and_digests() {
 
 #[tokio::test]
 async fn store_read_task_detail_catchup_and_schedules() {
-    let Some(store) = connect_scratch_or_skip("store_read_task_detail_catchup_and_schedules").await
+    let Some((store, _lock)) =
+        connect_scratch_or_skip("store_read_task_detail_catchup_and_schedules").await
     else {
         return;
     };
