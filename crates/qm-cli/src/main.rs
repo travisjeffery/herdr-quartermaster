@@ -1,36 +1,40 @@
 //! Rust Quartermaster CLI (`quartermaster-rs`).
 //!
-//! Designed fresh for the Herdr/harness workflow against the existing
-//! Quartermaster Postgres store. Read commands stay on forced read-only
-//! sessions ([`Store`]); write commands open an explicit [`WriteStore`] gated
-//! by the strangler-period live-write guard.
+//! Backed by the clean-slate Rust-owned `qm` Postgres schema (v1). Read
+//! commands stay on forced read-only sessions ([`Store`]); write commands open
+//! an explicit [`WriteStore`] gated by the strangler-period live-write guard.
 
 mod render;
 
 use std::process::ExitCode;
+use std::time::SystemTime;
 
 use clap::{Parser, Subcommand};
 use qm_store::{
     check_config, check_live_write_guard, default_config_path, default_schedules_dir,
-    parse_duration_seconds, repo_key_from_labels, ConnectConfig, CreateTaskInput,
-    LeaseAcquireInput, LeaseActor, LeaseReleaseInput, LeaseRenewInput, QmConfig, SetTaskHoldInput,
-    Store, StoreError, TaskListFilter, WriteStore, DEFAULT_PG_DB, QM_CONFIG_ENV,
+    is_valid_task_status, load_config_from_path, parse_duration_seconds,
+    parse_timestamp_or_duration, validate_writable_status, ClaimTaskInput, ConnectConfig,
+    CreateTaskInput, DomainError, LeaseAcquireInput, LeaseReleaseInput, LeaseRenewInput, QmConfig,
+    SetHoldInput, Store, StoreError, TaskListFilter, UnclaimTaskInput, WriteStore, DEFAULT_PG_DB,
+    QM_CONFIG_ENV,
 };
 use render::{
     render_added_note, render_catchup, render_claimed, render_created_task, render_dep_change,
-    render_doctor, render_hold_clear, render_hold_set, render_hold_show, render_holds,
-    render_label_change, render_lease_line, render_lease_result, render_leases, render_schedules,
-    render_status_change, render_task_detail, render_tasks, render_unclaimed, DepChangeOutput,
-    DoctorConnection, DoctorReport, HoldClearOutput, LabelChangeOutput, TaskStatusOutput,
+    render_doctor, render_events, render_hold_clear, render_hold_set, render_hold_show,
+    render_holds, render_import, render_init, render_label_change, render_lease_line,
+    render_lease_result, render_leases, render_schedules, render_status_change, render_task_detail,
+    render_tasks, render_unclaimed, DepChangeOutput, DoctorConnection, DoctorReport,
+    HoldClearOutput, LabelChangeOutput, TaskClaimOutput, TaskStatusOutput,
 };
 use serde::Serialize;
 
 const DEFAULT_NOTES_LIMIT: i64 = 20;
+const DEFAULT_EVENTS_LIMIT: i64 = 50;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "quartermaster-rs",
-    about = "Quartermaster CLI backed by the Postgres store",
+    about = "Quartermaster CLI backed by the v1 qm Postgres store",
     version
 )]
 struct Cli {
@@ -44,11 +48,28 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Initialize or migrate the target database to the Rust-owned qm v1 schema
+    Init,
+    /// One-time read-only import from a legacy Go qm_core database into an empty qm v1 store
+    Import {
+        /// Legacy Postgres socket directory (default: $QM_PG_SOCKET or /run/user/1000/qm-pg)
+        #[arg(long)]
+        from_socket: Option<String>,
+        /// Legacy database name to read from (strictly read-only)
+        #[arg(long)]
+        from_db: String,
+        /// Legacy Postgres user (default: $QM_PG_USER or tj)
+        #[arg(long)]
+        from_user: Option<String>,
+    },
     /// List tasks (non-closed by default)
     Tasks {
-        /// Filter by status (open, in_progress, blocked, needs_me, paused, closed, or all)
+        /// Filter by status (open, in_progress, blocked, needs_me, closed, or all)
         #[arg(long)]
         status: Option<String>,
+        /// Filter by repository key
+        #[arg(long)]
+        repo: Option<String>,
         /// Maximum number of tasks to return
         #[arg(long)]
         limit: Option<i64>,
@@ -61,14 +82,29 @@ enum Command {
         #[arg(long, default_value_t = DEFAULT_NOTES_LIMIT)]
         notes_limit: i64,
     },
-    /// Show operator catch-up summary: status counts, needs-you queue, recently closed
+    /// Show operator catch-up summary: status counts, holds, needs-you queue, recently closed
     Catchup,
-    /// List configured schedules alongside run state from qm_core.schedule_runs
+    /// List configured schedules alongside run state from qm.schedule_runs
     Schedules,
-    /// Check store connectivity, schema version, counts, config parsing, and plan digests
+    /// Inspect the canonical append-only qm.events log (read-only)
+    Events {
+        /// Only return events with seq > after_seq
+        #[arg(long, default_value_t = 0)]
+        after_seq: i64,
+        /// Filter by entity type (task, lease, store, ...)
+        #[arg(long)]
+        entity_type: Option<String>,
+        /// Filter by entity ID
+        #[arg(long)]
+        entity_id: Option<String>,
+        /// Maximum number of events to return
+        #[arg(long, default_value_t = DEFAULT_EVENTS_LIMIT)]
+        limit: i64,
+    },
+    /// Check store connectivity, qm schema version, table counts, and config parsing
     Doctor,
 
-    /// Create a new open task
+    /// Create a new open task with a flat opaque ID (t-<6>)
     Create {
         /// Task title
         #[arg(required = true, num_args = 1..)]
@@ -88,27 +124,27 @@ enum Command {
         /// Acceptance criteria
         #[arg(long, allow_hyphen_values = true)]
         acceptance: Option<String>,
-        /// Parent task ID
+        /// First-class repository key (inherited from parent when omitted)
+        #[arg(long)]
+        repo: Option<String>,
+        /// Parent task ID (stored on tasks.parent_id)
         #[arg(long)]
         parent: Option<String>,
-        /// Initial assignee
-        #[arg(short = 'a', long)]
-        assignee: Option<String>,
+        /// Initial claim holder (starts at claim_fencing = 1)
+        #[arg(long)]
+        claimed_by: Option<String>,
         /// Labels (repeatable or comma-separated)
         #[arg(short = 'l', long = "label")]
         labels: Vec<String>,
         /// Blocking dependency task IDs (repeatable or comma-separated)
         #[arg(long = "dep")]
         deps: Vec<String>,
-        /// Repository key (adds repo:<key> label and drives default ID prefix)
-        #[arg(long)]
-        repo: Option<String>,
-        /// Explicit ID prefix override
-        #[arg(long)]
-        prefix: Option<String>,
-        /// Explicit exact task ID (top-level tasks only; fails on collision)
+        /// Explicit exact task ID (fails on collision)
         #[arg(long)]
         id: Option<String>,
+        /// Actor recorded in the audit event
+        #[arg(long)]
+        actor: Option<String>,
     },
     /// Append a note to a task
     Note {
@@ -121,42 +157,54 @@ enum Command {
         #[arg(long)]
         actor: Option<String>,
     },
-    /// Change a task's status (open, in_progress, blocked, needs_me, paused; refuses closed)
+    /// Change a task's status (open, in_progress, blocked, needs_me; refuses closed and paused)
     Status {
         /// Task identifier
         id: String,
         /// New status
         status: String,
+        /// Actor recorded in the audit event
+        #[arg(long)]
+        actor: Option<String>,
     },
-    /// Atomically claim a task (assigns actor and moves to in_progress)
+    /// Atomically claim a task with a monotonic fencing token and optional TTL
     Claim {
         /// Task identifier
         id: String,
         /// Actor claiming the task (default: $QUARTERMASTER_ACTOR or OS user)
         #[arg(long)]
         actor: Option<String>,
+        /// Optional claim lease TTL (1m to 7d, e.g. 30m, 4h)
+        #[arg(long)]
+        ttl: Option<String>,
     },
-    /// Release a task claim (clears assignee and returns to open)
+    /// Release a task claim (optionally guarded by fencing token)
     Unclaim {
         /// Task identifier
         id: String,
+        /// Expected current claim_fencing token (fails on mismatch)
+        #[arg(long)]
+        fencing: Option<i64>,
+        /// Actor recorded in the audit event
+        #[arg(long)]
+        actor: Option<String>,
     },
     /// Manage task labels
     Label {
         #[command(subcommand)]
         action: LabelCommand,
     },
-    /// Manage task dependencies
+    /// Manage task dependencies (blocks, related, discovered-from)
     Dep {
         #[command(subcommand)]
         action: DepCommand,
     },
-    /// Manage task holds (separate from task status)
+    /// Manage unified task holds (replaces paused, task_holds, defer_until, pinned)
     Hold {
         #[command(subcommand)]
         action: HoldCommand,
     },
-    /// Manage step-scoped resource leases with monotonic fencing tokens
+    /// Manage step-scoped relational resource leases with monotonic fencing tokens
     Lease {
         #[command(subcommand)]
         action: LeaseCommand,
@@ -170,6 +218,8 @@ enum LabelCommand {
         id: String,
         #[arg(required = true, num_args = 1..)]
         labels: Vec<String>,
+        #[arg(long)]
+        actor: Option<String>,
     },
     /// Remove one or more labels from a task
     #[command(visible_alias = "rm")]
@@ -177,6 +227,8 @@ enum LabelCommand {
         id: String,
         #[arg(required = true, num_args = 1..)]
         labels: Vec<String>,
+        #[arg(long)]
+        actor: Option<String>,
     },
     /// List labels on a task (read-only)
     List { id: String },
@@ -188,9 +240,11 @@ enum DepCommand {
     Add {
         id: String,
         depends_on: String,
-        /// Dependency type: blocks (default), parent-child, related, discovered-from
+        /// Dependency type: blocks (default), related, discovered-from
         #[arg(short = 't', long = "type")]
         dep_type: Option<String>,
+        #[arg(long)]
+        actor: Option<String>,
     },
     /// Remove a dependency edge
     #[command(visible_alias = "rm")]
@@ -200,24 +254,33 @@ enum DepCommand {
         /// Optional dependency type filter (omit to remove all matching types)
         #[arg(short = 't', long = "type")]
         dep_type: Option<String>,
+        #[arg(long)]
+        actor: Option<String>,
     },
 }
 
 #[derive(Debug, Subcommand)]
 enum HoldCommand {
-    /// Place or update a hold on a task
+    /// Place or update a scheduling hold on a task
     Set {
         id: String,
         #[arg(long, default_value = "", allow_hyphen_values = true)]
         reason: String,
+        /// Optional hold expiry (RFC 3339 timestamp or duration like 2h, 1d)
+        #[arg(long)]
+        until: Option<String>,
         #[arg(long)]
         actor: Option<String>,
     },
-    /// Clear any active hold on a task
-    Clear { id: String },
-    /// Show active hold for one task (read-only)
+    /// Clear any hold on a task
+    Clear {
+        id: String,
+        #[arg(long)]
+        actor: Option<String>,
+    },
+    /// Show hold for one task (read-only)
     Show { id: String },
-    /// List all active task holds (read-only)
+    /// List all held tasks (read-only)
     List,
 }
 
@@ -290,8 +353,52 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli) -> Result<ExitCode, StoreError> {
     let as_json = cli.json;
     match cli.command {
-        Command::Tasks { status, limit } => {
-            let filter = build_task_filter(status, limit)?;
+        Command::Init => {
+            let writer = connect_writer_unchecked_for_cli().await?;
+            let status = writer.migrate().await?;
+            if as_json {
+                print_json(&status)?;
+            } else {
+                print!("{}", render_init(&status));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Command::Import {
+            from_socket,
+            from_db,
+            from_user,
+        } => {
+            let defaults = ConnectConfig::from_env();
+            let legacy_cfg = ConnectConfig::new(
+                from_socket
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&defaults.host),
+                from_db.trim(),
+                from_user
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&defaults.user),
+            );
+            let writer = connect_writer_for_cli().await?;
+            let report = writer.import_from_legacy(&legacy_cfg).await?;
+            if as_json {
+                print_json(&report)?;
+            } else {
+                print!("{}", render_import(&report));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Command::Tasks {
+            status,
+            repo,
+            limit,
+        } => {
+            let filter = build_task_filter(status, repo, limit)?;
             let store = Store::connect_env().await?;
             let tasks = store.list_tasks(&filter).await?;
             if as_json {
@@ -301,6 +408,7 @@ async fn run(cli: Cli) -> Result<ExitCode, StoreError> {
             }
             Ok(ExitCode::SUCCESS)
         }
+
         Command::Task { id, notes_limit } => {
             let store = Store::connect_env().await?;
             let detail = store.task_detail(&id, notes_limit).await?;
@@ -311,6 +419,7 @@ async fn run(cli: Cli) -> Result<ExitCode, StoreError> {
             }
             Ok(ExitCode::SUCCESS)
         }
+
         Command::Catchup => {
             let store = Store::connect_env().await?;
             let catchup = store.catchup().await?;
@@ -321,6 +430,7 @@ async fn run(cli: Cli) -> Result<ExitCode, StoreError> {
             }
             Ok(ExitCode::SUCCESS)
         }
+
         Command::Schedules => {
             let store = Store::connect_env().await?;
             let schedules_dir = default_schedules_dir()?;
@@ -332,15 +442,38 @@ async fn run(cli: Cli) -> Result<ExitCode, StoreError> {
             }
             Ok(ExitCode::SUCCESS)
         }
+
+        Command::Events {
+            after_seq,
+            entity_type,
+            entity_id,
+            limit,
+        } => {
+            let store = Store::connect_env().await?;
+            let events = store
+                .list_events(
+                    after_seq,
+                    entity_type.as_deref(),
+                    entity_id.as_deref(),
+                    limit,
+                )
+                .await?;
+            if as_json {
+                print_json(&events)?;
+            } else {
+                print!("{}", render_events(&events));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
         Command::Doctor => {
             let store = Store::connect_unchecked_env().await?;
             let read_only = store.is_read_only().await?;
             let schema = store.schema_status().await?;
             let counts = store.table_counts().await?;
             let config = check_config(None);
-            let digest_check = store.verify_execution_plan_digests().await?;
 
-            let ok = schema.is_supported() && config.ok && digest_check.ok();
+            let ok = schema.is_supported() && config.ok;
             let cfg = store.config();
             let report = DoctorReport {
                 ok,
@@ -353,7 +486,6 @@ async fn run(cli: Cli) -> Result<ExitCode, StoreError> {
                 schema,
                 counts,
                 config,
-                digest_check,
             };
 
             if as_json {
@@ -376,13 +508,13 @@ async fn run(cli: Cli) -> Result<ExitCode, StoreError> {
             description,
             design,
             acceptance,
+            repo,
             parent,
-            assignee,
+            claimed_by,
             labels,
             deps,
-            repo,
-            prefix,
             id,
+            actor,
         } => {
             let parsed_priority = match priority {
                 Some(raw) => Some(parse_priority(&raw)?),
@@ -395,25 +527,31 @@ async fn run(cli: Cli) -> Result<ExitCode, StoreError> {
             if let Some(repo_raw) = &repo {
                 let repo_key = repo_raw.trim();
                 if repo_key.is_empty() {
-                    return Err(StoreError::InvalidInput(
-                        "--repo needs a [repos] key".to_string(),
-                    ));
+                    return Err(DomainError::InvalidInput(
+                        "--repo needs a non-empty repository key".to_string(),
+                    )
+                    .into());
                 }
                 if !cfg.repos.is_empty() && !cfg.repos.contains_key(repo_key) {
-                    return Err(StoreError::InvalidInput(format!(
+                    return Err(DomainError::InvalidInput(format!(
                         "--repo {repo_key:?} is not a configured [repos] key"
-                    )));
+                    ))
+                    .into());
                 }
             }
 
-            let effective_repo = repo
+            let resolved_repo = repo
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
-                .or_else(|| repo_key_from_labels(&split_labels));
-            let resolved_prefix =
-                cfg.resolve_task_id_prefix(prefix.as_deref(), effective_repo.as_deref());
+                .or_else(|| {
+                    if parent.is_none() {
+                        cfg.default_repo_key()
+                    } else {
+                        None
+                    }
+                });
 
             let writer = connect_writer_for_cli().await?;
             let created = writer
@@ -425,14 +563,12 @@ async fn run(cli: Cli) -> Result<ExitCode, StoreError> {
                     issue_type,
                     task_kind: None,
                     priority: parsed_priority,
+                    repo: resolved_repo,
                     parent,
-                    assignee,
+                    claimed_by,
                     labels: split_labels,
-                    repo,
                     blocked_by: split_deps,
-                    defer_until: None,
-                    id_prefix: resolved_prefix,
-                    default_repo_key: cfg.default_repo_key(),
+                    actor: resolve_actor(actor.as_deref()),
                     explicit_id: id,
                 })
                 .await?;
@@ -458,20 +594,16 @@ async fn run(cli: Cli) -> Result<ExitCode, StoreError> {
             Ok(ExitCode::SUCCESS)
         }
 
-        Command::Status { id, status } => {
-            let trimmed = status.trim();
-            if trimmed == "closed" {
-                return Err(StoreError::CloseNotSupported);
-            }
-            if !qm_store::is_valid_task_status(trimmed) {
-                return Err(StoreError::InvalidStatus(trimmed.to_string()));
-            }
+        Command::Status { id, status, actor } => {
+            let validated = validate_writable_status(&status)?;
+            let actor = resolve_actor(actor.as_deref());
             let writer = connect_writer_for_cli().await?;
-            let updated = writer.set_status(&id, trimmed).await?;
+            let updated = writer.set_status(&id, validated, &actor).await?;
             let out = TaskStatusOutput {
                 id: updated.id,
                 status: updated.status,
-                assignee: updated.assignee,
+                claimed_by: updated.claim.claimed_by,
+                claim_fencing: updated.claim.fencing,
                 updated_at: updated.updated_at,
             };
             if as_json {
@@ -482,14 +614,30 @@ async fn run(cli: Cli) -> Result<ExitCode, StoreError> {
             Ok(ExitCode::SUCCESS)
         }
 
-        Command::Claim { id, actor } => {
+        Command::Claim { id, actor, ttl } => {
             let actor = resolve_actor(actor.as_deref());
+            let ttl_seconds = match ttl {
+                Some(raw) => Some(
+                    parse_duration_seconds(&raw)
+                        .map_err(|e| DomainError::InvalidInput(format!("--ttl: {e}")))?,
+                ),
+                None => None,
+            };
             let writer = connect_writer_for_cli().await?;
-            let updated = writer.claim_task(&id, &actor).await?;
-            let out = TaskStatusOutput {
+            let updated = writer
+                .claim_task(&ClaimTaskInput {
+                    task_id: id,
+                    actor,
+                    ttl_seconds,
+                    now: None,
+                })
+                .await?;
+            let out = TaskClaimOutput {
                 id: updated.id,
                 status: updated.status,
-                assignee: updated.assignee,
+                claimed_by: updated.claim.claimed_by,
+                fencing: updated.claim.fencing,
+                expires_at: updated.claim.expires_at,
                 updated_at: updated.updated_at,
             };
             if as_json {
@@ -500,13 +648,22 @@ async fn run(cli: Cli) -> Result<ExitCode, StoreError> {
             Ok(ExitCode::SUCCESS)
         }
 
-        Command::Unclaim { id } => {
+        Command::Unclaim { id, fencing, actor } => {
+            let actor = resolve_actor(actor.as_deref());
             let writer = connect_writer_for_cli().await?;
-            let updated = writer.unclaim_task(&id).await?;
-            let out = TaskStatusOutput {
+            let updated = writer
+                .unclaim_task(&UnclaimTaskInput {
+                    task_id: id,
+                    actor,
+                    expected_fencing: fencing,
+                })
+                .await?;
+            let out = TaskClaimOutput {
                 id: updated.id,
                 status: updated.status,
-                assignee: updated.assignee,
+                claimed_by: updated.claim.claimed_by,
+                fencing: updated.claim.fencing,
+                expires_at: updated.claim.expires_at,
                 updated_at: updated.updated_at,
             };
             if as_json {
@@ -518,10 +675,11 @@ async fn run(cli: Cli) -> Result<ExitCode, StoreError> {
         }
 
         Command::Label { action } => match action {
-            LabelCommand::Add { id, labels } => {
+            LabelCommand::Add { id, labels, actor } => {
                 let labels = split_csv_args(&labels);
+                let actor = resolve_actor(actor.as_deref());
                 let writer = connect_writer_for_cli().await?;
-                let current_labels = writer.set_labels(&id, &labels, true).await?;
+                let current_labels = writer.set_labels(&id, &labels, true, &actor).await?;
                 let out = LabelChangeOutput {
                     id,
                     action: "add".to_string(),
@@ -535,10 +693,11 @@ async fn run(cli: Cli) -> Result<ExitCode, StoreError> {
                 }
                 Ok(ExitCode::SUCCESS)
             }
-            LabelCommand::Remove { id, labels } => {
+            LabelCommand::Remove { id, labels, actor } => {
                 let labels = split_csv_args(&labels);
+                let actor = resolve_actor(actor.as_deref());
                 let writer = connect_writer_for_cli().await?;
-                let current_labels = writer.set_labels(&id, &labels, false).await?;
+                let current_labels = writer.set_labels(&id, &labels, false, &actor).await?;
                 let out = LabelChangeOutput {
                     id,
                     action: "remove".to_string(),
@@ -573,10 +732,12 @@ async fn run(cli: Cli) -> Result<ExitCode, StoreError> {
                 id,
                 depends_on,
                 dep_type,
+                actor,
             } => {
+                let actor = resolve_actor(actor.as_deref());
                 let writer = connect_writer_for_cli().await?;
                 writer
-                    .add_dep(&id, &depends_on, dep_type.as_deref())
+                    .add_dep(&id, &depends_on, dep_type.as_deref(), &actor)
                     .await?;
                 let out = DepChangeOutput {
                     id,
@@ -599,10 +760,12 @@ async fn run(cli: Cli) -> Result<ExitCode, StoreError> {
                 id,
                 depends_on,
                 dep_type,
+                actor,
             } => {
+                let actor = resolve_actor(actor.as_deref());
                 let writer = connect_writer_for_cli().await?;
                 writer
-                    .remove_dep(&id, &depends_on, dep_type.as_deref())
+                    .remove_dep(&id, &depends_on, dep_type.as_deref(), &actor)
                     .await?;
                 let out = DepChangeOutput {
                     id,
@@ -620,16 +783,29 @@ async fn run(cli: Cli) -> Result<ExitCode, StoreError> {
         },
 
         Command::Hold { action } => match action {
-            HoldCommand::Set { id, reason, actor } => {
+            HoldCommand::Set {
+                id,
+                reason,
+                until,
+                actor,
+            } => {
+                let now = SystemTime::now();
+                let parsed_until = match until {
+                    Some(raw) => Some(
+                        parse_timestamp_or_duration(&raw, now)
+                            .map_err(|e| DomainError::InvalidInput(format!("--until: {e}")))?,
+                    ),
+                    None => None,
+                };
                 let by_actor = resolve_actor(actor.as_deref());
                 let writer = connect_writer_for_cli().await?;
                 let hold = writer
-                    .set_task_hold(&SetTaskHoldInput {
+                    .set_hold(&SetHoldInput {
                         task_id: id,
-                        job_id: None,
                         reason,
                         by_actor,
-                        at: None,
+                        until: parsed_until,
+                        now: Some(now),
                     })
                     .await?;
                 if as_json {
@@ -639,9 +815,10 @@ async fn run(cli: Cli) -> Result<ExitCode, StoreError> {
                 }
                 Ok(ExitCode::SUCCESS)
             }
-            HoldCommand::Clear { id } => {
+            HoldCommand::Clear { id, actor } => {
+                let actor = resolve_actor(actor.as_deref());
                 let writer = connect_writer_for_cli().await?;
-                let cleared = writer.clear_task_hold(&id).await?;
+                let cleared = writer.clear_hold(&id, &actor).await?;
                 let out = HoldClearOutput {
                     task_id: id,
                     cleared,
@@ -655,7 +832,7 @@ async fn run(cli: Cli) -> Result<ExitCode, StoreError> {
             }
             HoldCommand::Show { id } => {
                 let store = Store::connect_env().await?;
-                let hold = store.get_task_hold(&id).await?;
+                let hold = store.get_hold(&id).await?;
                 if as_json {
                     print_json(&hold)?;
                 } else {
@@ -665,7 +842,7 @@ async fn run(cli: Cli) -> Result<ExitCode, StoreError> {
             }
             HoldCommand::List => {
                 let store = Store::connect_env().await?;
-                let holds = store.list_task_holds().await?;
+                let holds = store.list_holds().await?;
                 if as_json {
                     print_json(&holds)?;
                 } else {
@@ -688,20 +865,20 @@ async fn run(cli: Cli) -> Result<ExitCode, StoreError> {
                 let ttl_seconds = match ttl {
                     Some(raw) => Some(
                         parse_duration_seconds(&raw)
-                            .map_err(|e| StoreError::InvalidInput(format!("--ttl: {e}")))?,
+                            .map_err(|e| DomainError::InvalidInput(format!("--ttl: {e}")))?,
                     ),
                     None => None,
                 };
-                let by = resolve_lease_actor(actor.as_deref());
+                let actor = resolve_actor(actor.as_deref());
                 let writer = connect_writer_for_cli().await?;
                 let res = writer
                     .acquire_lease(&LeaseAcquireInput {
                         resource,
-                        task: holder_task,
+                        task_id: holder_task,
                         ttl_seconds,
                         purpose,
                         key,
-                        by: Some(by),
+                        actor,
                         now: None,
                     })
                     .await?;
@@ -722,18 +899,18 @@ async fn run(cli: Cli) -> Result<ExitCode, StoreError> {
                 let ttl_seconds = match ttl {
                     Some(raw) => Some(
                         parse_duration_seconds(&raw)
-                            .map_err(|e| StoreError::InvalidInput(format!("--ttl: {e}")))?,
+                            .map_err(|e| DomainError::InvalidInput(format!("--ttl: {e}")))?,
                     ),
                     None => None,
                 };
-                let by = resolve_lease_actor(actor.as_deref());
+                let actor = resolve_actor(actor.as_deref());
                 let writer = connect_writer_for_cli().await?;
                 let res = writer
                     .renew_lease(&LeaseRenewInput {
                         lease_id,
-                        task: holder_task,
+                        task_id: holder_task,
                         ttl_seconds,
-                        by: Some(by),
+                        actor,
                         now: None,
                     })
                     .await?;
@@ -750,13 +927,13 @@ async fn run(cli: Cli) -> Result<ExitCode, StoreError> {
                 actor,
             } => {
                 let holder_task = resolve_lease_task(task.as_deref())?;
-                let by = resolve_lease_actor(actor.as_deref());
+                let actor = resolve_actor(actor.as_deref());
                 let writer = connect_writer_for_cli().await?;
                 let res = writer
                     .release_lease(&LeaseReleaseInput {
                         lease_id,
-                        task: holder_task,
-                        by: Some(by),
+                        task_id: holder_task,
+                        actor,
                         now: None,
                     })
                     .await?;
@@ -790,9 +967,6 @@ async fn run(cli: Cli) -> Result<ExitCode, StoreError> {
     }
 }
 
-/// Connects a write-capable store after enforcing the strangler-period live
-/// database guard and printing the target `(socket, db)` to stderr whenever
-/// `QM_PG_DB` is not the default database.
 async fn connect_writer_for_cli() -> Result<WriteStore, StoreError> {
     let cfg = ConnectConfig::from_env();
     // Strangler-period guard: refuses QM_PG_DB=quartermaster unless
@@ -802,6 +976,17 @@ async fn connect_writer_for_cli() -> Result<WriteStore, StoreError> {
         eprintln!("target: socket={} db={}", cfg.host, cfg.dbname);
     }
     Store::connect_writer(cfg).await
+}
+
+async fn connect_writer_unchecked_for_cli() -> Result<WriteStore, StoreError> {
+    let cfg = ConnectConfig::from_env();
+    // Strangler-period guard: refuses QM_PG_DB=quartermaster unless
+    // QM_ALLOW_LIVE_WRITES=1 is set. Comes out at cutover (phase 6).
+    check_live_write_guard(&cfg)?;
+    if cfg.dbname != DEFAULT_PG_DB {
+        eprintln!("target: socket={} db={}", cfg.host, cfg.dbname);
+    }
+    WriteStore::connect_unchecked(cfg).await
 }
 
 fn load_optional_config() -> Result<QmConfig, StoreError> {
@@ -816,7 +1001,7 @@ fn load_optional_config() -> Result<QmConfig, StoreError> {
     if !path.exists() && !explicit_env {
         return Ok(QmConfig::default());
     }
-    Ok(QmConfig::load_from_path(&path)?)
+    Ok(load_config_from_path(&path)?)
 }
 
 fn resolve_actor(explicit: Option<&str>) -> String {
@@ -838,25 +1023,16 @@ fn resolve_lease_task(explicit: Option<&str>) -> Result<String, StoreError> {
     if let Some(t) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return Ok(t.to_string());
     }
-    for key in ["QUARTERMASTER_TASK", "QUARTERMASTER_BEAD"] {
-        if let Ok(val) = std::env::var(key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Ok(trimmed.to_string());
-            }
+    if let Ok(val) = std::env::var("QUARTERMASTER_TASK") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
         }
     }
-    Err(StoreError::InvalidInput(
-        "lease requires --task <id> (or QUARTERMASTER_TASK)".to_string(),
-    ))
-}
-
-fn resolve_lease_actor(explicit: Option<&str>) -> LeaseActor {
-    let name = resolve_actor(explicit);
-    let worker_task = ["QUARTERMASTER_TASK", "QUARTERMASTER_BEAD"]
-        .into_iter()
-        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()));
-    LeaseActor::cli(name, worker_task.as_deref())
+    Err(
+        DomainError::InvalidInput("lease requires --task <id> (or QUARTERMASTER_TASK)".to_string())
+            .into(),
+    )
 }
 
 fn split_csv_args(raw: &[String]) -> Vec<String> {
@@ -880,44 +1056,54 @@ fn parse_priority(raw: &str) -> Result<i32, StoreError> {
         .unwrap_or(trimmed);
     let p: i32 = digits
         .parse()
-        .map_err(|_| StoreError::InvalidInput(format!("priority {raw:?} (want 0-4 or P0-P4)")))?;
+        .map_err(|_| DomainError::InvalidInput(format!("priority {raw:?} (want 0-4 or P0-P4)")))?;
     if !(0..=4).contains(&p) {
-        return Err(StoreError::InvalidInput(format!(
-            "priority {raw:?} (want 0-4 or P0-P4)"
-        )));
+        return Err(
+            DomainError::InvalidInput(format!("priority {raw:?} (want 0-4 or P0-P4)")).into(),
+        );
     }
     Ok(p)
 }
 
 fn build_task_filter(
     status: Option<String>,
+    repo: Option<String>,
     limit: Option<i64>,
 ) -> Result<TaskListFilter, StoreError> {
     if let Some(lim) = limit {
         if lim < 0 {
-            return Err(StoreError::InvalidInput(
-                "--limit must be non-negative".to_string(),
-            ));
+            return Err(
+                DomainError::InvalidInput("--limit must be non-negative".to_string()).into(),
+            );
         }
     }
+    let repo = repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
 
     match status.as_deref().map(str::trim) {
         None | Some("") => Ok(TaskListFilter {
             status: None,
+            repo,
             include_closed: false,
             limit,
         }),
         Some("all") => Ok(TaskListFilter {
             status: None,
+            repo,
             include_closed: true,
             limit,
         }),
+        Some("paused") => Err(DomainError::PausedRemoved.into()),
         Some(other) => {
-            if !qm_store::is_valid_task_status(other) {
-                return Err(StoreError::InvalidStatus(other.to_string()));
+            if !is_valid_task_status(other) {
+                return Err(DomainError::InvalidStatus(other.to_string()).into());
             }
             Ok(TaskListFilter {
                 status: Some(other.to_string()),
+                repo,
                 include_closed: other == "closed",
                 limit,
             })
@@ -927,7 +1113,7 @@ fn build_task_filter(
 
 fn print_json<T: Serialize>(value: &T) -> Result<(), StoreError> {
     let serialized = serde_json::to_string_pretty(value)
-        .map_err(|err| StoreError::InvalidInput(format!("failed to serialize json: {err}")))?;
+        .map_err(|err| DomainError::InvalidInput(format!("failed to serialize json: {err}")))?;
     println!("{serialized}");
     Ok(())
 }
@@ -937,22 +1123,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn build_task_filter_handles_default_all_and_invalid() {
-        let default_f = build_task_filter(None, Some(10)).unwrap();
+    fn build_task_filter_handles_default_all_repo_and_invalid() {
+        let default_f = build_task_filter(None, Some("backend".to_string()), Some(10)).unwrap();
         assert_eq!(default_f.status, None);
+        assert_eq!(default_f.repo.as_deref(), Some("backend"));
         assert!(!default_f.include_closed);
         assert_eq!(default_f.limit, Some(10));
 
-        let all_f = build_task_filter(Some("all".to_string()), None).unwrap();
+        let all_f = build_task_filter(Some("all".to_string()), None, None).unwrap();
         assert_eq!(all_f.status, None);
         assert!(all_f.include_closed);
 
-        let closed_f = build_task_filter(Some("closed".to_string()), Some(5)).unwrap();
+        let closed_f = build_task_filter(Some("closed".to_string()), None, Some(5)).unwrap();
         assert_eq!(closed_f.status.as_deref(), Some("closed"));
         assert!(closed_f.include_closed);
 
-        assert!(build_task_filter(Some("bogus".to_string()), None).is_err());
-        assert!(build_task_filter(None, Some(-1)).is_err());
+        assert!(build_task_filter(Some("paused".to_string()), None, None).is_err());
+        assert!(build_task_filter(Some("bogus".to_string()), None, None).is_err());
+        assert!(build_task_filter(None, None, Some(-1)).is_err());
     }
 
     #[test]

@@ -6,5 +6,7 @@ edition.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-qm-store = { path = "../qm-store" }
-qm-compat = { path = "../qm-compat" }
+toml.workspace = true
+sha2.workspace = true
+hex.workspace = true
+getrandom.workspace = true

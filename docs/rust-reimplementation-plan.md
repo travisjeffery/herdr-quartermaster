@@ -4,7 +4,9 @@ Written 2026-12-21, after TJ stopped QM as a driver (Herdr + harness
 drives now; the Postgres store stays as the state layer) and directed a
 Rust reimplementation. This is the scoping pass: inventory from the
 live repo and store, a strangler plan, and the decisions that are TJ's
-before code is written. No implementation has been dispatched.
+before code is written. (Implementation began 2026-12-21; phases 0–2
+are merged, and the 2026-12-22 clean-slate revision is incorporated
+throughout — see Data and the revised strangler sequence.)
 
 ## What QM actually is (measured 2026-12-21)
 
@@ -58,32 +60,124 @@ before code is written. No implementation has been dispatched.
   idempotency_keys, outbox, …).
 - Live contents: **2,918 tasks, 60,376 notes, 26,068 journal entries,
   10,162 events, 486 delegations, 32 execution plans.**
-- **A Rust implementation can and must run against this store
-  unchanged.** No migration, no export/import. A Rust binary checks
-  `schema_migrations` like the Go one does and refuses what it
-  doesn't understand.
+- **Decided by TJ 2026-12-22 — clean-slate Rust v1 schema (`qm`) + one-time
+  legacy importer:** supersedes the in-place `qm_core` constraint above.
+  Instead of dual-running Go and Rust against the 85-table Go schema, the
+  Rust implementation owns a clean-slate `qm` v1 schema (13 tables
+  plus the `ready_tasks` view,
+  `crates/qm-store/migrations/0001_initial.sql`) with a one-time read-only
+  importer (`quartermaster-rs import`) from legacy `qm_core.*`:
+  - Single canonical append-only `qm.events` stream — events are
+    appended explicitly inside every write transaction, with one
+    `NOTIFY qm_events` trigger (replaces `journal_entries`,
+    `resource_lease_events`, and hidden `SECURITY DEFINER`
+    triggers).
+  - Pure relational `qm.leases` (no duplicated `lease_json` blob).
+  - Unified task-level holds (`hold_reason`, `hold_by`, `hold_until`,
+    `held_at`) replacing `paused`, `task_holds`, `defer_until`, and `pinned`;
+    five clean statuses (`open`, `in_progress`, `blocked`, `needs_me`,
+    `closed`).
+  - First-class `tasks.repo` column, flat opaque task IDs (`t-<6 base36>`,
+    preserving imported historical IDs verbatim), and hierarchy solely on
+    `tasks.parent_id` (no duplicated `parent-child` rows in
+    `task_dependencies`).
+  - Fenced task claims (`claimed_by`, `claim_fencing`, `claimed_at`,
+    `claim_expires_at`) decoupled from lifecycle status.
+  - Structural close proof via `qm.close_verdicts(id)` referenced by
+    `tasks.close_verdict_id` and enforced by a table `CHECK` constraint.
+  - Versioned canonical JSON envelopes (`VersionedEnvelope<T>`, `v: 1`) with
+    no `"bead"` key rewriting; `crates/qm-compat` stays archived read-only in
+    the workspace with its 32 Go-era execution plan fixtures untouched, with
+    zero dependency from `qm-core`, `qm-store`, or `qm-cli`.
+
+  **Importer fidelity — verified 2026-12-22 against the phase-0 clone**
+  (independent run into a fresh database, not the test's own assertions):
+  tasks 2,918/2,918; notes 60,376/60,376 with the aggregate body hash
+  byte-identical to legacy; titles hash identical; parent links
+  1,324/1,324 (the dropped `parent-child` dependency rows are exactly
+  those links, re-expressed on `tasks.parent_id`); labels 3,312 kept
+  (4,748 legacy rows minus 1,436 primary `repo:` labels lifted into
+  `tasks.repo`, which is populated for exactly those 1,436 tasks);
+  dependencies 698/698 non-`parent-child`; closed tasks 2,884, each
+  given a deterministic `legacy_import` close verdict; statuses map
+  cleanly (3 `paused` → open + hold, 2 deferred → holds, 1 explicit
+  hold); leases 1, decisions 234, review loops 220, rounds 419,
+  schedule runs 5. Legacy columns carrying no live data
+  (`criteria_digest`, `pinned`, `ephemeral`, `is_template` — all
+  zero/empty across the store) are dropped without loss.
+
+  **What the import does NOT carry — and where it lives instead.**
+  The v1 schema has no table for: `memories` (1,664 lessons),
+  `delegations` (486), `execution_plans` (32, incl. `plan_json` and
+  their digests), `verify_marks` (772), `journal_entries` (26,068),
+  legacy `events` (10,162), `inbox_items` (19,737), `worker_messages`
+  (117), `task_milestones` (1,222), standalone `question_cards`
+  (170; question text survives only where a decision row joins it),
+  and `distill_proposals` (490). None of it is deleted: the importer
+  is read-only and the legacy database remains intact. But two
+  consequences must be stated plainly:
+
+  - **Legacy close proof is grandfathered, not re-verified.** A
+    closed legacy task's v1 verdict is a synthetic `legacy_import`
+    row whose evidence is `{source, legacy_task_id}` — it records
+    *that* the Go system closed it, not the per-criterion verdicts
+    or attestation evidence, which stay in legacy `verify_marks` /
+    `qm_auth`. The structural CHECK guarantees no *new* close
+    lacks a verdict; it cannot retroactively prove old ones.
+  - **Digest-compat becomes an import-time and archival concern,
+    not a runtime one.** After cutover, nothing in v1 re-verifies a
+    Go-era plan or approval: the plans themselves are not imported,
+    and `qm-compat` is an archived crate holding the fixtures and
+    the byte-mapping, runnable against the retained legacy database
+    if a legacy approval is ever disputed. This is safe for one
+    reason: execution plans belong to the Go-era lifecycle — v1
+    work creates no Go-style plans, and no open task's future
+    depends on re-verifying one. It is safe **only** while the
+    legacy database is retained as the archive of record. Deleting
+    the legacy store after cutover would destroy the plans, the
+    verify evidence, the journal, and the lesson pool in one move;
+    that deletion is a separate decision, not part of cutover.
+
+  **The one open conflict the clean slate creates: memories.** The
+  2026-12-22 memory-retrieval analysis (group (b) below) recommended
+  *keep, with auto-inject delivery* — and the v1 schema has no
+  memories table and the importer skips the pool entirely. The
+  clean slate as written silently drops a feature the same day's
+  analysis said to keep. Resolution is phase 2.5 below: a
+  `qm.memories` table + importer extension is ~a day of work if TJ
+  confirms keep; if he instead drops memory retrieval, the pool
+  still survives in the legacy archive. Either way it must be a
+  decision, not an omission. Sibling messaging (decided: keep,
+  lite) has the same shape of gap — v1 has no messages table; its
+  records land with the phase-5 migration that builds the verbs.
+
+  **Roles/RLS do not carry over either.** The legacy store's
+  `qm_app`/`qm_worker` roles and the migration-0004 RLS close guard
+  are replaced by schema structure (the close-verdict CHECK) plus
+  the app layer's writer/reader split (forced read-only read path,
+  live-write guard). In a single-operator Herdr world that is a
+  deliberate trade, but it is a real reduction in defence-in-depth
+  and is recorded here as one.
 - **Decided by TJ 2026-12-21: the Go migrations do NOT stay the
   schema's source of truth.** The Go chain ends where it ends (16
-  migrations); from cutover the Rust implementation owns the schema
-  and authors any new migrations in the Rust world. This does not
-  move the existing store: at cutover Rust reads the schema exactly
-  as the Go chain left it, and TJ's history is not migrated anywhere.
-  The risk lands on the digest work: `qm-compat`'s mapping was
-  reverse-engineered from the Go-era shapes, so any Rust-era
-  migration that changes a column or JSON shape the compat view maps
-  can silently invalidate digests bound to live plans/approvals.
-  Rule that follows: Rust-era migrations must be additive with
-  respect to the compat view, or the digest differential tests are
-  re-run and extended before the migration ships.
-- The sharp edge is not SQL, it's canonicalisation:
-  `internal/compatjson` (`OldViewOf`) rewrites current JSON into the
-  old "bead"-era shape — key names `bead_id` etc. — because **content
-  digests bound to live execution plans and approvals were computed
-  over that shape** (the B1 rename deliberately left this). A Rust
-  store layer must reproduce that mapping byte-for-byte, or existing
-  plans/approvals stop verifying. This is the single highest-risk
-  compatibility item in the whole rewrite, and it is small (~630
-  lines) and testable.
+  migrations); the Rust implementation owns the schema. Under the
+  2026-12-22 clean-slate decision this now means the v1 `qm` schema
+  and its own migration chain (`qm.schema_migrations`, checksummed,
+  embedded in `qm-store`), not additive changes on top of the Go
+  schema. History *is* migrated — once, by the importer, with the
+  fidelity evidence above — and the legacy database is retained as
+  the archive of record for everything the import does not carry.
+- The sharp edge was canonicalisation: `internal/compatjson`
+  (`OldViewOf`) rewrites current JSON into the old "bead"-era shape
+  because **content digests bound to live execution plans and
+  approvals were computed over that shape**. Phase 0/1a proved the
+  Rust port reproduces that mapping byte-for-byte (32/32 live plan
+  digests, 16/16 compat cases). Under the clean slate this stops
+  being a runtime obligation: `qm-compat` is archived with its
+  fixtures, and digest verification of Go-era plans is an archival
+  act against the retained legacy store, not something the v1
+  runtime does (see the importer section above for why that is
+  safe, and its one condition).
 
 ### Surface
 
@@ -110,10 +204,17 @@ before code is written. No implementation has been dispatched.
   skills and Muse's route at cutover, schedule scripts in phase 5).
   If a call site turns out to be cheaper to retire than to migrate,
   retire it.
-- This freedom covers **commands, not data**. The store, its
-  history, and the digest/compat behaviour that makes existing
-  plans and approvals verify remain hard requirements (see Data and
-  `qm-compat` below). "No burden" was about the command surface.
+- This freedom covers **commands, not data**. History remains a
+  hard requirement — restated by the 2026-12-22 clean-slate
+  decision in its new form: history is preserved *through the
+  one-time import* (verified by counts and content hashes, above),
+  and the legacy database is retained as the archive of record for
+  what the import does not carry. Digest/compat behaviour is
+  preserved as an archival capability (`qm-compat` + fixtures +
+  retained legacy store), not a v1 runtime obligation. "No burden"
+  was about the command surface; the data obligation survived —
+  it just changed shape from "run against the store unchanged" to
+  "import it faithfully and keep the original".
 - systemd: 24 unit files tracked (ticker, executor, desk-daemon, tap,
   postgres, digest + backup timers), plus launchd equivalents.
 - Herdr integration: pane dispatch over Herdr's socket
@@ -124,8 +225,9 @@ before code is written. No implementation has been dispatched.
 
 ### (a) Core — reimplement
 
-Store client (tasks/notes/labels/deps/events/journal/leases/
-schedules/decisions against the existing schema), task lifecycle CLI
+Store client (tasks/notes/labels/deps/events/leases/
+schedules/decisions against the v1 `qm` schema — built and merged
+for reads and lifecycle writes, phases 1–2 below), task lifecycle CLI
 (create, show, list, note, status, claim, label, close), close
 verification incl. attestation and weak-criteria handling, leases and
 resource locks, dispatch into Herdr panes + worktree management,
@@ -168,11 +270,14 @@ core reads, not a driver layer).
   different store from the harnesses' own memory (Claude Code
   memory, AGENTS.md, Muse's memory files): those are
   per-person/per-repo prose; this is a shared, task-indexed lesson
-  pool across all workers and repos. Recommend: **defer, don't port,
-  don't lose** - the data exports as-is (`memory list --json` dumps
-  every row, and the table can ride along in the store untouched);
-  the ranking code is small and can be ported later if Herdr-era
-  workers actually miss it. TJ to confirm.
+  pool across all workers and repos. The 2026-12-22 follow-up
+  analysis (measured costs below) superseded the defer
+  recommendation with: **keep, with auto-inject delivery** — the
+  cost is ~0.2% of orientation even in the most generous form, and
+  the December failure was the fetch rate, not the price. **But
+  the clean-slate v1 schema as built has no memories table** —
+  see the open conflict in Data and phase 2.5. TJ to confirm
+  keep-or-drop; the pool is safe in the legacy archive meanwhile.
   Token cost, measured 2026-12-21 against the live store: a lesson
   is a median 478 chars (~120 tokens, key + body; p90 746); the
   whole 1,664-lesson pool is ~850k chars (~212k tokens). A prime
@@ -302,22 +407,17 @@ One Cargo workspace producing a binary named `quartermaster`
 (plus a `qm` alias) - the product's name, not a compatibility
 concession. The command surface is designed fresh for group (a):
 
-- `qm-store` — Postgres access. **tokio-postgres + deadpool-postgres**
-  rather than sqlx: sqlx's compile-time-checked queries need a live
-  database (or a prepared offline cache) at build time, which fights
-  this repo's build-from-anywhere release flow; runtime-checked
-  queries with the differential and store-behaviour tests (below)
-  carrying the safety is the honest trade. Owns the migration *check* during the strangler
-  period; from cutover it owns migrations outright (TJ's decision -
-  the Go chain is frozen, new schema work is authored here, additive
-  with respect to the compat view per the data section above). Also
-  owns the compatjson port - as its own crate, `qm-compat`, so the
-  digest behaviour is isolated and fuzzable against the Go
-  implementation.
-- `qm-core` — domain types and rules: task lifecycle, leases,
-  breakers, review loop state machine, schedule evaluation (the
-  existing cron/state code in `schedule.go` is self-contained and
-  ports cleanly), verification chain.
+- `qm-core` — pure zero-I/O domain crate: task lifecycle types, fenced
+  claims, unified holds, relational leases, close verdicts, versioned
+  canonical envelopes, flat opaque IDs, time helpers, and config parsing.
+- `qm-store` — Postgres access over `qm` v1 (`tokio-postgres` +
+  `deadpool-postgres` rather than `sqlx`, avoiding live-DB build coupling),
+  depends on `qm-core`. Owns embedded SQL migrations (`qm.schema_migrations`),
+  read-only `Store`, write-capable `WriteStore`, and the one-time read-only
+  legacy `qm_core` importer.
+- `qm-compat` — archived standalone crate preserving byte-compatible legacy
+  Go `"bead"` digest fixtures (32 live execution plans); not depended on by
+  `qm-core`, `qm-store`, or `qm-cli`.
 - `qm-herdr` — Herdr socket protocol client (port of
   `internal/protocol` + `herdr.go`), worktree management.
 - `qm-cli` - clap-based CLI, designed fresh for the Herdr/harness
@@ -339,45 +439,47 @@ concession. The command surface is designed fresh for group (a):
   *writing* (the `configure` flows) is deferred; hand-edits + the
   existing file are the interface during the strangler period.
 
-## Strangler sequence
+## Strangler sequence — revised 2026-12-22 for the clean slate
 
-The Go binary stays the production `quartermaster` until a phase
-ships. Each Rust piece lands as a separately-named binary first
-(`quartermaster-rs`), proves itself against the real store, and only
-then takes over - by migrating the call sites that use it to the new
-surface, not by impersonating the old one - so any single step can
-be reversed by pointing those call sites back at Go.
+The clean-slate decision changes the shape of the sequence: there
+is no dual-running against the legacy schema. The Rust binary is
+built and proven against the v1 schema and the phase-0 clone; the
+Go binary stays the production `quartermaster` (currently stopped,
+at TJ's direction) until cutover, which is a single deliberate act:
+run the importer against the live store, verify the report against
+the known counts, swap the call sites. Reversal after cutover
+means pointing call sites back at the Go binary and the legacy
+store, which the import never modified.
 
-| phase | scope | est. agent-days |
+| phase | scope | status / est. |
 |---|---|---|
-| 0 | Store/digest test harness: clone the live store (pg_dump/restore into a scratch DB), fixture corpus of compatjson digest cases from live execution plans, and store-behaviour fixtures (fixture state + lifecycle/close operation -> resulting store state, per Go semantics). No CLI golden recording - the command surface is not being preserved | 2–3 |
-| 1 | `qm-store` + `qm-compat` read path; read-only surface designed fresh: show/list/catchup equivalents, schedule list, context reads, store doctor | 5–8 |
-| 2 | Task lifecycle writes: create, note, status, claim, labels, deps, holds, leases — with digest-compat proven against live plans before this phase may write | 5–8 |
-| 3 | Close + verification chain (the `accept*` semantics: verifier backends, weak criteria, attestation, RLS close guard). The hardest phase; nothing else should be scheduled against it | 8–12 |
-| 4 | Dispatch into Herdr + worktrees + session priming (the `task prime` successor, designed fresh) + focus; migrate the Claude/Codex hook call sites to it | 5–8 |
-| 5 | Review loop; schedules fully on the Rust runner + Go `schedule` semantics ported; migrate the schedule scripts' call sites | 4–6 |
-| 6 | Cutover: remaining call sites (QM skills, briefs, Muse's SSH/CLI route) migrate to the Rust surface; Go binary stays installed as fallback for one full schedule cycle + one review cycle | 2–3 |
+| 0 | Store/digest test harness: clone harness, digest fixtures, store-behaviour fixtures | **Done** (PRs #536/#537). The digest fixtures' role changes under the clean slate: from a runtime gate to the archival proof that legacy approvals *can* be re-verified against the retained legacy store |
+| 1 | Read path | **Done, then superseded.** Phase 1a `qm-compat` merged (archived under the clean slate); phase 1b's legacy-schema read path merged (PR #538) and was then rewritten onto the v1 schema by the clean-slate work — the doctor/tasks/task/catchup/schedules surface now reads `qm.*`, verified over imported data |
+| 2 | Task lifecycle writes | **Done on v1** (PR #539 + the clean-slate PR): create/note/status/claim/unclaim/labels/deps/unified holds/fenced leases, writer/reader split, live-write guard, close refused. The v1 schema, migration runner, and importer land in the same PR |
+| 2.5 | Importer completeness: `qm.memories` table + lesson import (if TJ confirms keep — see the open conflict in Data); a recorded decision on the archive-only sets (delegations, execution plans, verify_marks, journal, milestones, worker messages): either read-only archive tables in v1, or explicitly legacy-archive-only with the retention rule stated at cutover | 1–2 |
+| 3 | Close + verification, v1-native: the verifier chain writes real `qm.close_verdicts` rows (kinds verified/attested/operator), weak-criteria handling, attestation as a first-class verdict kind. No `accept*` port and no RLS guard to reproduce — the structural CHECK is already in the schema. Still the phase needing the strongest reviewer; nothing else scheduled against it | 5–8 |
+| 4 | Dispatch into Herdr + worktrees + session priming (the `task prime` successor, designed fresh, reading v1 — including memory auto-inject if 2.5 lands it) + focus; migrate the Claude/Codex hook call sites | 5–8 |
+| 5 | Review loop logic (tables and importer already done); schedules fully on the Rust runner + systemd timers; sibling messaging lite (migration 0002: messages table + verbs + prime delivery + Herdr doorbell); migrate the schedule scripts' call sites | 4–6, +2–3 sibling lite |
+| 6 | Cutover: run the importer against the live store, verify counts/hashes against the live baseline, migrate remaining call sites (QM skills, briefs, Muse's SSH/CLI route); legacy database retained as archive of record; Go binary stays installed as fallback for one full schedule cycle + one review cycle | 2–3 |
 
-Core total: **~31-48 agent-days**, plus ~2-3 for sibling messaging
-lite in phase 5, plus **~5 (sized at 4-6) for the board TUI**, which
-TJ decided to keep on 2026-12-21 - a read-mostly terminal UI over
-the phase-1 read path, landing after cutover - **~38-56 all-in for
-everything now in scope.** The drop from the previous ~39-59 is
-phase 0: the CLI golden-recording half of it (recording Go text,
-JSON and exit codes across the core command set, ~1-2 agent-days)
-disappears with the keep-list, while the store-clone, digest-fixture
-and store-behaviour half stays, because data compatibility is still
-a hard requirement. The call-site migrations the freedom creates
-(hooks, skills, schedule scripts) are real work, but small, and sit
-inside the existing ranges of the phases that touch them - they do
-not eat the saving.
+Remaining core: **~17-27 agent-days**, plus ~2-3 sibling lite,
+plus **~5 for the board TUI** (kept by TJ's 2026-12-21 decision;
+a read-mostly terminal UI over the v1 read path, landing after
+cutover) — **~24-35 remaining, ~36-51 all-in** counting phases
+0–2 as spent. The clean slate is why the all-in total fell from
+~38-56 despite adding phase 2.5: porting the 85-table legacy
+schema's read/write surface (the bulk of old phases 1–2) and the
+RLS/`accept*` machinery (much of old phase 3) turned out to be
+more work than designing the 13-table schema and the importer
+that feeds it.
 The 2026-12-21 decisions removed ~75,000 lines of group (b)
 (pi-rpc ~20,300, desk web UI + tap ~49,000, ticker ~2,500, quota
 routing) from the question entirely: they are (c), not backlog.
 MCP (~4,900) left (b) on 2026-12-21 by TJ's decision, joining
 the (c) list below; it was never in the total, so the total is
 unchanged. What remains in (b) - memory retrieval (recommendation
-recorded above, awaiting TJ's confirmation) and
+recorded above, awaiting TJ's confirmation; the clean slate makes
+this decision load-bearing — see Data) and
 autoresearch/council/rollout - is ~2,100 lines and explicitly
 not in the total. Full parity with the Go system would still be
 100+ agent-days and is not recommended — parity is how the
@@ -385,24 +487,33 @@ rewrite inherits the overhead it exists to remove.
 
 ## Test strategy
 
-Data compatibility - digest compatibility above all - is the whole
-risk, so the tests are the product of phase 0, not an afterthought.
-Command compatibility is not tested for, because it is not a goal:
+Under the clean slate the whole risk moved to one place: the
+import. Command compatibility is not tested for, because it is
+not a goal; digest compatibility is tested as an archival
+property, not a runtime gate:
 
-- **Store-behaviour tests**: for each lifecycle and close operation,
-  a fixture store state + operation -> resulting store state, per
-  the Go implementation's semantics. What must match is what the
-  operation *does to the store*, never what the old CLI printed
-  while doing it. The new CLI gets ordinary behaviour tests written
-  against its own design.
-- **Digest differential tests**: every live execution plan and
-  approval in the real store gets its digest recomputed by
-  `qm-compat`; a single mismatch blocks phase 2.
-- **Dual-run period**: during phases 1–2 the Rust binary runs
-  read-only against the live store alongside Go; discrepancies are
-  filed as tasks, not fixed silently.
+- **Importer fidelity tests**: the full import runs against the
+  phase-0 clone in CI and asserts the counts (tasks, notes,
+  verdicts, holds by source, leases, decisions, review loops and
+  rounds, schedule runs) plus zero `parent-child` dependency rows.
+  The 2026-12-22 independent verification added the content level:
+  aggregate hashes of note bodies and of id+title pairs match
+  legacy exactly, and parent-link counts match. Any importer
+  change (phase 2.5 included) re-runs both levels.
+- **Store-behaviour tests**: for each lifecycle and close
+  operation, a fixture store state + operation -> resulting store
+  state, per the new design's own semantics. What must match is
+  what the operation *does to the store*, never what the old CLI
+  printed while doing it.
+- **Digest differential tests**: every live execution plan's
+  digest recomputed by the archived `qm-compat` against the
+  retained legacy store; a mismatch is an archive-integrity
+  finding, not a phase gate.
+- **Cutover rehearsal**: the phase-6 import is rehearsed against
+  a fresh clone of the live store first, report compared against
+  the live baseline counts, before anyone runs it for real.
 - The existing Go test suite (~189k lines) is not ported wholesale;
-  it is mined for fixtures and for the semantics of phases 2–3,
+  it is mined for fixtures and for the semantics of phase 3,
   where the acceptance tests were written independently of the
   implementation and are worth translating case by case.
 
@@ -437,16 +548,33 @@ stay the schema's source of truth** (Rust owns the schema from
 cutover; the existing store is read as-is; see Data). **Board TUI -
 keep** (in scope, sized ~5 agent-days; see the estimate).
 
+**Decided 2026-12-22 (TJ, in the Phase 2 pane, confirmed in
+chat): the clean-slate v1 schema + one-time importer** — directed
+as a continuation of the Phase 2 work, reviewed and accommodated
+into this plan the same day. It supersedes the earlier "run
+against the existing store unchanged" constraint; the
+hard-requirement it replaces it with is faithful import +
+legacy retention (see Data). Phases 1–2 were re-based onto v1
+by that work; the phase table above is the revised sequence.
+
 **Still open - TJ has not answered these yet:**
 
 1. **Where the line is on (c)**: autoresearch/council/rollout are
    listed as questions, not drops, only because they had real uses;
    everything else in (c) is a drop by the logic of the switch
    itself.
-2. **The remaining (b) item**: memory retrieval (recommend
-   defer; export the data, port later only if missed) -
-   recommendation and the measured token costs recorded in group
-   (b) above, awaiting TJ's confirmation.
+2. **Memory retrieval — now load-bearing.** The 2026-12-22
+   analysis recommended keep with auto-inject delivery; the v1
+   schema as built has no memories table and the importer skips
+   the 1,664-lesson pool. Confirm keep (phase 2.5 adds the table
+   and the import) or drop (pool remains in the legacy archive
+   either way) — but the current state, silently unimplemented,
+   is the one outcome that isn't a decision.
+3. **Archive-only sets**: delegations, execution plans,
+   verify_marks, journal, milestones, worker messages — v1
+   archive tables, or legacy-archive-only? Phase 2.5 records the
+   call; the default until then is legacy-archive-only, which is
+   safe exactly as long as the legacy database is retained.
 
 ## Left over from the abandoned timer pass (TJ's call)
 

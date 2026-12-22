@@ -3,8 +3,9 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
+use qm_core::{ConfiguredSchedule, ScheduleEntry, ScheduleRun};
+
 use crate::error::StoreError;
-use crate::models::{ConfiguredSchedule, ScheduleEntry, ScheduleRun};
 
 /// Discovers configured schedule markdown files under `dir` (`*.md`), ignoring
 /// backup files (`*.bak-*`) and directories. Missing directories yield an empty

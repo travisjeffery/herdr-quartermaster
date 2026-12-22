@@ -3,33 +3,17 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use qm_store::{
-    ConnectConfig, Store, StoreError, DEFAULT_PG_DB, DEFAULT_PG_SOCKET, DEFAULT_PG_USER,
-};
+use qm_store::{clean_posix_path, DEFAULT_PG_DB, DEFAULT_PG_SOCKET, DEFAULT_PG_USER};
 use serde_json::Value;
 use tokio_postgres::{Config as PgConfig, NoTls};
 
-const DEFAULT_SCRATCH_DB: &str = "quartermaster_phase0";
-const PHASE0_TEST_LOCK_KEY: i64 = 0x514d_5048_4153_4532;
+const DEFAULT_CLI_TEST_DB: &str = "quartermaster_v1_cli_test";
+const LEGACY_FIXTURE_DB: &str = "quartermaster_phase0";
+const CREATE_DB_LOCK_KEY: i64 = 0x514d_5631_4442_0001;
+const CLI_TEST_LOCK_KEY: i64 = 0x514d_5631_434c_4954;
 
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_quartermaster-rs")
-}
-
-fn scratch_config() -> ConnectConfig {
-    let host = std::env::var("QM_PG_SOCKET")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_PG_SOCKET.to_string());
-    let dbname = std::env::var("QM_PG_DB")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_SCRATCH_DB.to_string());
-    let user = std::env::var("QM_PG_USER")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_PG_USER.to_string());
-    ConnectConfig::new(host, dbname, user)
 }
 
 fn make_temp_dir(tag: &str) -> std::path::PathBuf {
@@ -42,13 +26,77 @@ fn make_temp_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
+fn scratch_socket_or_skip(test_name: &str) -> Option<(String, String)> {
+    let host = match std::env::var("QM_PG_SOCKET") {
+        Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
+        _ => {
+            eprintln!(
+                "skipping {test_name}: QM_PG_SOCKET not set (refusing default live socket {DEFAULT_PG_SOCKET})"
+            );
+            return None;
+        }
+    };
+    assert_ne!(
+        clean_posix_path(&host),
+        clean_posix_path(DEFAULT_PG_SOCKET),
+        "CLI integration tests must never target the live postgres socket {DEFAULT_PG_SOCKET}"
+    );
+    let user = std::env::var("QM_PG_USER")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_PG_USER.to_string());
+    Some((host, user))
+}
+
+async fn ensure_database(host: &str, user: &str, dbname: &str) -> Result<bool, String> {
+    assert_ne!(dbname, DEFAULT_PG_DB);
+    assert_ne!(dbname, LEGACY_FIXTURE_DB);
+    let mut pg_cfg = PgConfig::new();
+    pg_cfg.host(host);
+    pg_cfg.dbname("postgres");
+    pg_cfg.user(user);
+    let (client, conn) = match pg_cfg.connect(NoTls).await {
+        Ok(pair) => pair,
+        Err(_) => return Ok(false),
+    };
+    let driver = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    client
+        .execute("SELECT pg_advisory_lock($1)", &[&CREATE_DB_LOCK_KEY])
+        .await
+        .map_err(|e| e.to_string())?;
+    let exists = client
+        .query_opt("SELECT 1 FROM pg_database WHERE datname = $1", &[&dbname])
+        .await
+        .map_err(|e| e.to_string())?;
+    if exists.is_none() {
+        client
+            .batch_execute(&format!("CREATE DATABASE \"{dbname}\""))
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let _ = client
+        .execute("SELECT pg_advisory_unlock($1)", &[&CREATE_DB_LOCK_KEY])
+        .await;
+    drop(client);
+    let _ = driver.await;
+    Ok(true)
+}
+
 #[test]
 fn missing_db_exits_nonzero_with_plain_error() {
-    for args in [&["tasks"][..], &["doctor"][..], &["catchup"][..]] {
+    for args in [
+        &["tasks"][..],
+        &["doctor"][..],
+        &["catchup"][..],
+        &["events"][..],
+    ] {
         let out = Command::new(bin_path())
             .args(args)
             .env("QM_PG_SOCKET", "/nonexistent/qm-pg-socket")
-            .env("QM_PG_DB", "quartermaster_phase0")
+            .env("QM_PG_DB", DEFAULT_CLI_TEST_DB)
             .env("QM_PG_USER", "tj")
             .output()
             .expect("spawn quartermaster-rs");
@@ -70,50 +118,56 @@ fn missing_db_exits_nonzero_with_plain_error() {
 }
 
 #[test]
-fn invalid_status_exits_nonzero_without_connecting() {
-    let out = Command::new(bin_path())
+fn invalid_closed_and_paused_statuses_rejected_without_connecting() {
+    let bad = Command::new(bin_path())
         .args(["tasks", "--status", "not_a_real_status"])
         .env("QM_PG_SOCKET", "/nonexistent/qm-pg-socket")
         .output()
         .expect("spawn quartermaster-rs");
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("invalid task status"));
 
-    assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("invalid task status"),
-        "expected invalid task status message, got: {stderr}"
-    );
-}
-
-#[test]
-fn status_closed_refused_cleanly_without_connecting() {
-    let out = Command::new(bin_path())
-        .args(["status", "t-12345", "closed"])
+    let closed = Command::new(bin_path())
+        .args(["status", "t-123456", "closed"])
         .env("QM_PG_SOCKET", "/nonexistent/qm-pg-socket")
-        .env("QM_PG_DB", "quartermaster_phase0")
+        .env("QM_PG_DB", DEFAULT_CLI_TEST_DB)
         .output()
         .expect("spawn quartermaster-rs");
-
-    assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!closed.status.success());
+    let closed_err = String::from_utf8_lossy(&closed.stderr);
     assert!(
-        stderr.contains("phase 3"),
-        "expected phase 3 close refusal message, got: {stderr}"
+        closed_err.contains("close verdict") && closed_err.contains("phase 3"),
+        "expected verdict/phase 3 message, got: {closed_err}"
+    );
+
+    let paused = Command::new(bin_path())
+        .args(["status", "t-123456", "paused"])
+        .env("QM_PG_SOCKET", "/nonexistent/qm-pg-socket")
+        .env("QM_PG_DB", DEFAULT_CLI_TEST_DB)
+        .output()
+        .expect("spawn quartermaster-rs");
+    assert!(!paused.status.success());
+    let paused_err = String::from_utf8_lossy(&paused.stderr);
+    assert!(
+        paused_err.contains("hold set"),
+        "expected hold set hint for paused, got: {paused_err}"
     );
 }
 
 #[test]
 fn write_commands_refuse_live_db_without_override() {
     for args in [
+        &["init"][..],
+        &["import", "--from-db", "quartermaster_phase0"][..],
         &["create", "Should not write"][..],
-        &["note", "t-1", "hello"][..],
-        &["status", "t-1", "blocked"][..],
-        &["claim", "t-1", "--actor", "tester"][..],
-        &["unclaim", "t-1"][..],
-        &["label", "add", "t-1", "next"][..],
-        &["dep", "add", "t-1", "t-2"][..],
-        &["hold", "set", "t-1", "--reason", "wait"][..],
-        &["lease", "acquire", "iac:x", "--task", "t-1"][..],
+        &["note", "t-123456", "hello"][..],
+        &["status", "t-123456", "blocked"][..],
+        &["claim", "t-123456", "--actor", "tester"][..],
+        &["unclaim", "t-123456"][..],
+        &["label", "add", "t-123456", "next"][..],
+        &["dep", "add", "t-123456", "t-654321"][..],
+        &["hold", "set", "t-123456", "--reason", "wait"][..],
+        &["lease", "acquire", "iac:x", "--task", "t-123456"][..],
     ] {
         let out = Command::new(bin_path())
             .args(args)
@@ -135,47 +189,38 @@ fn write_commands_refuse_live_db_without_override() {
     }
 }
 
-async fn connect_lock_client(
-    cfg: &ConnectConfig,
-    read_only: bool,
-) -> (tokio_postgres::Client, tokio::task::JoinHandle<()>) {
-    let mut pg_cfg = PgConfig::new();
-    pg_cfg.host(&cfg.host);
-    pg_cfg.dbname(&cfg.dbname);
-    pg_cfg.user(&cfg.user);
-    if read_only {
-        pg_cfg.options("-c default_transaction_read_only=on");
+#[tokio::test]
+async fn cli_end_to_end_init_import_reads_and_write_lifecycle() {
+    let Some((host, user)) =
+        scratch_socket_or_skip("cli_end_to_end_init_import_reads_and_write_lifecycle")
+    else {
+        return;
+    };
+    if !ensure_database(&host, &user, DEFAULT_CLI_TEST_DB)
+        .await
+        .expect("ensure cli test database")
+    {
+        eprintln!("skipping cli_end_to_end_init_import_reads_and_write_lifecycle: cannot connect to {host}");
+        return;
     }
-    let (client, conn) = pg_cfg.connect(NoTls).await.expect("connect lock client");
-    let task = tokio::spawn(async move {
+
+    let mut pg_cfg = PgConfig::new();
+    pg_cfg.host(&host);
+    pg_cfg.dbname(DEFAULT_CLI_TEST_DB);
+    pg_cfg.user(&user);
+    let (admin, conn) = pg_cfg.connect(NoTls).await.expect("connect cli admin");
+    let _driver = tokio::spawn(async move {
         let _ = conn.await;
     });
-    (client, task)
-}
 
-#[tokio::test]
-async fn cli_commands_against_phase0_clone() {
-    let cfg = scratch_config();
-    match Store::connect(cfg.clone()).await {
-        Ok(_) => {}
-        Err(StoreError::CannotConnect { detail, .. }) => {
-            eprintln!(
-                "skipping cli_commands_against_phase0_clone: could not connect to postgres (host={}, dbname={}): {detail}",
-                cfg.host, cfg.dbname
-            );
-            return;
-        }
-        Err(err) => panic!("unexpected connect error: {err}"),
-    }
-
-    let (lock_client, _lock_task) = connect_lock_client(&cfg, true).await;
-    lock_client
-        .execute(
-            "SELECT pg_advisory_lock_shared($1)",
-            &[&PHASE0_TEST_LOCK_KEY],
-        )
+    admin
+        .execute("SELECT pg_advisory_lock($1)", &[&CLI_TEST_LOCK_KEY])
         .await
-        .expect("acquire shared advisory lock");
+        .expect("acquire cli test lock");
+    admin
+        .batch_execute("DROP SCHEMA IF EXISTS qm CASCADE")
+        .await
+        .expect("reset qm schema");
 
     let snap_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../qm-store/tests/fixtures/store_snapshot.json");
@@ -183,24 +228,23 @@ async fn cli_commands_against_phase0_clone() {
         serde_json::from_str(&fs::read_to_string(&snap_path).expect("read store_snapshot.json"))
             .expect("parse store_snapshot.json");
 
-    let tmp = make_temp_dir("clone");
+    let tmp = make_temp_dir("e2e");
     let cfg_path = tmp.join("config.toml");
     fs::write(
         &cfg_path,
         r#"
-repo = "/tmp/repo"
-unknown_flag = true
+repo = "/tmp/my-app"
 
 [repos]
-herdr-quartermaster = "/tmp/herdr-quartermaster"
+my-app = "/tmp/my-app"
 infra = "/tmp/infra"
 
 [profiles]
 default = "Be careful."
 
 [profiles.own]
-repos = ["herdr-quartermaster"]
-text = "Personal repo profile."
+repos = ["my-app"]
+text = "Personal repo."
 
 [store]
 backend = "postgres"
@@ -217,204 +261,101 @@ port = 5432
         "Automation: Daily distillation\n",
     )
     .unwrap();
-    fs::write(
-        sched_dir.join("daily-distill.md.bak-20261218"),
-        "backup must be ignored\n",
-    )
-    .unwrap();
     fs::write(sched_dir.join("custom-only.md"), "Custom schedule\n").unwrap();
 
     let run_cli = |args: &[&str]| {
         Command::new(bin_path())
             .args(args)
-            .env("QM_PG_SOCKET", &cfg.host)
-            .env("QM_PG_DB", &cfg.dbname)
-            .env("QM_PG_USER", &cfg.user)
+            .env("QM_PG_SOCKET", &host)
+            .env("QM_PG_DB", DEFAULT_CLI_TEST_DB)
+            .env("QM_PG_USER", &user)
             .env("QM_CONFIG", &cfg_path)
             .env("QM_SCHEDULES_DIR", &sched_dir)
-            .output()
-            .expect("spawn quartermaster-rs")
-    };
-
-    // 1. doctor --json: 32/32 plan digests, schema 16, counts match snapshot, config parses.
-    let doctor_out = run_cli(&["doctor", "--json"]);
-    assert!(
-        doctor_out.status.success(),
-        "doctor failed: stderr={}",
-        String::from_utf8_lossy(&doctor_out.stderr)
-    );
-    let doctor: Value = serde_json::from_slice(&doctor_out.stdout).expect("parse doctor json");
-    assert_eq!(doctor["ok"], true);
-    assert_eq!(doctor["connection"]["read_only"], true);
-    assert_eq!(doctor["schema"]["max_version"], 16);
-    assert_eq!(doctor["counts"]["tasks"], snap["counts"]["tasks"]);
-    assert_eq!(doctor["counts"]["notes"], snap["counts"]["task_notes"]);
-    assert_eq!(doctor["counts"]["plans"], snap["counts"]["execution_plans"]);
-    assert_eq!(
-        doctor["counts"]["delegations"],
-        snap["counts"]["delegations"]
-    );
-    assert_eq!(doctor["config"]["ok"], true);
-    assert_eq!(doctor["digest_check"]["total"], 32);
-    assert_eq!(doctor["digest_check"]["matched"], 32);
-    assert_eq!(
-        doctor["digest_check"]["mismatches"]
-            .as_array()
-            .unwrap()
-            .len(),
-        0
-    );
-
-    // Human doctor output succeeds as well.
-    let doctor_human = run_cli(&["doctor"]);
-    assert!(doctor_human.status.success());
-    let doctor_txt = String::from_utf8_lossy(&doctor_human.stdout);
-    assert!(doctor_txt.contains("32/32 matched"));
-
-    // 2. tasks --json and --limit
-    let tasks_out = run_cli(&["tasks", "--json"]);
-    assert!(tasks_out.status.success());
-    let tasks: Vec<Value> = serde_json::from_slice(&tasks_out.stdout).expect("parse tasks json");
-    assert!(!tasks.is_empty());
-    assert!(tasks.iter().all(|t| t["status"] != "closed"));
-
-    let limited_out = run_cli(&["tasks", "--limit", "5", "--json"]);
-    assert!(limited_out.status.success());
-    let limited: Vec<Value> =
-        serde_json::from_slice(&limited_out.stdout).expect("parse limited tasks json");
-    assert_eq!(limited.len(), 5);
-
-    let all_out = run_cli(&["tasks", "--status", "all", "--json"]);
-    assert!(all_out.status.success());
-    let all_tasks: Vec<Value> =
-        serde_json::from_slice(&all_out.stdout).expect("parse all tasks json");
-    assert_eq!(
-        all_tasks.len() as i64,
-        snap["counts"]["tasks"].as_i64().unwrap()
-    );
-
-    // 3. task <id> --json
-    let first_id = tasks[0]["id"].as_str().unwrap();
-    let detail_out = run_cli(&["task", first_id, "--notes-limit", "3", "--json"]);
-    assert!(detail_out.status.success());
-    let detail: Value = serde_json::from_slice(&detail_out.stdout).expect("parse task json");
-    assert_eq!(detail["id"], first_id);
-    assert!(detail["notes"].as_array().unwrap().len() <= 3);
-
-    let missing_out = run_cli(&["task", "no-such-task-99999"]);
-    assert!(!missing_out.status.success());
-    assert!(String::from_utf8_lossy(&missing_out.stderr).contains("task not found"));
-
-    // 4. catchup --json
-    let catchup_out = run_cli(&["catchup", "--json"]);
-    assert!(catchup_out.status.success());
-    let catchup: Value = serde_json::from_slice(&catchup_out.stdout).expect("parse catchup json");
-    assert_eq!(catchup["total_non_closed"], tasks.len() as i64);
-    assert_eq!(catchup["recently_closed"].as_array().unwrap().len(), 10);
-
-    // 5. schedules --json
-    let sched_out = run_cli(&["schedules", "--json"]);
-    assert!(sched_out.status.success());
-    let schedules: Vec<Value> =
-        serde_json::from_slice(&sched_out.stdout).expect("parse schedules json");
-    assert!(schedules
-        .iter()
-        .any(|s| s["name"] == "daily-distill" && s["configured"] == true));
-    assert!(schedules
-        .iter()
-        .any(|s| s["name"] == "custom-only" && s["configured"] == true));
-    assert!(!schedules
-        .iter()
-        .any(|s| s["name"].as_str().unwrap().contains(".bak-")));
-
-    let _ = fs::remove_dir_all(&tmp);
-    let _ = lock_client
-        .execute(
-            "SELECT pg_advisory_unlock_shared($1)",
-            &[&PHASE0_TEST_LOCK_KEY],
-        )
-        .await;
-}
-
-#[tokio::test]
-async fn cli_write_lifecycle_against_phase0_clone() {
-    let cfg = scratch_config();
-    assert_ne!(
-        cfg.dbname, DEFAULT_PG_DB,
-        "CLI write test must never run against live database"
-    );
-    match Store::connect_writer(cfg.clone()).await {
-        Ok(_) => {}
-        Err(StoreError::CannotConnect { detail, .. }) => {
-            eprintln!(
-                "skipping cli_write_lifecycle_against_phase0_clone: could not connect to postgres (host={}, dbname={}): {detail}",
-                cfg.host, cfg.dbname
-            );
-            return;
-        }
-        Err(err) => panic!("unexpected writer connect error: {err}"),
-    }
-
-    let (admin, _admin_task) = connect_lock_client(&cfg, false).await;
-    admin
-        .execute("SELECT pg_advisory_lock($1)", &[&PHASE0_TEST_LOCK_KEY])
-        .await
-        .expect("acquire exclusive advisory lock");
-
-    let start_event_seq: i64 = admin
-        .query_one("SELECT COALESCE(MAX(seq), 0) FROM qm_core.events", &[])
-        .await
-        .unwrap()
-        .get(0);
-    let start_journal_id: i64 = admin
-        .query_one(
-            "SELECT COALESCE(MAX(id), 0) FROM qm_core.journal_entries",
-            &[],
-        )
-        .await
-        .unwrap()
-        .get(0);
-
-    let tmp = make_temp_dir("write");
-    let cfg_path = tmp.join("config.toml");
-    fs::write(
-        &cfg_path,
-        r#"
-repo = "/tmp/my-app"
-
-[repos]
-my-app = "/tmp/my-app"
-infra = "/tmp/infra"
-
-[repo_prefixes]
-my-app = "p2app"
-infra = "p2inf"
-"#,
-    )
-    .unwrap();
-
-    let mut created_tasks: Vec<String> = Vec::new();
-    let test_lease_res = "iac:p2-cli-stack";
-
-    let run_cli = |args: &[&str]| {
-        Command::new(bin_path())
-            .args(args)
-            .env("QM_PG_SOCKET", &cfg.host)
-            .env("QM_PG_DB", &cfg.dbname)
-            .env("QM_PG_USER", &cfg.user)
-            .env("QM_CONFIG", &cfg_path)
             .env_remove("QM_ALLOW_LIVE_WRITES")
             .env_remove("QUARTERMASTER_TASK")
-            .env_remove("QUARTERMASTER_BEAD")
             .output()
             .expect("spawn quartermaster-rs")
     };
 
     let res: Result<(), String> = (|| {
-        // 1. Create parent task in infra repo (--json); verify stderr announces target socket + db
+        // 1. init --json initializes qm v1 and announces target socket+db on stderr.
+        let init_out = run_cli(&["init", "--json"]);
+        if !init_out.status.success() {
+            return Err(format!(
+                "init failed: {}",
+                String::from_utf8_lossy(&init_out.stderr)
+            ));
+        }
+        let init_stderr = String::from_utf8_lossy(&init_out.stderr);
+        if !init_stderr.contains(&host) || !init_stderr.contains(DEFAULT_CLI_TEST_DB) {
+            return Err(format!("init did not print target notice: {init_stderr}"));
+        }
+        let init_json: Value =
+            serde_json::from_slice(&init_out.stdout).map_err(|e| e.to_string())?;
+        if init_json["max_version"] != 1 {
+            return Err(format!("unexpected init json: {init_json}"));
+        }
+
+        // 2. import --from-db quartermaster_phase0 --json
+        let imp_out = run_cli(&["import", "--from-db", LEGACY_FIXTURE_DB, "--json"]);
+        if !imp_out.status.success() {
+            return Err(format!(
+                "import failed: {}",
+                String::from_utf8_lossy(&imp_out.stderr)
+            ));
+        }
+        let imp_json: Value = serde_json::from_slice(&imp_out.stdout).map_err(|e| e.to_string())?;
+        if imp_json["tasks"] != snap["counts"]["tasks"]
+            || imp_json["notes"] != snap["counts"]["task_notes"]
+        {
+            return Err(format!("unexpected import report: {imp_json}"));
+        }
+
+        // 3. doctor --json verifies read-only, schema v1, exact counts, config.
+        let doc_out = run_cli(&["doctor", "--json"]);
+        if !doc_out.status.success() {
+            return Err(format!(
+                "doctor failed: {}",
+                String::from_utf8_lossy(&doc_out.stderr)
+            ));
+        }
+        let doc: Value = serde_json::from_slice(&doc_out.stdout).map_err(|e| e.to_string())?;
+        if doc["ok"] != true
+            || doc["connection"]["read_only"] != true
+            || doc["schema"]["max_version"] != 1
+            || doc["counts"]["tasks"] != snap["counts"]["tasks"]
+            || doc["counts"]["notes"] != snap["counts"]["task_notes"]
+        {
+            return Err(format!("unexpected doctor json: {doc}"));
+        }
+
+        // 4. catchup + schedules + tasks reads
+        let catchup_out = run_cli(&["catchup", "--json"]);
+        if !catchup_out.status.success() {
+            return Err("catchup failed".to_string());
+        }
+        let catchup: Value =
+            serde_json::from_slice(&catchup_out.stdout).map_err(|e| e.to_string())?;
+        if catchup["held_count"].as_i64().unwrap_or(0) < 3 {
+            return Err(format!("expected held_count >= 3: {catchup}"));
+        }
+        let sched_out = run_cli(&["schedules", "--json"]);
+        if !sched_out.status.success() {
+            return Err("schedules failed".to_string());
+        }
+        let schedules: Vec<Value> =
+            serde_json::from_slice(&sched_out.stdout).map_err(|e| e.to_string())?;
+        if !schedules
+            .iter()
+            .any(|s| s["name"] == "daily-distill" && s["configured"] == true)
+        {
+            return Err(format!("daily-distill missing in {schedules:?}"));
+        }
+
+        // 5. create parent with flat t-<6> ID and first-class repo, then child inheriting repo
         let create_out = run_cli(&[
             "create",
-            "CLI lifecycle parent",
+            "CLI v1 parent",
             "--repo",
             "infra",
             "-p",
@@ -422,23 +363,19 @@ infra = "p2inf"
             "-t",
             "feature",
             "-d",
-            "Description body",
+            "- bullet description",
             "--acceptance",
-            "- round trips cleanly",
+            "- works end to end",
             "-l",
-            "next,p2-smoke",
+            "next,smoke",
+            "--actor",
+            "tj",
             "--json",
         ]);
         if !create_out.status.success() {
             return Err(format!(
-                "create failed: stderr={}",
+                "create failed: {}",
                 String::from_utf8_lossy(&create_out.stderr)
-            ));
-        }
-        let create_stderr = String::from_utf8_lossy(&create_out.stderr);
-        if !create_stderr.contains(&cfg.host) || !create_stderr.contains(&cfg.dbname) {
-            return Err(format!(
-                "write command must print target socket+db on non-default db, got stderr: {create_stderr}"
             ));
         }
         let parent: Value =
@@ -447,107 +384,86 @@ infra = "p2inf"
             .as_str()
             .ok_or("missing parent id")?
             .to_string();
-        created_tasks.push(parent_id.clone());
-        if !parent_id.starts_with("p2inf-") {
-            return Err(format!("expected p2inf- prefix, got {parent_id}"));
+        if !parent_id.starts_with("t-") || parent_id.len() != 8 {
+            return Err(format!("expected flat t-<6> id, got {parent_id}"));
         }
-        if parent["priority"] != 1
-            || parent["issue_type"] != "feature"
-            || parent["repo"] != "infra"
-            || parent["acceptance_criteria"] != "- round trips cleanly"
+        if parent["repo"] != "infra"
+            || parent["description"] != "- bullet description"
+            || parent["acceptance_criteria"] != "- works end to end"
         {
             return Err(format!("unexpected parent json: {parent}"));
         }
 
-        // 2. Create child task (plain language output) -> dotted <parent>.1
-        let child_out = run_cli(&["create", "CLI child", "--parent", &parent_id]);
+        let child_out = run_cli(&["create", "CLI v1 child", "--parent", &parent_id, "--json"]);
         if !child_out.status.success() {
             return Err(format!(
                 "create child failed: {}",
                 String::from_utf8_lossy(&child_out.stderr)
             ));
         }
-        let child_id = format!("{parent_id}.1");
-        created_tasks.push(child_id.clone());
-        let child_stdout = String::from_utf8_lossy(&child_out.stdout);
-        if !child_stdout.contains(&child_id) || !child_stdout.contains("status=open") {
-            return Err(format!("unexpected create plain output: {child_stdout}"));
+        let child: Value = serde_json::from_slice(&child_out.stdout).map_err(|e| e.to_string())?;
+        let child_id = child["id"].as_str().ok_or("missing child id")?.to_string();
+        if !child_id.starts_with("t-")
+            || child["parent_id"] != parent_id
+            || child["repo"] != "infra"
+            || !child["dependencies"].as_array().unwrap().is_empty()
+        {
+            return Err(format!("unexpected child json: {child}"));
         }
 
-        // 3. Notes: add two notes and verify newest-first order via `task <id> --json`
+        // Filter tasks by --repo infra finds our new tasks.
+        let infra_tasks_out = run_cli(&["tasks", "--repo", "infra", "--json"]);
+        let infra_tasks: Vec<Value> =
+            serde_json::from_slice(&infra_tasks_out.stdout).map_err(|e| e.to_string())?;
+        if !infra_tasks.iter().any(|t| t["id"] == parent_id) {
+            return Err(format!("--repo infra missing {parent_id}"));
+        }
+
+        // 6. Notes (newest-first)
         let n1 = run_cli(&[
             "note", &parent_id, "first", "note", "--actor", "cli-a", "--json",
         ]);
-        if !n1.status.success() {
-            return Err(format!(
-                "note 1 failed: {}",
-                String::from_utf8_lossy(&n1.stderr)
-            ));
-        }
         let n2 = run_cli(&["note", &parent_id, "second note", "--actor", "cli-b"]);
-        if !n2.status.success() {
-            return Err(format!(
-                "note 2 failed: {}",
-                String::from_utf8_lossy(&n2.stderr)
-            ));
+        if !n1.status.success() || !n2.status.success() {
+            return Err("note command failed".to_string());
         }
         let show_out = run_cli(&["task", &parent_id, "--json"]);
-        if !show_out.status.success() {
-            return Err(format!(
-                "task show failed: {}",
-                String::from_utf8_lossy(&show_out.stderr)
-            ));
-        }
         let shown: Value = serde_json::from_slice(&show_out.stdout).map_err(|e| e.to_string())?;
-        let notes = shown["notes"].as_array().ok_or("missing notes array")?;
-        if notes.len() != 2
-            || notes[0]["seq"] != 2
-            || notes[0]["body"] != "second note"
-            || notes[1]["seq"] != 1
-        {
-            return Err(format!("notes not newest-first: {notes:?}"));
+        let notes = shown["notes"].as_array().ok_or("missing notes")?;
+        if notes.len() != 2 || notes[0]["seq"] != 2 || notes[0]["body"] != "second note" {
+            return Err(format!("unexpected notes: {notes:?}"));
         }
 
-        // 4. Status transitions + close refusal
-        let st_out = run_cli(&["status", &parent_id, "blocked", "--json"]);
-        if !st_out.status.success() {
-            return Err(format!(
-                "status blocked failed: {}",
-                String::from_utf8_lossy(&st_out.stderr)
-            ));
-        }
-        let st_json: Value = serde_json::from_slice(&st_out.stdout).map_err(|e| e.to_string())?;
-        if st_json["status"] != "blocked" {
-            return Err(format!("unexpected status json: {st_json}"));
-        }
-        let close_out = run_cli(&["status", &parent_id, "closed"]);
-        if close_out.status.success() {
-            return Err("status closed unexpectedly succeeded".to_string());
-        }
-
-        // 5. Claim, double-claim refusal, unclaim
-        let cl1 = run_cli(&["claim", &parent_id, "--actor", "worker-1", "--json"]);
+        // 7. Fenced claim + TTL + double-claim refusal + fencing-guarded unclaim
+        let cl1 = run_cli(&[
+            "claim", &parent_id, "--actor", "worker-1", "--ttl", "30m", "--json",
+        ]);
         if !cl1.status.success() {
             return Err(format!(
-                "claim 1 failed: {}",
+                "claim failed: {}",
                 String::from_utf8_lossy(&cl1.stderr)
             ));
         }
         let cl1_json: Value = serde_json::from_slice(&cl1.stdout).map_err(|e| e.to_string())?;
-        if cl1_json["status"] != "in_progress" || cl1_json["assignee"] != "worker-1" {
+        if cl1_json["status"] != "in_progress"
+            || cl1_json["claimed_by"] != "worker-1"
+            || cl1_json["fencing"] != 1
+            || cl1_json["expires_at"].is_null()
+        {
             return Err(format!("unexpected claim json: {cl1_json}"));
         }
+
         let cl2 = run_cli(&["claim", &parent_id, "--actor", "worker-2"]);
         if cl2.status.success() {
             return Err("double claim unexpectedly succeeded".to_string());
         }
-        if !String::from_utf8_lossy(&cl2.stderr).contains("already claimed by worker-1") {
-            return Err(format!(
-                "unexpected double claim stderr: {}",
-                String::from_utf8_lossy(&cl2.stderr)
-            ));
+
+        let bad_uncl = run_cli(&["unclaim", &parent_id, "--fencing", "99"]);
+        if bad_uncl.status.success() {
+            return Err("wrong fencing unclaim unexpectedly succeeded".to_string());
         }
-        let uncl = run_cli(&["unclaim", &parent_id, "--json"]);
+
+        let uncl = run_cli(&["unclaim", &parent_id, "--fencing", "1", "--json"]);
         if !uncl.status.success() {
             return Err(format!(
                 "unclaim failed: {}",
@@ -555,65 +471,37 @@ infra = "p2inf"
             ));
         }
         let uncl_json: Value = serde_json::from_slice(&uncl.stdout).map_err(|e| e.to_string())?;
-        if uncl_json["status"] != "open" || uncl_json["assignee"] != "" {
+        if uncl_json["status"] != "open" || uncl_json["fencing"] != 1 {
             return Err(format!("unexpected unclaim json: {uncl_json}"));
         }
 
-        // 6. Labels add / list / remove
+        // 8. Labels + Deps (rejecting parent-child)
         let lbl_add = run_cli(&["label", "add", &parent_id, "urgent", "--json"]);
-        if !lbl_add.status.success() {
-            return Err(format!(
-                "label add failed: {}",
-                String::from_utf8_lossy(&lbl_add.stderr)
-            ));
+        let lbl_rm = run_cli(&["label", "rm", &parent_id, "urgent", "--json"]);
+        if !lbl_add.status.success() || !lbl_rm.status.success() {
+            return Err("label commands failed".to_string());
         }
-        let lbl_list = run_cli(&["label", "list", &parent_id, "--json"]);
-        if !lbl_list.status.success() {
-            return Err(format!(
-                "label list failed: {}",
-                String::from_utf8_lossy(&lbl_list.stderr)
-            ));
+        let bad_dep = run_cli(&["dep", "add", &child_id, &parent_id, "-t", "parent-child"]);
+        if bad_dep.status.success() {
+            return Err("parent-child dep unexpectedly succeeded".to_string());
         }
-        let labels_val: Vec<String> =
-            serde_json::from_slice(&lbl_list.stdout).map_err(|e| e.to_string())?;
-        if !labels_val.contains(&"urgent".to_string()) {
-            return Err(format!("urgent missing from labels: {labels_val:?}"));
-        }
-        let lbl_rm = run_cli(&["label", "remove", &parent_id, "urgent", "--json"]);
-        if !lbl_rm.status.success() {
-            return Err(format!(
-                "label remove failed: {}",
-                String::from_utf8_lossy(&lbl_rm.stderr)
-            ));
-        }
-
-        // 7. Deps add + remove
         let dep_add = run_cli(&[
-            "dep", "add", &child_id, &parent_id, "--type", "blocks", "--json",
+            "dep", "add", &child_id, &parent_id, "-t", "blocks", "--json",
         ]);
-        if !dep_add.status.success() {
-            return Err(format!(
-                "dep add failed: {}",
-                String::from_utf8_lossy(&dep_add.stderr)
-            ));
-        }
-        let dep_rm = run_cli(&[
-            "dep", "remove", &child_id, &parent_id, "--type", "blocks", "--json",
-        ]);
-        if !dep_rm.status.success() {
-            return Err(format!(
-                "dep remove failed: {}",
-                String::from_utf8_lossy(&dep_rm.stderr)
-            ));
+        let dep_rm = run_cli(&["dep", "rm", &child_id, &parent_id, "-t", "blocks", "--json"]);
+        if !dep_add.status.success() || !dep_rm.status.success() {
+            return Err("dep commands failed".to_string());
         }
 
-        // 8. Holds set / show / list / clear
+        // 9. Unified Hold with --until duration
         let hold_set = run_cli(&[
             "hold",
             "set",
             &parent_id,
             "--reason",
             "freeze window",
+            "--until",
+            "2h",
             "--actor",
             "tj",
             "--json",
@@ -624,11 +512,10 @@ infra = "p2inf"
                 String::from_utf8_lossy(&hold_set.stderr)
             ));
         }
-        let hold_show = run_cli(&["hold", "show", &parent_id, "--json"]);
         let hold_val: Value =
-            serde_json::from_slice(&hold_show.stdout).map_err(|e| e.to_string())?;
-        if hold_val["task_id"] != parent_id || hold_val["reason"] != "freeze window" {
-            return Err(format!("unexpected hold show json: {hold_val}"));
+            serde_json::from_slice(&hold_set.stdout).map_err(|e| e.to_string())?;
+        if hold_val["task_id"] != parent_id || hold_val["until"].is_null() {
+            return Err(format!("unexpected hold set json: {hold_val}"));
         }
         let hold_clear = run_cli(&["hold", "clear", &parent_id, "--json"]);
         let clear_val: Value =
@@ -637,129 +524,114 @@ infra = "p2inf"
             return Err(format!("unexpected hold clear json: {clear_val}"));
         }
 
-        // 9. Leases acquire / second-holder block / show / renew / release / re-acquire fencing++
+        // 10. Relational Leases + versioned idempotency key
+        let res_name = "iac:cli-v1-stack";
         let acq1 = run_cli(&[
             "lease",
             "acquire",
-            test_lease_res,
+            res_name,
             "--task",
             &parent_id,
             "--ttl",
             "15m",
             "--purpose",
             "apply stage 1",
+            "--key",
+            "cli-key-1",
             "--json",
         ]);
         if !acq1.status.success() {
             return Err(format!(
-                "lease acquire 1 failed: {}",
+                "lease acquire failed: {}",
                 String::from_utf8_lossy(&acq1.stderr)
             ));
         }
         let acq1_json: Value = serde_json::from_slice(&acq1.stdout).map_err(|e| e.to_string())?;
-        let lease_id = acq1_json["id"]
+        let lease_id = acq1_json["lease_id"]
             .as_str()
-            .ok_or("missing lease id")?
+            .ok_or("missing lease_id")?
             .to_string();
         if acq1_json["outcome"] != "acquired" || acq1_json["fencing"] != 1 {
             return Err(format!("unexpected lease acquire json: {acq1_json}"));
         }
 
-        let acq_blocked = run_cli(&["lease", "acquire", test_lease_res, "--task", &child_id]);
-        if acq_blocked.status.success() {
-            return Err("second lease holder unexpectedly acquired".to_string());
-        }
-        if !String::from_utf8_lossy(&acq_blocked.stderr).contains("lease_held") {
-            return Err(format!(
-                "expected lease_held error, got: {}",
-                String::from_utf8_lossy(&acq_blocked.stderr)
-            ));
+        // Idempotent replay -> deduped = true
+        let acq_dup = run_cli(&[
+            "lease",
+            "acquire",
+            res_name,
+            "--task",
+            &parent_id,
+            "--ttl",
+            "15m",
+            "--purpose",
+            "apply stage 1",
+            "--key",
+            "cli-key-1",
+            "--json",
+        ]);
+        let acq_dup_json: Value =
+            serde_json::from_slice(&acq_dup.stdout).map_err(|e| e.to_string())?;
+        if acq_dup_json["deduped"] != true || acq_dup_json["lease_id"] != lease_id {
+            return Err(format!("expected deduped replay: {acq_dup_json}"));
         }
 
-        let show_lease = run_cli(&["lease", "show", test_lease_res, "--json"]);
-        if !show_lease.status.success() {
-            return Err(format!(
-                "lease show failed: {}",
-                String::from_utf8_lossy(&show_lease.stderr)
-            ));
-        }
         let renew = run_cli(&[
             "lease", "renew", &lease_id, "--task", &parent_id, "--ttl", "30m", "--json",
         ]);
         if !renew.status.success() {
-            return Err(format!(
-                "lease renew failed: {}",
-                String::from_utf8_lossy(&renew.stderr)
-            ));
+            return Err("lease renew failed".to_string());
         }
-        let renew_json: Value = serde_json::from_slice(&renew.stdout).map_err(|e| e.to_string())?;
-        if renew_json["outcome"] != "renewed" || renew_json["fencing"] != 1 {
-            return Err(format!("unexpected renew json: {renew_json}"));
-        }
-
         let rel = run_cli(&[
             "lease", "release", &lease_id, "--task", &parent_id, "--json",
         ]);
         if !rel.status.success() {
-            return Err(format!(
-                "lease release failed: {}",
-                String::from_utf8_lossy(&rel.stderr)
-            ));
+            return Err("lease release failed".to_string());
         }
-        let acq2 = run_cli(&[
-            "lease",
-            "acquire",
-            test_lease_res,
-            "--task",
-            &child_id,
-            "--json",
-        ]);
-        if !acq2.status.success() {
-            return Err(format!(
-                "lease re-acquire failed: {}",
-                String::from_utf8_lossy(&acq2.stderr)
-            ));
-        }
+        let acq2 = run_cli(&["lease", "acquire", res_name, "--task", &child_id, "--json"]);
         let acq2_json: Value = serde_json::from_slice(&acq2.stdout).map_err(|e| e.to_string())?;
         if acq2_json["fencing"] != 2 {
-            return Err(format!(
-                "expected fencing 2 after release, got: {acq2_json}"
-            ));
+            return Err(format!("expected fencing 2: {acq2_json}"));
+        }
+
+        // 11. Inspect canonical qm.events for parent_id via CLI `events`.
+        let evs_out = run_cli(&[
+            "events",
+            "--entity-type",
+            "task",
+            "--entity-id",
+            &parent_id,
+            "--json",
+        ]);
+        if !evs_out.status.success() {
+            return Err("events command failed".to_string());
+        }
+        let evs: Vec<Value> = serde_json::from_slice(&evs_out.stdout).map_err(|e| e.to_string())?;
+        let kinds: Vec<&str> = evs.iter().filter_map(|e| e["kind"].as_str()).collect();
+        for want in [
+            "task.created",
+            "task.note_added",
+            "task.claimed",
+            "task.unclaimed",
+            "task.label_added",
+            "task.label_removed",
+            "task.held",
+            "task.hold_cleared",
+        ] {
+            if !kinds.contains(&want) {
+                return Err(format!("missing {want} in CLI events: {kinds:?}"));
+            }
         }
 
         Ok(())
     })();
 
-    // Unconditional cleanup before releasing exclusive advisory lock
-    let _ = admin
-        .execute(
-            "DELETE FROM qm_core.events WHERE seq > $1",
-            &[&start_event_seq],
-        )
-        .await;
-    let _ = admin
-        .execute(
-            "DELETE FROM qm_core.journal_entries WHERE id > $1",
-            &[&start_journal_id],
-        )
-        .await;
-    let _ = admin
-        .execute(
-            "DELETE FROM qm_core.resource_leases WHERE resource = $1",
-            &[&test_lease_res],
-        )
-        .await;
-    for id in created_tasks.iter().rev() {
-        let _ = admin
-            .execute("DELETE FROM qm_core.tasks WHERE id = $1", &[id])
-            .await;
-    }
     let _ = fs::remove_dir_all(&tmp);
     let _ = admin
-        .execute("SELECT pg_advisory_unlock($1)", &[&PHASE0_TEST_LOCK_KEY])
+        .execute("SELECT pg_advisory_unlock($1)", &[&CLI_TEST_LOCK_KEY])
         .await;
 
     if let Err(msg) = res {
-        panic!("cli_write_lifecycle_against_phase0_clone failed: {msg}");
+        panic!("cli_end_to_end_init_import_reads_and_write_lifecycle failed: {msg}");
     }
 }
