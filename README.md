@@ -1,10 +1,11 @@
 # quartermaster
 
 Quartermaster is a task store and CLI for running coding agents in
-[Herdr](https://herdr.dev) panes. It is a single Rust workspace: there is no
-resident coordinator, ticker, or desk daemon. The harnesses (Claude Code,
-Codex, Antigravity) drive; Quartermaster provides the store, the verbs, and
-the verification rules they work against.
+[Herdr](https://herdr.dev) panes. It is a single Rust workspace (the Go tree
+was removed after cutover): there is no resident coordinator, desk, ticker,
+executor, tap, pi-rpc, MCP server, quota router, or memory retrieval. The
+harnesses (Claude Code, Codex, Antigravity) drive; Quartermaster provides
+the store, the verbs, and the verification rules they work against.
 
 **Required:** PostgreSQL, `git`, Herdr. Runs on **Linux** (the store and the
 systemd schedule units are Linux-shaped).
@@ -29,15 +30,36 @@ systemd schedule units are Linux-shaped).
   against evidence, and `quartermaster close` records the verdict.
   Criteria nobody could verify route to the operator for attestation; they
   are never auto-attested.
-- **Schedules without a daemon.** Standing schedules run as systemd timers
-  invoking `qm-schedule-runner` (units under `systemd/`).
+- **Schedules without a daemon.** Five standing schedules run as systemd
+  timers invoking `qm-schedule-runner` (units under `systemd/`); the
+  legacy `quartermaster-digest` units remain disabled and untouched.
 - **Sibling messaging.** Store-and-forward messages between tasks, delivered
   by prime; a Herdr prompt is only a doorbell, never the payload.
+- **Store backups and WAL archiving.** Logical backups (`quartermaster store
+  backup`), throwaway restore verification (`quartermaster store
+  restore-verify`), and continuous WAL archiving (`quartermaster store wal
+  push`) are ported to Rust. Physical base-backup maintenance
+  (`backup-maintain`) and the Sunday physical restore drill (`backup-drill`)
+  still run from the prebuilt Go binary kept on disk; porting those two is
+  the remaining follow-up.
 
 Durable lessons live in the harnesses' own standing files (CLAUDE.md,
 AGENTS.md), which they read on their own — not in a Quartermaster-side pool.
 The legacy lesson pool is kept as a historical export at
 `docs/legacy-lessons-export.md`.
+
+## Post-cutover status
+
+- **Legacy archive and fallback.** The legacy Go-era database is retained
+  untouched as the archive of record (holding the pre-cutover tables the
+  one-time import does not carry); deleting it is a separate decision, never
+  part of the cutover. The prebuilt Go binary remains on disk as a fallback
+  for one schedule cycle plus one review cycle, and continues to run
+  `backup-maintain` and the Sunday restore drill until those two verbs are
+  ported.
+- **Not yet built.** The board TUI is in scope as post-cutover work and is
+  not built yet. Autoresearch, council, and rollout workflows are undecided
+  and not built.
 
 ## Layout
 
@@ -49,13 +71,13 @@ The legacy lesson pool is kept as a historical export at
   digests. Nothing depends on it at runtime; it is the evidence that legacy
   approvals verify, kept with its fixtures.
 - `crates/qm-herdr` — the Herdr socket client and git worktree handling.
-- `crates/qm-cli` — the `quartermaster` binary.
+- `crates/qm-cli` — the `quartermaster-rs` binary (installed as `quartermaster`).
 - `crates/qm-schedule-runner` — the `qm-schedule-runner` binary the systemd
   timers invoke.
 - `docs/rust-reimplementation-plan.md` — the design and the record of the
   Go-to-Rust reimplementation, phase by phase.
-- `systemd/` — the schedule timers, the Postgres service, and the store
-  backup units.
+- `systemd/` — the five schedule timers and template service, the Postgres
+  service, the store backup units, and the disabled digest units.
 - `scripts/clone-store.sh` — clones the live store into an isolated scratch
   Postgres for tests and rehearsals.
 
