@@ -3,18 +3,18 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
+use qm_core::{
+    format_system_time_rfc3339, is_valid_lease_resource, is_valid_task_status, require_task_id,
+    CatchupData, DomainError, Event, Lease, NeedsYouTask, OpenDecision, ScheduleEntry, ScheduleRun,
+    SchemaStatus, TableCounts, TaskClaim, TaskDependency, TaskDetail, TaskHold, TaskListFilter,
+    TaskNote, TaskSummary,
+};
+use serde_json::Value;
 use tokio_postgres::{Config as PgConfig, IsolationLevel, NoTls, Row};
 
 use crate::error::StoreError;
-use crate::ids::{is_valid_lease_resource, require_task_id};
-use crate::models::{
-    is_valid_task_status, CatchupData, DigestCheckResult, DigestMismatch, ExecutionPlanRow,
-    NeedsYouTask, OpenDecision, ResourceLease, ResourceLeaseEvent, ScheduleEntry, ScheduleRun,
-    SchemaMigration, SchemaStatus, TableCounts, TaskDependency, TaskDetail, TaskHold,
-    TaskListFilter, TaskNote, TaskSummary, EXPECTED_SCHEMA_VERSION,
-};
+use crate::migrate::{read_schema_status_from_client, validate_schema_status};
 use crate::schedules::{discover_configured_schedules, merge_schedules};
-use crate::time::format_system_time_rfc3339;
 use crate::write::WriteStore;
 
 pub const DEFAULT_PG_SOCKET: &str = "/run/user/1000/qm-pg";
@@ -26,14 +26,6 @@ pub const QM_PG_DB_ENV: &str = "QM_PG_DB";
 pub const QM_PG_USER_ENV: &str = "QM_PG_USER";
 
 const DEFAULT_MAX_POOL_SIZE: usize = 4;
-
-// Correlated subquery matching Go's `RepoKeyFromLabels`, which picks the first
-// non-empty `repo:<key>` label in ascending label order.
-const TASK_REPO_SUBQUERY: &str = "(SELECT substring(l.label FROM 6) \
-    FROM qm_core.task_labels l \
-    WHERE l.task_id = t.id AND l.label LIKE 'repo:%' AND length(l.label) > 5 \
-    ORDER BY l.label ASC \
-    LIMIT 1)";
 
 /// Connection parameters for the local Quartermaster Postgres store.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,8 +61,7 @@ impl ConnectConfig {
         }
     }
 
-    /// Reads connection settings from `QM_PG_SOCKET`, `QM_PG_DB`, and `QM_PG_USER`,
-    /// falling back to the live store defaults.
+    /// Reads connection settings from `QM_PG_SOCKET`, `QM_PG_DB`, and `QM_PG_USER`.
     pub fn from_env() -> Self {
         Self {
             host: env_or(QM_PG_SOCKET_ENV, DEFAULT_PG_SOCKET),
@@ -88,11 +79,11 @@ fn env_or(key: &str, default: &str) -> String {
     }
 }
 
-/// Read-only pooled Postgres store handle.
+/// Read-only pooled Postgres store handle over the Rust-owned `qm` schema.
 ///
-/// Every pooled connection is configured with `default_transaction_read_only=on`,
-/// and multi-query reads additionally execute inside explicit `READ ONLY`
-/// `REPEATABLE READ` transactions for snapshot consistency.
+/// Every pooled connection enforces `default_transaction_read_only=on`, and
+/// multi-query reads run inside explicit `READ ONLY` `REPEATABLE READ`
+/// transactions.
 #[derive(Clone)]
 pub struct Store {
     pool: Pool,
@@ -100,28 +91,24 @@ pub struct Store {
 }
 
 impl Store {
-    /// Connects to Postgres using `config`, validates connectivity, and refuses
-    /// any store whose max `qm_core.schema_migrations.version` is not
-    /// [`EXPECTED_SCHEMA_VERSION`].
+    /// Connects read-only and refuses any database whose `qm.schema_migrations`
+    /// max version does not match [`qm_core::CURRENT_SCHEMA_VERSION`].
     pub async fn connect(config: ConnectConfig) -> Result<Self, StoreError> {
         let store = Self::connect_unchecked(config).await?;
         store.verify_schema().await?;
         Ok(store)
     }
 
-    /// Connects using [`ConnectConfig::from_env`] and verifies schema version 16.
     pub async fn connect_env() -> Result<Self, StoreError> {
         Self::connect(ConnectConfig::from_env()).await
     }
 
-    /// Connects to Postgres and validates connectivity without enforcing the
-    /// schema version check, so diagnostics (`doctor`) can report mismatches.
+    /// Connects read-only without enforcing schema version validation (for `doctor`).
     pub async fn connect_unchecked(config: ConnectConfig) -> Result<Self, StoreError> {
         let mut pg_cfg = PgConfig::new();
         pg_cfg.host(&config.host);
         pg_cfg.dbname(&config.dbname);
         pg_cfg.user(&config.user);
-        // Enforce read-only sessions at the server level across the entire pool.
         pg_cfg.options("-c default_transaction_read_only=on");
 
         let mgr_cfg = ManagerConfig {
@@ -140,27 +127,21 @@ impl Store {
             })?;
 
         let store = Self { pool, config };
-        // Eagerly establish one connection so missing sockets or auth failures
-        // report immediately as `CannotConnect`.
         let _ = store.get_conn_for_connect().await?;
         Ok(store)
     }
 
-    /// Connects using [`ConnectConfig::from_env`] without refusing mismatched
-    /// schema versions.
     pub async fn connect_unchecked_env() -> Result<Self, StoreError> {
         Self::connect_unchecked(ConnectConfig::from_env()).await
     }
 
-    /// Opens an explicitly write-capable [`WriteStore`] handle (without
-    /// `default_transaction_read_only=on`), enforcing the strangler-period
-    /// live-write guard and schema version 16 check.
+    /// Opens an explicitly write-capable [`WriteStore`] (without
+    /// `default_transaction_read_only=on`), enforcing the live-write guard and
+    /// verifying `qm.schema_migrations`.
     pub async fn connect_writer(config: ConnectConfig) -> Result<WriteStore, StoreError> {
         WriteStore::connect(config).await
     }
 
-    /// Opens an explicitly write-capable [`WriteStore`] using
-    /// [`ConnectConfig::from_env`].
     pub async fn connect_writer_env() -> Result<WriteStore, StoreError> {
         WriteStore::connect_env().await
     }
@@ -193,49 +174,31 @@ impl Store {
         })
     }
 
-    /// Returns whether the session enforces `transaction_read_only = on`.
+    /// Returns whether the session enforces `default_transaction_read_only = on`.
     pub async fn is_read_only(&self) -> Result<bool, StoreError> {
-        let mut client = self.get_conn().await?;
-        let tx = client
-            .build_transaction()
-            .read_only(true)
-            .start()
+        let client = self.get_conn().await?;
+        let row = client
+            .query_one("SHOW default_transaction_read_only", &[])
             .await
             .map_err(|source| StoreError::Query {
-                context: "begin read-only transaction",
-                source,
-            })?;
-        let row = tx
-            .query_one("SHOW transaction_read_only", &[])
-            .await
-            .map_err(|source| StoreError::Query {
-                context: "check transaction_read_only",
+                context: "check default_transaction_read_only",
                 source,
             })?;
         let val: String = row.get(0);
-        tx.commit().await.map_err(|source| StoreError::Query {
-            context: "commit read-only transaction",
-            source,
-        })?;
         Ok(val.eq_ignore_ascii_case("on"))
     }
 
-    /// Reads all applied rows from `qm_core.schema_migrations`.
     pub async fn schema_status(&self) -> Result<SchemaStatus, StoreError> {
         let mut client = self.get_conn().await?;
-        fetch_schema_status(&mut client).await
+        read_schema_status_from_client(&mut client).await
     }
 
-    /// Checks `qm_core.schema_migrations` and refuses any store whose max
-    /// version is not [`EXPECTED_SCHEMA_VERSION`].
     pub async fn verify_schema(&self) -> Result<SchemaStatus, StoreError> {
         let status = self.schema_status().await?;
         validate_schema_status(&status)?;
         Ok(status)
     }
 
-    /// Lists tasks matching `filter`, defaulting to non-closed tasks ordered by
-    /// `priority ASC, created_at DESC, id ASC`.
     pub async fn list_tasks(
         &self,
         filter: &TaskListFilter,
@@ -244,15 +207,10 @@ impl Store {
         fetch_list_tasks(&mut client, filter).await
     }
 
-    /// Lists the `limit` most recently created tasks across all statuses,
-    /// ordered by `created_at DESC, id DESC` (matching `store_snapshot.json`).
     pub async fn list_recent_tasks(&self, limit: i64) -> Result<Vec<TaskSummary>, StoreError> {
         if limit < 0 {
-            return Err(StoreError::InvalidInput(
-                "limit must be non-negative".to_string(),
-            ));
+            return Err(DomainError::InvalidInput("limit must be non-negative".to_string()).into());
         }
-
         let mut client = self.get_conn().await?;
         let tx = client
             .build_transaction()
@@ -263,16 +221,16 @@ impl Store {
                 context: "begin read-only transaction",
                 source,
             })?;
-
-        let sql = format!(
-            "SELECT t.id, t.title, t.status, t.priority, t.assignee, t.parent_id, \
-                    {TASK_REPO_SUBQUERY} AS repo, t.created_at, t.updated_at, t.closed_at \
-             FROM qm_core.tasks t \
-             ORDER BY t.created_at DESC, t.id DESC \
-             LIMIT $1"
-        );
         let rows = tx
-            .query(&sql, &[&limit])
+            .query(
+                "SELECT id, title, status, priority, repo, parent_id, claimed_by, claim_fencing, \
+                        (held_at IS NOT NULL AND (hold_until IS NULL OR hold_until > now())) AS held, \
+                        hold_until, created_at, updated_at, closed_at \
+                 FROM qm.tasks \
+                 ORDER BY created_at DESC, id DESC \
+                 LIMIT $1",
+                &[&limit],
+            )
             .await
             .map_err(|source| StoreError::Query {
                 context: "list recent tasks",
@@ -282,54 +240,85 @@ impl Store {
             context: "commit read-only transaction",
             source,
         })?;
-
         Ok(rows.iter().map(scan_task_summary).collect())
     }
 
-    /// Reads one task with its labels, dependencies, and up to `note_limit`
-    /// most recent notes (newest first) in a single repeatable-read snapshot.
+    pub async fn list_ready_tasks(&self, limit: i64) -> Result<Vec<TaskSummary>, StoreError> {
+        if limit < 0 {
+            return Err(DomainError::InvalidInput("limit must be non-negative".to_string()).into());
+        }
+        let mut client = self.get_conn().await?;
+        let tx = client
+            .build_transaction()
+            .read_only(true)
+            .start()
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "begin read-only transaction",
+                source,
+            })?;
+        let rows = tx
+            .query(
+                "SELECT id, title, status, priority, repo, parent_id, claimed_by, claim_fencing, \
+                        FALSE AS held, hold_until, created_at, updated_at, closed_at \
+                 FROM qm.ready_tasks \
+                 ORDER BY priority ASC, created_at ASC, id ASC \
+                 LIMIT $1",
+                &[&limit],
+            )
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "list ready tasks",
+                source,
+            })?;
+        tx.commit().await.map_err(|source| StoreError::Query {
+            context: "commit read-only transaction",
+            source,
+        })?;
+        Ok(rows.iter().map(scan_task_summary).collect())
+    }
+
     pub async fn task_detail(&self, id: &str, note_limit: i64) -> Result<TaskDetail, StoreError> {
         let mut client = self.get_conn().await?;
         fetch_task_detail(&mut client, id, note_limit).await
     }
 
-    /// Reads the active hold on `task_id` from `qm_core.task_holds`, if any.
-    pub async fn get_task_hold(&self, task_id: &str) -> Result<Option<TaskHold>, StoreError> {
+    pub async fn list_notes(&self, task_id: &str) -> Result<Vec<TaskNote>, StoreError> {
         let mut client = self.get_conn().await?;
-        fetch_task_hold(&mut client, task_id).await
+        fetch_notes(&mut client, task_id).await
     }
 
-    /// Lists all active task holds from `qm_core.task_holds`, ordered by `task_id ASC`.
-    pub async fn list_task_holds(&self) -> Result<Vec<TaskHold>, StoreError> {
+    pub async fn get_hold(&self, task_id: &str) -> Result<Option<TaskHold>, StoreError> {
         let mut client = self.get_conn().await?;
-        fetch_task_holds(&mut client).await
+        fetch_hold(&mut client, task_id).await
     }
 
-    /// Reads the current (or last) lease for `resource` from `qm_core.resource_leases`.
-    pub async fn show_lease(&self, resource: &str) -> Result<ResourceLease, StoreError> {
+    pub async fn list_holds(&self) -> Result<Vec<TaskHold>, StoreError> {
+        let mut client = self.get_conn().await?;
+        fetch_holds(&mut client).await
+    }
+
+    pub async fn show_lease(&self, resource: &str) -> Result<Lease, StoreError> {
         let mut client = self.get_conn().await?;
         fetch_show_lease(&mut client, resource).await
     }
 
-    /// Lists every resource's current (or last) lease ordered by `resource ASC`.
-    pub async fn list_leases(&self) -> Result<Vec<ResourceLease>, StoreError> {
+    pub async fn list_leases(&self) -> Result<Vec<Lease>, StoreError> {
         let mut client = self.get_conn().await?;
         fetch_leases(&mut client).await
     }
 
-    /// Reads append-only lease transition events for `resource` in ascending id order.
-    pub async fn list_lease_events(
+    pub async fn list_events(
         &self,
-        resource: &str,
-    ) -> Result<Vec<ResourceLeaseEvent>, StoreError> {
+        after_seq: i64,
+        entity_type: Option<&str>,
+        entity_id: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<Event>, StoreError> {
         let mut client = self.get_conn().await?;
-        fetch_lease_events(&mut client, resource).await
+        fetch_events(&mut client, after_seq, entity_type, entity_id, limit).await
     }
 
-    /// Reads the operator catch-up snapshot in a single repeatable-read
-    /// transaction: counts of non-closed tasks by status, `needs_me` tasks
-    /// enriched with open decision / question-card metadata, any other open
-    /// rows in `qm_core.decisions`, and the 10 most recently closed tasks.
     pub async fn catchup(&self) -> Result<CatchupData, StoreError> {
         let mut client = self.get_conn().await?;
         let tx = client
@@ -346,7 +335,7 @@ impl Store {
         let count_rows = tx
             .query(
                 "SELECT status, COUNT(*) \
-                 FROM qm_core.tasks \
+                 FROM qm.tasks \
                  WHERE status <> 'closed' \
                  GROUP BY status \
                  ORDER BY status ASC",
@@ -366,35 +355,45 @@ impl Store {
             status_counts.insert(status, count);
         }
 
-        // Awaiting-decision tasks are represented by `tasks.status = 'needs_me'`.
-        // When the ticker reconciled decisions, `qm_core.decisions` (state='open')
-        // carries the decision ID, kind, and distilled question; `question_cards`
-        // provides a fallback question if no open decision row exists.
-        let needs_you_sql = format!(
-            "SELECT t.id, t.title, t.priority, t.assignee, t.parent_id, \
-                    {TASK_REPO_SUBQUERY} AS repo, t.updated_at, \
-                    d.id AS decision_id, d.kind AS decision_kind, \
-                    COALESCE(NULLIF(d.question, ''), NULLIF(qc.question, '')) AS question, \
-                    d.opened_at \
-             FROM qm_core.tasks t \
-             LEFT JOIN LATERAL ( \
-                 SELECT id, kind, question, opened_at \
-                 FROM qm_core.decisions \
-                 WHERE task_id = t.id AND state = 'open' \
-                 ORDER BY opened_at DESC, id ASC \
-                 LIMIT 1 \
-             ) d ON TRUE \
-             LEFT JOIN qm_core.question_cards qc ON qc.task_id = t.id \
-             WHERE t.status = 'needs_me' \
-             ORDER BY t.priority ASC, d.opened_at ASC NULLS LAST, t.updated_at ASC, t.id ASC"
-        );
-        let needs_you_rows =
-            tx.query(&needs_you_sql, &[])
-                .await
-                .map_err(|source| StoreError::Query {
-                    context: "read needs_me tasks",
-                    source,
-                })?;
+        let held_count: i64 = tx
+            .query_one(
+                "SELECT COUNT(*) FROM qm.tasks \
+                 WHERE status <> 'closed' \
+                   AND held_at IS NOT NULL \
+                   AND (hold_until IS NULL OR hold_until > now())",
+                &[],
+            )
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "count held tasks",
+                source,
+            })?
+            .get(0);
+
+        let needs_you_rows = tx
+            .query(
+                "SELECT t.id, t.title, t.priority, t.claimed_by, t.parent_id, \
+                        t.repo, t.updated_at, \
+                        d.id AS decision_id, d.kind AS decision_kind, \
+                        NULLIF(d.question, '') AS question, \
+                        d.opened_at \
+                 FROM qm.tasks t \
+                 LEFT JOIN LATERAL ( \
+                     SELECT id, kind, question, opened_at \
+                     FROM qm.decisions \
+                     WHERE task_id = t.id AND state = 'open' \
+                     ORDER BY opened_at DESC, id ASC \
+                     LIMIT 1 \
+                 ) d ON TRUE \
+                 WHERE t.status = 'needs_me' \
+                 ORDER BY t.priority ASC, d.opened_at ASC NULLS LAST, t.updated_at ASC, t.id ASC",
+                &[],
+            )
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "read needs_me tasks",
+                source,
+            })?;
         let needs_you: Vec<NeedsYouTask> = needs_you_rows
             .into_iter()
             .map(|r| {
@@ -404,7 +403,7 @@ impl Store {
                     id: r.get(0),
                     title: r.get(1),
                     priority: r.get(2),
-                    assignee: r.get(3),
+                    claimed_by: r.get(3),
                     parent_id: r.get(4),
                     repo: r.get(5),
                     updated_at: format_system_time_rfc3339(updated_at),
@@ -416,15 +415,12 @@ impl Store {
             })
             .collect();
 
-        // Also surface open rows in `qm_core.decisions` that are not backed by
-        // an open `needs_me` task (for example, unacknowledged delegation
-        // `result` rows or standalone `proposal`/`plan` rows).
         let other_dec_rows = tx
             .query(
                 "SELECT d.id, d.kind, d.task_id, t.status, d.subject, d.class, \
                         d.question, d.opened_at \
-                 FROM qm_core.decisions d \
-                 LEFT JOIN qm_core.tasks t ON t.id = d.task_id \
+                 FROM qm.decisions d \
+                 LEFT JOIN qm.tasks t ON t.id = d.task_id \
                  WHERE d.state = 'open' \
                    AND (d.task_id IS NULL OR t.status IS DISTINCT FROM 'needs_me') \
                  ORDER BY d.opened_at ASC, d.id ASC",
@@ -452,16 +448,17 @@ impl Store {
             })
             .collect();
 
-        let closed_sql = format!(
-            "SELECT t.id, t.title, t.status, t.priority, t.assignee, t.parent_id, \
-                    {TASK_REPO_SUBQUERY} AS repo, t.created_at, t.updated_at, t.closed_at \
-             FROM qm_core.tasks t \
-             WHERE t.status = 'closed' \
-             ORDER BY t.closed_at DESC NULLS LAST, t.id DESC \
-             LIMIT 10"
-        );
         let closed_rows = tx
-            .query(&closed_sql, &[])
+            .query(
+                "SELECT id, title, status, priority, repo, parent_id, claimed_by, claim_fencing, \
+                        (held_at IS NOT NULL AND (hold_until IS NULL OR hold_until > now())) AS held, \
+                        hold_until, created_at, updated_at, closed_at \
+                 FROM qm.tasks \
+                 WHERE status = 'closed' \
+                 ORDER BY closed_at DESC NULLS LAST, id DESC \
+                 LIMIT 10",
+                &[],
+            )
             .await
             .map_err(|source| StoreError::Query {
                 context: "read recently closed tasks",
@@ -477,6 +474,7 @@ impl Store {
         Ok(CatchupData {
             status_counts,
             total_non_closed,
+            held_count,
             needs_you_count: needs_you.len(),
             needs_you,
             other_open_decisions_count: other_open_decisions.len(),
@@ -485,7 +483,6 @@ impl Store {
         })
     }
 
-    /// Reads all rows from `qm_core.schedule_runs`.
     pub async fn schedule_runs(&self) -> Result<Vec<ScheduleRun>, StoreError> {
         let mut client = self.get_conn().await?;
         let tx = client
@@ -500,13 +497,13 @@ impl Store {
         let rows = tx
             .query(
                 "SELECT name, last_eval_at, last_outcome, last_task_id, updated_at \
-                 FROM qm_core.schedule_runs \
+                 FROM qm.schedule_runs \
                  ORDER BY name ASC",
                 &[],
             )
             .await
             .map_err(|source| StoreError::Query {
-                context: "read qm_core.schedule_runs",
+                context: "read qm.schedule_runs",
                 source,
             })?;
         tx.commit().await.map_err(|source| StoreError::Query {
@@ -530,8 +527,6 @@ impl Store {
             .collect())
     }
 
-    /// Combines configured schedule markdown files under `schedules_dir` with
-    /// run state from `qm_core.schedule_runs`.
     pub async fn list_schedules(
         &self,
         schedules_dir: &Path,
@@ -541,8 +536,6 @@ impl Store {
         Ok(merge_schedules(configured, runs))
     }
 
-    /// Reads core table row counts (`tasks`, `task_notes`, `execution_plans`,
-    /// `delegations`) in one repeatable-read snapshot.
     pub async fn table_counts(&self) -> Result<TableCounts, StoreError> {
         let mut client = self.get_conn().await?;
         let tx = client
@@ -558,10 +551,16 @@ impl Store {
         let row = tx
             .query_one(
                 "SELECT \
-                    (SELECT COUNT(*) FROM qm_core.tasks), \
-                    (SELECT COUNT(*) FROM qm_core.task_notes), \
-                    (SELECT COUNT(*) FROM qm_core.execution_plans), \
-                    (SELECT COUNT(*) FROM qm_core.delegations)",
+                    (SELECT COUNT(*) FROM qm.tasks), \
+                    (SELECT COUNT(*) FROM qm.task_notes), \
+                    (SELECT COUNT(*) FROM qm.task_labels), \
+                    (SELECT COUNT(*) FROM qm.task_dependencies), \
+                    (SELECT COUNT(*) FROM qm.leases), \
+                    (SELECT COUNT(*) FROM qm.events), \
+                    (SELECT COUNT(*) FROM qm.decisions), \
+                    (SELECT COUNT(*) FROM qm.close_verdicts), \
+                    (SELECT COUNT(*) FROM qm.review_loops), \
+                    (SELECT COUNT(*) FROM qm.schedule_runs)",
                 &[],
             )
             .await
@@ -577,115 +576,21 @@ impl Store {
         Ok(TableCounts {
             tasks: row.get(0),
             notes: row.get(1),
-            plans: row.get(2),
-            delegations: row.get(3),
+            labels: row.get(2),
+            dependencies: row.get(3),
+            leases: row.get(4),
+            events: row.get(5),
+            decisions: row.get(6),
+            close_verdicts: row.get(7),
+            review_loops: row.get(8),
+            schedule_runs: row.get(9),
         })
     }
-
-    /// Reads every row of `qm_core.execution_plans`.
-    pub async fn execution_plans(&self) -> Result<Vec<ExecutionPlanRow>, StoreError> {
-        let mut client = self.get_conn().await?;
-        let tx = client
-            .build_transaction()
-            .read_only(true)
-            .start()
-            .await
-            .map_err(|source| StoreError::Query {
-                context: "begin read-only transaction",
-                source,
-            })?;
-        let rows = tx
-            .query(
-                "SELECT digest, task_id, actor, source, plan_json::text, created_at \
-                 FROM qm_core.execution_plans \
-                 ORDER BY task_id ASC NULLS FIRST, digest ASC",
-                &[],
-            )
-            .await
-            .map_err(|source| StoreError::Query {
-                context: "read qm_core.execution_plans",
-                source,
-            })?;
-        tx.commit().await.map_err(|source| StoreError::Query {
-            context: "commit read-only transaction",
-            source,
-        })?;
-
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                let created_at: SystemTime = r.get(5);
-                ExecutionPlanRow {
-                    digest: r.get(0),
-                    task_id: r.get(1),
-                    actor: r.get(2),
-                    source: r.get(3),
-                    plan_json: r.get(4),
-                    created_at: format_system_time_rfc3339(created_at),
-                }
-            })
-            .collect())
-    }
-
-    /// Reads every row of `qm_core.execution_plans`, recomputes each digest
-    /// via `qm_compat::plan_digest`, and reports matched/total plus any
-    /// mismatches.
-    pub async fn verify_execution_plan_digests(&self) -> Result<DigestCheckResult, StoreError> {
-        let rows = self.execution_plans().await?;
-        Ok(verify_plan_rows(&rows))
-    }
 }
 
-pub(crate) async fn fetch_schema_status(
-    client: &mut deadpool_postgres::Object,
-) -> Result<SchemaStatus, StoreError> {
-    let tx = client
-        .build_transaction()
-        .read_only(true)
-        .start()
-        .await
-        .map_err(|source| StoreError::Query {
-            context: "begin read-only transaction",
-            source,
-        })?;
-    let rows = tx
-        .query(
-            "SELECT version, name, checksum_sha256, applied_at \
-             FROM qm_core.schema_migrations \
-             ORDER BY version ASC",
-            &[],
-        )
-        .await
-        .map_err(|source| StoreError::Query {
-            context: "read qm_core.schema_migrations",
-            source,
-        })?;
-    tx.commit().await.map_err(|source| StoreError::Query {
-        context: "commit read-only transaction",
-        source,
-    })?;
-
-    let mut migrations = Vec::with_capacity(rows.len());
-    let mut versions = Vec::with_capacity(rows.len());
-    for row in rows {
-        let version: i32 = row.get(0);
-        let applied_at: SystemTime = row.get(3);
-        versions.push(version);
-        migrations.push(SchemaMigration {
-            version,
-            name: row.get(1),
-            checksum_sha256: row.get(2),
-            applied_at: format_system_time_rfc3339(applied_at),
-        });
-    }
-    let max_version = versions.iter().copied().max().unwrap_or(0);
-    Ok(SchemaStatus {
-        versions,
-        migrations,
-        max_version,
-        expected_version: EXPECTED_SCHEMA_VERSION,
-    })
-}
+// ---------------------------------------------------------------------------
+// Shared read helpers used by both Store and WriteStore
+// ---------------------------------------------------------------------------
 
 pub(crate) async fn fetch_list_tasks(
     client: &mut deadpool_postgres::Object,
@@ -693,14 +598,12 @@ pub(crate) async fn fetch_list_tasks(
 ) -> Result<Vec<TaskSummary>, StoreError> {
     if let Some(limit) = filter.limit {
         if limit < 0 {
-            return Err(StoreError::InvalidInput(
-                "limit must be non-negative".to_string(),
-            ));
+            return Err(DomainError::InvalidInput("limit must be non-negative".to_string()).into());
         }
     }
     if let Some(status) = &filter.status {
         if !is_valid_task_status(status) {
-            return Err(StoreError::InvalidStatus(status.clone()));
+            return Err(DomainError::InvalidStatus(status.clone()).into());
         }
     }
 
@@ -714,24 +617,42 @@ pub(crate) async fn fetch_list_tasks(
             source,
         })?;
 
-    let mut sql = format!(
-        "SELECT t.id, t.title, t.status, t.priority, t.assignee, t.parent_id, \
-                {TASK_REPO_SUBQUERY} AS repo, t.created_at, t.updated_at, t.closed_at \
-         FROM qm_core.tasks t"
+    let mut sql = String::from(
+        "SELECT id, title, status, priority, repo, parent_id, claimed_by, claim_fencing, \
+                (held_at IS NOT NULL AND (hold_until IS NULL OR hold_until > now())) AS held, \
+                hold_until, created_at, updated_at, closed_at \
+         FROM qm.tasks",
     );
+    let mut conds: Vec<String> = Vec::new();
     let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = Vec::new();
     let status_param;
+    let repo_param;
     let limit_param;
 
     if let Some(status) = &filter.status {
         status_param = status.as_str();
         params.push(&status_param);
-        sql.push_str(" WHERE t.status = $1");
+        conds.push(format!("status = ${}", params.len()));
     } else if !filter.include_closed {
-        sql.push_str(" WHERE t.status <> 'closed'");
+        conds.push("status <> 'closed'".to_string());
+    }
+    if let Some(repo) = filter
+        .repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        repo_param = repo;
+        params.push(&repo_param);
+        conds.push(format!("repo = ${}", params.len()));
     }
 
-    sql.push_str(" ORDER BY t.priority ASC, t.created_at DESC, t.id ASC");
+    if !conds.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&conds.join(" AND "));
+    }
+
+    sql.push_str(" ORDER BY priority ASC, created_at DESC, id ASC");
 
     if let Some(limit) = filter.limit {
         limit_param = limit;
@@ -759,10 +680,7 @@ pub(crate) async fn fetch_task_detail(
     id: &str,
     note_limit: i64,
 ) -> Result<TaskDetail, StoreError> {
-    let id = id.trim();
-    if id.is_empty() {
-        return Err(StoreError::InvalidInput("task id is required".to_string()));
-    }
+    let id = require_task_id(id, "task id")?;
     let note_limit = note_limit.max(0);
 
     let tx = client
@@ -778,10 +696,12 @@ pub(crate) async fn fetch_task_detail(
 
     let task_row = tx
         .query_opt(
-            "SELECT id, title, status, priority, issue_type, task_kind, assignee, \
-                    parent_id, description, design, acceptance_criteria, defer_until, \
-                    pinned, close_reason, closed_at, created_at, updated_at \
-             FROM qm_core.tasks \
+            "SELECT id, title, status, priority, issue_type, task_kind, repo, parent_id, \
+                    incarnation, claimed_by, claim_fencing, claimed_at, claim_expires_at, \
+                    hold_reason, hold_by, hold_until, held_at, \
+                    description, design, acceptance_criteria, \
+                    close_verdict_id, close_reason, closed_at, created_at, updated_at \
+             FROM qm.tasks \
              WHERE id = $1",
             &[&id],
         )
@@ -793,12 +713,12 @@ pub(crate) async fn fetch_task_detail(
 
     let Some(row) = task_row else {
         tx.rollback().await.ok();
-        return Err(StoreError::TaskNotFound(id.to_string()));
+        return Err(StoreError::TaskNotFound(id));
     };
 
     let label_rows = tx
         .query(
-            "SELECT label FROM qm_core.task_labels WHERE task_id = $1 ORDER BY label ASC",
+            "SELECT label FROM qm.task_labels WHERE task_id = $1 ORDER BY label ASC",
             &[&id],
         )
         .await
@@ -807,10 +727,6 @@ pub(crate) async fn fetch_task_detail(
             source,
         })?;
     let labels: Vec<String> = label_rows.into_iter().map(|r| r.get(0)).collect();
-    let repo = labels
-        .iter()
-        .find_map(|l| l.strip_prefix("repo:").filter(|k| !k.is_empty()))
-        .map(ToString::to_string);
 
     let dep_rows = tx
         .query(
@@ -820,8 +736,8 @@ pub(crate) async fn fetch_task_detail(
                     d.dep_type, \
                     dep_t.status AS depends_on_status, \
                     d.created_at \
-             FROM qm_core.task_dependencies d \
-             LEFT JOIN qm_core.tasks dep_t ON dep_t.id = d.depends_on_task_id \
+             FROM qm.task_dependencies d \
+             LEFT JOIN qm.tasks dep_t ON dep_t.id = d.depends_on_task_id \
              WHERE d.task_id = $1 \
              ORDER BY d.id ASC",
             &[&id],
@@ -846,22 +762,22 @@ pub(crate) async fn fetch_task_detail(
         })
         .collect();
 
-    let total_notes_row = tx
+    let total_notes: i64 = tx
         .query_one(
-            "SELECT COUNT(*) FROM qm_core.task_notes WHERE task_id = $1",
+            "SELECT COUNT(*) FROM qm.task_notes WHERE task_id = $1",
             &[&id],
         )
         .await
         .map_err(|source| StoreError::Query {
             context: "count task notes",
             source,
-        })?;
-    let total_notes: i64 = total_notes_row.get(0);
+        })?
+        .get(0);
 
     let note_rows = tx
         .query(
             "SELECT id, seq, actor, body, created_at \
-             FROM qm_core.task_notes \
+             FROM qm.task_notes \
              WHERE task_id = $1 \
              ORDER BY seq DESC, id DESC \
              LIMIT $2",
@@ -891,27 +807,47 @@ pub(crate) async fn fetch_task_detail(
         source,
     })?;
 
-    let defer_until: Option<SystemTime> = row.get(11);
-    let closed_at: Option<SystemTime> = row.get(14);
-    let created_at: SystemTime = row.get(15);
-    let updated_at: SystemTime = row.get(16);
+    let task_id: String = row.get(0);
+    let claimed_at: Option<SystemTime> = row.get(11);
+    let claim_expires_at: Option<SystemTime> = row.get(12);
+    let hold_reason: String = row.get(13);
+    let hold_by: String = row.get(14);
+    let hold_until: Option<SystemTime> = row.get(15);
+    let held_at: Option<SystemTime> = row.get(16);
+    let closed_at: Option<SystemTime> = row.get(22);
+    let created_at: SystemTime = row.get(23);
+    let updated_at: SystemTime = row.get(24);
+
+    let hold = held_at.map(|at| TaskHold {
+        task_id: task_id.clone(),
+        reason: hold_reason,
+        by_actor: hold_by,
+        until: hold_until.map(format_system_time_rfc3339),
+        held_at: format_system_time_rfc3339(at),
+    });
 
     Ok(TaskDetail {
-        id: row.get(0),
+        id: task_id,
         title: row.get(1),
         status: row.get(2),
         priority: row.get(3),
         issue_type: row.get(4),
         task_kind: row.get(5),
-        assignee: row.get(6),
+        repo: row.get(6),
         parent_id: row.get(7),
-        repo,
-        description: row.get(8),
-        design: row.get(9),
-        acceptance_criteria: row.get(10),
-        defer_until: defer_until.map(format_system_time_rfc3339),
-        pinned: row.get(12),
-        close_reason: row.get(13),
+        incarnation: row.get(8),
+        claim: TaskClaim {
+            claimed_by: row.get(9),
+            fencing: row.get(10),
+            claimed_at: claimed_at.map(format_system_time_rfc3339),
+            expires_at: claim_expires_at.map(format_system_time_rfc3339),
+        },
+        hold,
+        description: row.get(17),
+        design: row.get(18),
+        acceptance_criteria: row.get(19),
+        close_verdict_id: row.get(20),
+        close_reason: row.get(21),
         closed_at: closed_at.map(format_system_time_rfc3339),
         created_at: format_system_time_rfc3339(created_at),
         updated_at: format_system_time_rfc3339(updated_at),
@@ -922,7 +858,53 @@ pub(crate) async fn fetch_task_detail(
     })
 }
 
-pub(crate) async fn fetch_task_hold(
+pub(crate) async fn fetch_notes(
+    client: &mut deadpool_postgres::Object,
+    task_id: &str,
+) -> Result<Vec<TaskNote>, StoreError> {
+    let task_id = require_task_id(task_id, "task id")?;
+    let tx = client
+        .build_transaction()
+        .read_only(true)
+        .start()
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "begin read-only transaction",
+            source,
+        })?;
+    let rows = tx
+        .query(
+            "SELECT id, seq, actor, body, created_at \
+             FROM qm.task_notes \
+             WHERE task_id = $1 \
+             ORDER BY seq ASC, id ASC",
+            &[&task_id],
+        )
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "list task notes",
+            source,
+        })?;
+    tx.commit().await.map_err(|source| StoreError::Query {
+        context: "commit read-only transaction",
+        source,
+    })?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let created_at: SystemTime = r.get(4);
+            TaskNote {
+                id: r.get(0),
+                seq: r.get(1),
+                actor: r.get(2),
+                body: r.get(3),
+                created_at: format_system_time_rfc3339(created_at),
+            }
+        })
+        .collect())
+}
+
+pub(crate) async fn fetch_hold(
     client: &mut deadpool_postgres::Object,
     task_id: &str,
 ) -> Result<Option<TaskHold>, StoreError> {
@@ -938,9 +920,9 @@ pub(crate) async fn fetch_task_hold(
         })?;
     let row = tx
         .query_opt(
-            "SELECT task_id, job_id, reason, by_actor, created_at \
-             FROM qm_core.task_holds \
-             WHERE task_id = $1",
+            "SELECT id, hold_reason, hold_by, hold_until, held_at \
+             FROM qm.tasks \
+             WHERE id = $1 AND held_at IS NOT NULL",
             &[&task_id],
         )
         .await
@@ -952,19 +934,10 @@ pub(crate) async fn fetch_task_hold(
         context: "commit read-only transaction",
         source,
     })?;
-    Ok(row.map(|r| {
-        let created_at: SystemTime = r.get(4);
-        TaskHold {
-            task_id: r.get(0),
-            job_id: r.get(1),
-            reason: r.get(2),
-            by_actor: r.get(3),
-            created_at: format_system_time_rfc3339(created_at),
-        }
-    }))
+    Ok(row.map(scan_task_hold))
 }
 
-pub(crate) async fn fetch_task_holds(
+pub(crate) async fn fetch_holds(
     client: &mut deadpool_postgres::Object,
 ) -> Result<Vec<TaskHold>, StoreError> {
     let tx = client
@@ -978,9 +951,10 @@ pub(crate) async fn fetch_task_holds(
         })?;
     let rows = tx
         .query(
-            "SELECT task_id, job_id, reason, by_actor, created_at \
-             FROM qm_core.task_holds \
-             ORDER BY task_id ASC",
+            "SELECT id, hold_reason, hold_by, hold_until, held_at \
+             FROM qm.tasks \
+             WHERE held_at IS NOT NULL \
+             ORDER BY id ASC",
             &[],
         )
         .await
@@ -992,30 +966,19 @@ pub(crate) async fn fetch_task_holds(
         context: "commit read-only transaction",
         source,
     })?;
-    Ok(rows
-        .into_iter()
-        .map(|r| {
-            let created_at: SystemTime = r.get(4);
-            TaskHold {
-                task_id: r.get(0),
-                job_id: r.get(1),
-                reason: r.get(2),
-                by_actor: r.get(3),
-                created_at: format_system_time_rfc3339(created_at),
-            }
-        })
-        .collect())
+    Ok(rows.into_iter().map(scan_task_hold).collect())
 }
 
 pub(crate) async fn fetch_show_lease(
     client: &mut deadpool_postgres::Object,
     resource: &str,
-) -> Result<ResourceLease, StoreError> {
+) -> Result<Lease, StoreError> {
     let resource = resource.trim();
     if !is_valid_lease_resource(resource) {
-        return Err(StoreError::InvalidInput(format!(
+        return Err(DomainError::InvalidInput(format!(
             "resource {resource:?} must match ^[a-z][a-z0-9_.:/-]{{0,95}}$"
-        )));
+        ))
+        .into());
     }
     let tx = client
         .build_transaction()
@@ -1028,38 +991,32 @@ pub(crate) async fn fetch_show_lease(
         })?;
     let row = tx
         .query_opt(
-            "SELECT lease_json::text FROM qm_core.resource_leases WHERE resource = $1",
+            "SELECT resource, lease_id, holder_task_id, fencing, state, purpose, ttl_seconds, \
+                    acquired_at, expires_at, renewed_at, ended_at, end_reason, actor, updated_at \
+             FROM qm.leases \
+             WHERE resource = $1",
             &[&resource],
         )
         .await
         .map_err(|source| StoreError::Query {
-            context: "read resource lease",
+            context: "read lease",
             source,
         })?;
     tx.commit().await.map_err(|source| StoreError::Query {
         context: "commit read-only transaction",
         source,
     })?;
-    let raw: Option<String> = row.and_then(|r| r.get(0));
-    let Some(raw) = raw.filter(|s| !s.is_empty()) else {
+    let Some(row) = row else {
         return Err(StoreError::LeaseNotFound(format!(
             "{resource} has never been leased"
         )));
     };
-    let lease: ResourceLease = serde_json::from_str(&raw).map_err(|err| {
-        StoreError::InvalidInput(format!("corrupt lease record for {resource:?}: {err}"))
-    })?;
-    if lease.id.is_empty() || lease.resource != resource {
-        return Err(StoreError::LeaseNotFound(format!(
-            "{resource} has never been leased"
-        )));
-    }
-    Ok(lease)
+    Ok(scan_lease(&row))
 }
 
 pub(crate) async fn fetch_leases(
     client: &mut deadpool_postgres::Object,
-) -> Result<Vec<ResourceLease>, StoreError> {
+) -> Result<Vec<Lease>, StoreError> {
     let tx = client
         .build_transaction()
         .read_only(true)
@@ -1071,43 +1028,33 @@ pub(crate) async fn fetch_leases(
         })?;
     let rows = tx
         .query(
-            "SELECT lease_json::text \
-             FROM qm_core.resource_leases \
-             WHERE lease_json IS NOT NULL \
+            "SELECT resource, lease_id, holder_task_id, fencing, state, purpose, ttl_seconds, \
+                    acquired_at, expires_at, renewed_at, ended_at, end_reason, actor, updated_at \
+             FROM qm.leases \
              ORDER BY resource ASC",
             &[],
         )
         .await
         .map_err(|source| StoreError::Query {
-            context: "list resource leases",
+            context: "list leases",
             source,
         })?;
     tx.commit().await.map_err(|source| StoreError::Query {
         context: "commit read-only transaction",
         source,
     })?;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let raw: String = row.get(0);
-        if let Ok(lease) = serde_json::from_str::<ResourceLease>(&raw) {
-            if !lease.id.is_empty() {
-                out.push(lease);
-            }
-        }
-    }
-    out.sort_by(|a, b| a.resource.cmp(&b.resource));
-    Ok(out)
+    Ok(rows.iter().map(scan_lease).collect())
 }
 
-pub(crate) async fn fetch_lease_events(
+pub(crate) async fn fetch_events(
     client: &mut deadpool_postgres::Object,
-    resource: &str,
-) -> Result<Vec<ResourceLeaseEvent>, StoreError> {
-    let resource = resource.trim();
-    if resource.is_empty() {
-        return Err(StoreError::InvalidInput(
-            "lease resource is required".to_string(),
-        ));
+    after_seq: i64,
+    entity_type: Option<&str>,
+    entity_id: Option<&str>,
+    limit: i64,
+) -> Result<Vec<Event>, StoreError> {
+    if limit < 0 {
+        return Err(DomainError::InvalidInput("limit must be non-negative".to_string()).into());
     }
     let tx = client
         .build_transaction()
@@ -1118,178 +1065,142 @@ pub(crate) async fn fetch_lease_events(
             context: "begin read-only transaction",
             source,
         })?;
+    let et = entity_type.unwrap_or("");
+    let eid = entity_id.unwrap_or("");
     let rows = tx
         .query(
-            "SELECT payload_json::text \
-             FROM qm_core.resource_lease_events \
-             WHERE resource = $1 \
-             ORDER BY id ASC",
-            &[&resource],
+            "SELECT seq, event_id, schema_v, kind, entity_type, entity_id, actor, \
+                    payload::text, created_at \
+             FROM qm.events \
+             WHERE seq > $1 \
+               AND ($2 = '' OR entity_type = $2) \
+               AND ($3 = '' OR entity_id = $3) \
+             ORDER BY seq ASC \
+             LIMIT $4",
+            &[&after_seq, &et, &eid, &limit],
         )
         .await
         .map_err(|source| StoreError::Query {
-            context: "list resource lease events",
+            context: "read qm.events",
             source,
         })?;
     tx.commit().await.map_err(|source| StoreError::Query {
         context: "commit read-only transaction",
         source,
     })?;
+
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        let raw: String = row.get(0);
-        if let Ok(ev) = serde_json::from_str::<ResourceLeaseEvent>(&raw) {
-            out.push(ev);
-        }
+        let raw_payload: String = row.get(7);
+        let payload: Value = serde_json::from_str(&raw_payload).map_err(|err| {
+            DomainError::InvalidInput(format!("corrupt event payload json: {err}"))
+        })?;
+        let created_at: SystemTime = row.get(8);
+        out.push(Event {
+            seq: row.get(0),
+            event_id: row.get(1),
+            schema_v: row.get(2),
+            kind: row.get(3),
+            entity_type: row.get(4),
+            entity_id: row.get(5),
+            actor: row.get(6),
+            payload,
+            created_at: format_system_time_rfc3339(created_at),
+        });
     }
     Ok(out)
 }
 
-pub fn validate_schema_status(status: &SchemaStatus) -> Result<(), StoreError> {
-    if status.max_version != EXPECTED_SCHEMA_VERSION {
-        return Err(StoreError::UnsupportedSchema {
-            found: status.max_version,
-            expected: EXPECTED_SCHEMA_VERSION,
-            versions: status.versions.clone(),
-        });
-    }
-    Ok(())
-}
-
-pub fn verify_plan_rows(rows: &[ExecutionPlanRow]) -> DigestCheckResult {
-    let mut matched = 0usize;
-    let mut mismatches = Vec::new();
-
-    for row in rows {
-        let plan = match qm_compat::parse_plan(&row.plan_json) {
-            Ok(p) => p,
-            Err(err) => {
-                mismatches.push(DigestMismatch {
-                    task_id: row.task_id.clone(),
-                    stored_digest: row.digest.clone(),
-                    computed_digest: None,
-                    error: Some(format!("parse plan_json: {err}")),
-                });
-                continue;
-            }
-        };
-        let computed = match qm_compat::plan_digest(&plan) {
-            Ok(d) => d,
-            Err(err) => {
-                mismatches.push(DigestMismatch {
-                    task_id: row.task_id.clone(),
-                    stored_digest: row.digest.clone(),
-                    computed_digest: None,
-                    error: Some(format!("compute plan digest: {err}")),
-                });
-                continue;
-            }
-        };
-        if computed == row.digest {
-            matched += 1;
-        } else {
-            mismatches.push(DigestMismatch {
-                task_id: row.task_id.clone(),
-                stored_digest: row.digest.clone(),
-                computed_digest: Some(computed),
-                error: None,
-            });
-        }
-    }
-
-    DigestCheckResult {
-        total: rows.len(),
-        matched,
-        mismatches,
-    }
-}
-
 fn scan_task_summary(row: &Row) -> TaskSummary {
-    let created_at: SystemTime = row.get(7);
-    let updated_at: SystemTime = row.get(8);
-    let closed_at: Option<SystemTime> = row.get(9);
+    let hold_until: Option<SystemTime> = row.get(9);
+    let created_at: SystemTime = row.get(10);
+    let updated_at: SystemTime = row.get(11);
+    let closed_at: Option<SystemTime> = row.get(12);
     TaskSummary {
         id: row.get(0),
         title: row.get(1),
         status: row.get(2),
         priority: row.get(3),
-        assignee: row.get(4),
+        repo: row.get(4),
         parent_id: row.get(5),
-        repo: row.get(6),
+        claimed_by: row.get(6),
+        claim_fencing: row.get(7),
+        held: row.get(8),
+        hold_until: hold_until.map(format_system_time_rfc3339),
         created_at: format_system_time_rfc3339(created_at),
         updated_at: format_system_time_rfc3339(updated_at),
         closed_at: closed_at.map(format_system_time_rfc3339),
     }
 }
 
+fn scan_task_hold(row: Row) -> TaskHold {
+    let until: Option<SystemTime> = row.get(3);
+    let held_at: SystemTime = row.get(4);
+    TaskHold {
+        task_id: row.get(0),
+        reason: row.get(1),
+        by_actor: row.get(2),
+        until: until.map(format_system_time_rfc3339),
+        held_at: format_system_time_rfc3339(held_at),
+    }
+}
+
+pub(crate) fn scan_lease(row: &Row) -> Lease {
+    let acquired_at: SystemTime = row.get(7);
+    let expires_at: SystemTime = row.get(8);
+    let renewed_at: Option<SystemTime> = row.get(9);
+    let ended_at: Option<SystemTime> = row.get(10);
+    let updated_at: SystemTime = row.get(13);
+    Lease {
+        resource: row.get(0),
+        lease_id: row.get(1),
+        holder_task_id: row.get(2),
+        fencing: row.get(3),
+        state: row.get(4),
+        purpose: row.get(5),
+        ttl_seconds: row.get(6),
+        acquired_at: format_system_time_rfc3339(acquired_at),
+        expires_at: format_system_time_rfc3339(expires_at),
+        renewed_at: renewed_at.map(format_system_time_rfc3339),
+        ended_at: ended_at.map(format_system_time_rfc3339),
+        end_reason: row.get(11),
+        actor: row.get(12),
+        updated_at: format_system_time_rfc3339(updated_at),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use qm_core::CURRENT_SCHEMA_VERSION;
+
     use super::*;
 
     #[test]
-    fn schema_validation_requires_exact_version_16() {
+    fn schema_validation_requires_exact_v1() {
         let ok = SchemaStatus {
-            versions: (1..=16).collect(),
+            versions: vec![1],
             migrations: Vec::new(),
-            max_version: 16,
-            expected_version: EXPECTED_SCHEMA_VERSION,
+            max_version: 1,
+            expected_version: CURRENT_SCHEMA_VERSION,
         };
         assert!(validate_schema_status(&ok).is_ok());
 
-        for bad_max in [0, 15, 17] {
+        for bad in [0, 2, 16] {
             let status = SchemaStatus {
-                versions: (1..=bad_max).collect(),
+                versions: vec![bad],
                 migrations: Vec::new(),
-                max_version: bad_max,
-                expected_version: EXPECTED_SCHEMA_VERSION,
+                max_version: bad,
+                expected_version: CURRENT_SCHEMA_VERSION,
             };
-            let err = validate_schema_status(&status).expect_err("non-16 schema must be refused");
-            match err {
+            let err = validate_schema_status(&status).expect_err("non-v1 schema must be refused");
+            assert!(matches!(
+                err,
                 StoreError::UnsupportedSchema {
-                    found, expected, ..
-                } => {
-                    assert_eq!(found, bad_max);
-                    assert_eq!(expected, 16);
-                }
-                other => panic!("unexpected error variant: {other:?}"),
-            }
+                    found,
+                    expected: 1,
+                    ..
+                } if found == bad
+            ));
         }
-    }
-
-    #[test]
-    fn verify_plan_rows_detects_matches_and_mismatches() {
-        let sha = "0123456789abcdef0123456789abcdef01234567";
-        let raw = format!(
-            r#"{{"bead":"b-1","steps":[{{"op":"github.pr.merge","target":"github:acme/app#55","pre":{{"head_sha":"{sha}"}}}}]}}"#
-        );
-        let good = ExecutionPlanRow {
-            digest: "17d872b25513168a56d45a35880fef76798d198210ad63725ba7564157342291".to_string(),
-            task_id: Some("b-1".to_string()),
-            actor: "worker".to_string(),
-            source: "cli".to_string(),
-            plan_json: raw.clone(),
-            created_at: "2026-12-21T00:00:00Z".to_string(),
-        };
-        let bad = ExecutionPlanRow {
-            digest: "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
-            task_id: Some("b-2".to_string()),
-            actor: "worker".to_string(),
-            source: "cli".to_string(),
-            plan_json: raw,
-            created_at: "2026-12-21T00:00:00Z".to_string(),
-        };
-
-        let ok_res = verify_plan_rows(std::slice::from_ref(&good));
-        assert!(ok_res.ok());
-        assert_eq!(ok_res.matched, 1);
-        assert_eq!(ok_res.total, 1);
-
-        let mixed = verify_plan_rows(&[good, bad]);
-        assert!(!mixed.ok());
-        assert_eq!(mixed.matched, 1);
-        assert_eq!(mixed.total, 2);
-        assert_eq!(mixed.mismatches.len(), 1);
-        assert_eq!(mixed.mismatches[0].task_id.as_deref(), Some("b-2"));
-        assert!(mixed.mismatches[0].computed_digest.is_some());
     }
 }

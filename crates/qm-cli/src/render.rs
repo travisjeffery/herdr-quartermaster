@@ -1,8 +1,8 @@
 use std::fmt::Write as _;
 
 use qm_store::{
-    CatchupData, ConfigCheck, DigestCheckResult, LeaseResult, ResourceLease, ScheduleEntry,
-    SchemaStatus, TableCounts, TaskDetail, TaskHold, TaskNote, TaskSummary, LEASE_STATE_HELD,
+    CatchupData, ConfigCheck, Event, ImportReport, Lease, LeaseResult, ScheduleEntry, SchemaStatus,
+    TableCounts, TaskDetail, TaskHold, TaskNote, TaskSummary, LEASE_STATE_HELD,
 };
 use serde::Serialize;
 
@@ -21,7 +21,82 @@ pub struct DoctorReport {
     pub schema: SchemaStatus,
     pub counts: TableCounts,
     pub config: ConfigCheck,
-    pub digest_check: DigestCheckResult,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TaskStatusOutput {
+    pub id: String,
+    pub status: String,
+    pub claimed_by: String,
+    pub claim_fencing: i64,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TaskClaimOutput {
+    pub id: String,
+    pub status: String,
+    pub claimed_by: String,
+    pub fencing: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LabelChangeOutput {
+    pub id: String,
+    pub action: String,
+    pub labels: Vec<String>,
+    pub current_labels: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DepChangeOutput {
+    pub id: String,
+    pub action: String,
+    pub depends_on: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dep_type: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HoldClearOutput {
+    pub task_id: String,
+    pub cleared: bool,
+}
+
+pub fn render_init(status: &SchemaStatus) -> String {
+    format!(
+        "Initialized qm schema v{} (applied {} migration(s))\n",
+        status.max_version,
+        status.versions.len()
+    )
+}
+
+pub fn render_import(report: &ImportReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Imported legacy store into qm v1:");
+    let _ = writeln!(
+        out,
+        "  tasks={} (closed_verdicts={}, paused_to_holds={}, deferred_to_holds={}, explicit_holds={})",
+        report.tasks,
+        report.closed_verdicts,
+        report.paused_to_holds,
+        report.deferred_to_holds,
+        report.explicit_holds
+    );
+    let _ = writeln!(
+        out,
+        "  notes={}, labels={}, dependencies={}, leases={}",
+        report.notes, report.labels, report.dependencies, report.leases
+    );
+    let _ = writeln!(
+        out,
+        "  decisions={}, review_loops={}, review_rounds={}, schedule_runs={}",
+        report.decisions, report.review_loops, report.review_rounds, report.schedule_runs
+    );
+    out
 }
 
 pub fn render_tasks(tasks: &[TaskSummary]) -> String {
@@ -37,7 +112,7 @@ pub fn render_tasks(tasks: &[TaskSummary]) -> String {
         .max("ID".len());
     let status_w = tasks
         .iter()
-        .map(|t| t.status.len())
+        .map(|t| format_task_status_col(t).len())
         .max()
         .unwrap_or(6)
         .max("STATUS".len());
@@ -47,35 +122,52 @@ pub fn render_tasks(tasks: &[TaskSummary]) -> String {
         .max()
         .unwrap_or(4)
         .max("REPO".len());
-    let assignee_w = tasks
+    let claim_w = tasks
         .iter()
-        .map(|t| non_empty_or(&t.assignee, "-").len())
+        .map(|t| format_claim_col(t).len())
         .max()
-        .unwrap_or(8)
-        .max("ASSIGNEE".len());
+        .unwrap_or(5)
+        .max("CLAIM".len());
 
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "{:<id_w$}  PRI  {:<status_w$}  {:<repo_w$}  {:<assignee_w$}  TITLE",
-        "ID", "STATUS", "REPO", "ASSIGNEE"
+        "{:<id_w$}  PRI  {:<status_w$}  {:<repo_w$}  {:<claim_w$}  TITLE",
+        "ID", "STATUS", "REPO", "CLAIM"
     );
     for t in tasks {
+        let status = format_task_status_col(t);
         let repo = t.repo.as_deref().unwrap_or("-");
-        let assignee = non_empty_or(&t.assignee, "-");
+        let claim = format_claim_col(t);
         let _ = writeln!(
             out,
-            "{:<id_w$}  P{:<2}  {:<status_w$}  {:<repo_w$}  {:<assignee_w$}  {}",
+            "{:<id_w$}  P{:<2}  {:<status_w$}  {:<repo_w$}  {:<claim_w$}  {}",
             t.id,
             t.priority,
-            t.status,
+            status,
             repo,
-            assignee,
+            claim,
             single_line(&t.title)
         );
     }
     let _ = writeln!(out, "\n{} task(s)", tasks.len());
     out
+}
+
+fn format_task_status_col(t: &TaskSummary) -> String {
+    if t.held {
+        format!("{}[held]", t.status)
+    } else {
+        t.status.clone()
+    }
+}
+
+fn format_claim_col(t: &TaskSummary) -> String {
+    if t.claimed_by.trim().is_empty() {
+        "-".to_string()
+    } else {
+        format!("{}#{}", t.claimed_by, t.claim_fencing)
+    }
 }
 
 pub fn render_task_detail(task: &TaskDetail) -> String {
@@ -89,22 +181,36 @@ pub fn render_task_detail(task: &TaskDetail) -> String {
     if let Some(repo) = &task.repo {
         let _ = writeln!(out, "Repo:     {repo}");
     }
-    if !task.assignee.is_empty() {
-        let _ = writeln!(out, "Assignee: {}", task.assignee);
+    if !task.claim.claimed_by.is_empty() {
+        let mut claim_line = format!("{} (fencing {})", task.claim.claimed_by, task.claim.fencing);
+        if let Some(exp) = &task.claim.expires_at {
+            let _ = write!(claim_line, ", expires {exp}");
+        }
+        let _ = writeln!(out, "Claim:    {claim_line}");
+    } else if task.claim.fencing > 0 {
+        let _ = writeln!(out, "Claim:    (unclaimed, fencing {})", task.claim.fencing);
     }
     if let Some(parent) = &task.parent_id {
         let _ = writeln!(out, "Parent:   {parent}");
     }
-    if task.pinned {
-        let _ = writeln!(out, "Pinned:   true");
-    }
-    if let Some(defer) = &task.defer_until {
-        let _ = writeln!(out, "Defer:    {defer}");
+    if let Some(hold) = &task.hold {
+        let by = non_empty_or(&hold.by_actor, "unknown");
+        let mut hold_line = format!("by {by} at {}", hold.held_at);
+        if let Some(until) = &hold.until {
+            let _ = write!(hold_line, " until {until}");
+        }
+        if !hold.reason.trim().is_empty() {
+            let _ = write!(hold_line, " — {}", single_line(&hold.reason));
+        }
+        let _ = writeln!(out, "Hold:     {hold_line}");
     }
     let _ = writeln!(out, "Created:  {}", task.created_at);
     let _ = writeln!(out, "Updated:  {}", task.updated_at);
     if let Some(closed_at) = &task.closed_at {
         let _ = writeln!(out, "Closed:   {closed_at}");
+    }
+    if let Some(verdict_id) = &task.close_verdict_id {
+        let _ = writeln!(out, "Verdict:  {verdict_id}");
     }
     if !task.close_reason.is_empty() {
         let _ = writeln!(out, "Reason:   {}", single_line(&task.close_reason));
@@ -169,13 +275,13 @@ pub fn render_catchup(data: &CatchupData) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "Open tasks by status ({} total):",
-        data.total_non_closed
+        "Open tasks by status ({} total, {} held):",
+        data.total_non_closed, data.held_count
     );
     if data.status_counts.is_empty() {
         let _ = writeln!(out, "  (none)");
     } else {
-        let preferred = ["needs_me", "in_progress", "blocked", "open", "paused"];
+        let preferred = ["needs_me", "in_progress", "blocked", "open"];
         for st in preferred {
             if let Some(count) = data.status_counts.get(st) {
                 let _ = writeln!(out, "  {st:<12} {count}");
@@ -312,6 +418,22 @@ pub fn render_schedules(entries: &[ScheduleEntry]) -> String {
     out
 }
 
+pub fn render_events(events: &[Event]) -> String {
+    if events.is_empty() {
+        return "No events found.\n".to_string();
+    }
+    let mut out = String::new();
+    for ev in events {
+        let actor = non_empty_or(&ev.actor, "-");
+        let _ = writeln!(
+            out,
+            "#{}  {}  {}  {}:{}  by={}  {}",
+            ev.seq, ev.created_at, ev.kind, ev.entity_type, ev.entity_id, actor, ev.payload
+        );
+    }
+    out
+}
+
 pub fn render_doctor(report: &DoctorReport) -> String {
     let mut out = String::new();
     let _ = writeln!(
@@ -330,7 +452,7 @@ pub fn render_doctor(report: &DoctorReport) -> String {
     };
     let _ = writeln!(
         out,
-        "Schema:     {schema_state} (max={}, expected={}, applied={} versions)",
+        "Schema:     {schema_state} (qm max={}, expected={}, applied={} versions)",
         report.schema.max_version,
         report.schema.expected_version,
         report.schema.versions.len()
@@ -338,8 +460,17 @@ pub fn render_doctor(report: &DoctorReport) -> String {
 
     let _ = writeln!(
         out,
-        "Counts:     tasks={}, notes={}, plans={}, delegations={}",
-        report.counts.tasks, report.counts.notes, report.counts.plans, report.counts.delegations
+        "Counts:     tasks={}, notes={}, labels={}, deps={}, leases={}, events={}, decisions={}, verdicts={}, review_loops={}, schedules={}",
+        report.counts.tasks,
+        report.counts.notes,
+        report.counts.labels,
+        report.counts.dependencies,
+        report.counts.leases,
+        report.counts.events,
+        report.counts.decisions,
+        report.counts.close_verdicts,
+        report.counts.review_loops,
+        report.counts.schedule_runs
     );
 
     if report.config.ok {
@@ -364,92 +495,12 @@ pub fn render_doctor(report: &DoctorReport) -> String {
         let _ = writeln!(out, "Config:     FAIL ({err})");
     }
 
-    let digest_state = if report.digest_check.ok() {
-        "ok"
-    } else {
-        "FAIL"
-    };
-    let _ = writeln!(
-        out,
-        "Digests:    {digest_state} ({}/{} matched)",
-        report.digest_check.matched, report.digest_check.total
-    );
-    for m in &report.digest_check.mismatches {
-        let task = m.task_id.as_deref().unwrap_or("-");
-        if let Some(err) = &m.error {
-            let _ = writeln!(
-                out,
-                "  mismatch task={task} stored={}: {err}",
-                m.stored_digest
-            );
-        } else if let Some(comp) = &m.computed_digest {
-            let _ = writeln!(
-                out,
-                "  mismatch task={task} stored={} computed={comp}",
-                m.stored_digest
-            );
-        }
-    }
-
     let _ = writeln!(
         out,
         "\nOverall:    {}",
         if report.ok { "OK" } else { "FAILED" }
     );
     out
-}
-
-fn non_empty_or<'a>(val: &'a str, fallback: &'a str) -> &'a str {
-    if val.trim().is_empty() {
-        fallback
-    } else {
-        val
-    }
-}
-
-fn single_line(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn truncate(s: &str, max_chars: usize) -> String {
-    let mut chars = s.chars();
-    let prefix: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{prefix}…")
-    } else {
-        prefix
-    }
-}
-
-#[derive(Debug, Serialize)]
-pub struct TaskStatusOutput {
-    pub id: String,
-    pub status: String,
-    pub assignee: String,
-    pub updated_at: String,
-}
-
-#[derive(Debug, Serialize)]
-pub struct LabelChangeOutput {
-    pub id: String,
-    pub action: String,
-    pub labels: Vec<String>,
-    pub current_labels: Vec<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct DepChangeOutput {
-    pub id: String,
-    pub action: String,
-    pub depends_on: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dep_type: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct HoldClearOutput {
-    pub task_id: String,
-    pub cleared: bool,
 }
 
 pub fn render_created_task(task: &TaskDetail) -> String {
@@ -467,8 +518,12 @@ pub fn render_created_task(task: &TaskDetail) -> String {
     if let Some(repo) = &task.repo {
         let _ = writeln!(out, "  repo: {repo}");
     }
-    if !task.assignee.is_empty() {
-        let _ = writeln!(out, "  assignee: {}", task.assignee);
+    if !task.claim.claimed_by.is_empty() {
+        let _ = writeln!(
+            out,
+            "  claimed_by: {} (fencing {})",
+            task.claim.claimed_by, task.claim.fencing
+        );
     }
     if !task.labels.is_empty() {
         let _ = writeln!(out, "  labels: {}", task.labels.join(", "));
@@ -488,17 +543,23 @@ pub fn render_status_change(out_data: &TaskStatusOutput) -> String {
     format!("Updated {}: status -> {}\n", out_data.id, out_data.status)
 }
 
-pub fn render_claimed(out_data: &TaskStatusOutput) -> String {
-    format!(
-        "Claimed {}: status -> {}, assignee -> {}\n",
-        out_data.id, out_data.status, out_data.assignee
-    )
+pub fn render_claimed(out_data: &TaskClaimOutput) -> String {
+    match &out_data.expires_at {
+        Some(exp) => format!(
+            "Claimed {}: status -> {}, claimed_by -> {} (fencing {}, expires {exp})\n",
+            out_data.id, out_data.status, out_data.claimed_by, out_data.fencing
+        ),
+        None => format!(
+            "Claimed {}: status -> {}, claimed_by -> {} (fencing {})\n",
+            out_data.id, out_data.status, out_data.claimed_by, out_data.fencing
+        ),
+    }
 }
 
-pub fn render_unclaimed(out_data: &TaskStatusOutput) -> String {
+pub fn render_unclaimed(out_data: &TaskClaimOutput) -> String {
     format!(
-        "Unclaimed {}: status -> {}, assignee -> (none)\n",
-        out_data.id, out_data.status
+        "Unclaimed {}: status -> {}, fencing {}\n",
+        out_data.id, out_data.status, out_data.fencing
     )
 }
 
@@ -542,14 +603,22 @@ pub fn render_dep_change(out_data: &DepChangeOutput) -> String {
 
 pub fn render_hold_set(hold: &TaskHold) -> String {
     let by = non_empty_or(&hold.by_actor, "unknown");
+    let until = hold
+        .until
+        .as_deref()
+        .map(|u| format!(", until {u}"))
+        .unwrap_or_default();
     if hold.reason.trim().is_empty() {
-        format!("Held {} (by {}, {})\n", hold.task_id, by, hold.created_at)
+        format!(
+            "Held {} (by {}, {}{until})\n",
+            hold.task_id, by, hold.held_at
+        )
     } else {
         format!(
-            "Held {} (by {}, {}): {}\n",
+            "Held {} (by {}, {}{until}): {}\n",
             hold.task_id,
             by,
-            hold.created_at,
+            hold.held_at,
             single_line(&hold.reason)
         )
     }
@@ -567,12 +636,12 @@ pub fn render_hold_show(task_id: &str, hold: Option<&TaskHold>) -> String {
     match hold {
         Some(h) => {
             let by = non_empty_or(&h.by_actor, "unknown");
-            let mut out = format!("{}  held by {} at {}\n", h.task_id, by, h.created_at);
+            let mut out = format!("{}  held by {} at {}\n", h.task_id, by, h.held_at);
+            if let Some(until) = &h.until {
+                let _ = writeln!(out, "  until: {until}");
+            }
             if !h.reason.trim().is_empty() {
                 let _ = writeln!(out, "  reason: {}", single_line(&h.reason));
-            }
-            if let Some(job_id) = &h.job_id {
-                let _ = writeln!(out, "  job: {job_id}");
             }
             out
         }
@@ -596,19 +665,26 @@ pub fn render_holds(holds: &[TaskHold]) -> String {
         .max()
         .unwrap_or(2)
         .max("BY".len());
+    let until_w = holds
+        .iter()
+        .map(|h| h.until.as_deref().unwrap_or("-").len())
+        .max()
+        .unwrap_or(5)
+        .max("UNTIL".len());
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "{:<id_w$}  {:<by_w$}  {:<27}  REASON",
-        "TASK", "BY", "SINCE"
+        "{:<id_w$}  {:<by_w$}  {:<27}  {:<until_w$}  REASON",
+        "TASK", "BY", "SINCE", "UNTIL"
     );
     for h in holds {
         let _ = writeln!(
             out,
-            "{:<id_w$}  {:<by_w$}  {:<27}  {}",
+            "{:<id_w$}  {:<by_w$}  {:<27}  {:<until_w$}  {}",
             h.task_id,
             non_empty_or(&h.by_actor, "-"),
-            h.created_at,
+            h.held_at,
+            h.until.as_deref().unwrap_or("-"),
             single_line(&h.reason)
         );
     }
@@ -621,41 +697,41 @@ pub fn render_lease_result(res: &LeaseResult) -> String {
     match res.outcome.as_str() {
         "acquired" => format!(
             "Acquired lease {} on {} for {} (fencing {}, expires {}){suffix}\n",
-            l.id, l.resource, l.holder.task, l.fencing, l.expires_at
+            l.lease_id, l.resource, l.holder_task_id, l.fencing, l.expires_at
         ),
         "already_held" => format!(
             "Lease {} on {} already held by {} (fencing {}, expires {}){suffix}\n",
-            l.id, l.resource, l.holder.task, l.fencing, l.expires_at
+            l.lease_id, l.resource, l.holder_task_id, l.fencing, l.expires_at
         ),
         "renewed" => format!(
             "Renewed lease {} on {} for {} (fencing {}, expires {}){suffix}\n",
-            l.id, l.resource, l.holder.task, l.fencing, l.expires_at
+            l.lease_id, l.resource, l.holder_task_id, l.fencing, l.expires_at
         ),
         "released" => format!(
             "Released lease {} on {} (fencing {}){suffix}\n",
-            l.id, l.resource, l.fencing
+            l.lease_id, l.resource, l.fencing
         ),
         "already_ended" => format!(
             "Lease {} on {} had already ended (state={}){suffix}\n",
-            l.id,
+            l.lease_id,
             non_empty_or(&l.resource, "-"),
             l.state
         ),
         other => format!(
             "Lease {} on {}: {other} (state={}, fencing {}){suffix}\n",
-            l.id, l.resource, l.state, l.fencing
+            l.lease_id, l.resource, l.state, l.fencing
         ),
     }
 }
 
-pub fn render_lease_line(l: &ResourceLease) -> String {
+pub fn render_lease_line(l: &Lease) -> String {
     let state = if l.state == LEASE_STATE_HELD {
-        format!("held by {} until {}", l.holder.task, l.expires_at)
+        format!("held by {} until {}", l.holder_task_id, l.expires_at)
     } else if let Some(ended) = &l.ended_at {
         format!(
             "{} by {} at {} ({})",
             l.state,
-            l.holder.task,
+            l.holder_task_id,
             ended,
             non_empty_or(&l.end_reason, "-")
         )
@@ -663,11 +739,14 @@ pub fn render_lease_line(l: &ResourceLease) -> String {
         format!(
             "{} by {} ({})",
             l.state,
-            l.holder.task,
+            l.holder_task_id,
             non_empty_or(&l.end_reason, "-")
         )
     };
-    let mut line = format!("{}  {}  {}  fencing {}", l.resource, state, l.id, l.fencing);
+    let mut line = format!(
+        "{}  {}  {}  fencing {}",
+        l.resource, state, l.lease_id, l.fencing
+    );
     if !l.purpose.trim().is_empty() {
         let _ = write!(line, "  {}", truncate(&single_line(&l.purpose), 80));
     }
@@ -675,7 +754,7 @@ pub fn render_lease_line(l: &ResourceLease) -> String {
     line
 }
 
-pub fn render_leases(leases: &[ResourceLease]) -> String {
+pub fn render_leases(leases: &[Lease]) -> String {
     if leases.is_empty() {
         return "No leases found.\n".to_string();
     }
@@ -684,4 +763,26 @@ pub fn render_leases(leases: &[ResourceLease]) -> String {
         out.push_str(&render_lease_line(l));
     }
     out
+}
+
+fn non_empty_or<'a>(val: &'a str, fallback: &'a str) -> &'a str {
+    if val.trim().is_empty() {
+        fallback
+    } else {
+        val
+    }
+}
+
+fn single_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
 }

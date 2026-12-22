@@ -2,19 +2,15 @@ use std::collections::BTreeMap;
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-/// Frozen Go schema migration version expected by Phases 1–2.
-pub const EXPECTED_SCHEMA_VERSION: i32 = 16;
+use crate::error::DomainError;
 
-/// Valid `qm_core.tasks.status` values from the schema CHECK constraint.
-pub const VALID_TASK_STATUSES: &[&str] = &[
-    "open",
-    "in_progress",
-    "blocked",
-    "needs_me",
-    "paused",
-    "closed",
-];
+/// Current Rust-owned schema version (`qm.schema_migrations`).
+pub const CURRENT_SCHEMA_VERSION: i32 = 1;
+
+/// Clean task lifecycle statuses (pause/deferral/hold live on the task's hold fields).
+pub const VALID_TASK_STATUSES: &[&str] = &["open", "in_progress", "blocked", "needs_me", "closed"];
 
 pub const DEFAULT_TASK_ISSUE_TYPE: &str = "task";
 pub const DEFAULT_TASK_PRIORITY: i32 = 2;
@@ -29,19 +25,12 @@ pub const VALID_TASK_KINDS: &[&str] = &[
     TASK_KIND_COUNCIL_HELPER,
 ];
 
+/// Task dependency edge types (hierarchy lives solely on `tasks.parent_id`).
 pub const DEP_BLOCKS: &str = "blocks";
-pub const DEP_PARENT_CHILD: &str = "parent-child";
 pub const DEP_RELATED: &str = "related";
 pub const DEP_DISCOVERED_FROM: &str = "discovered-from";
 
-pub const VALID_DEP_TYPES: &[&str] = &[
-    DEP_BLOCKS,
-    DEP_PARENT_CHILD,
-    DEP_RELATED,
-    DEP_DISCOVERED_FROM,
-];
-
-pub const PROTOCOL_VERSION: i32 = 1;
+pub const VALID_DEP_TYPES: &[&str] = &[DEP_BLOCKS, DEP_RELATED, DEP_DISCOVERED_FROM];
 
 pub const LEASE_STATE_HELD: &str = "held";
 pub const LEASE_STATE_RELEASED: &str = "released";
@@ -55,8 +44,21 @@ pub const LEASE_TTL_MIN_SECS: i64 = 60;
 pub const LEASE_TTL_MAX_SECS: i64 = 24 * 60 * 60;
 pub const LEASE_PURPOSE_MAX_CHARS: usize = 200;
 
+pub const CLAIM_TTL_MIN_SECS: i64 = 60;
+pub const CLAIM_TTL_MAX_SECS: i64 = 7 * 24 * 60 * 60;
+
 pub fn is_valid_task_status(status: &str) -> bool {
     VALID_TASK_STATUSES.contains(&status)
+}
+
+pub fn validate_writable_status(status: &str) -> Result<&str, DomainError> {
+    let trimmed = status.trim();
+    match trimmed {
+        "closed" => Err(DomainError::CloseNotSupported),
+        "paused" => Err(DomainError::PausedRemoved),
+        s if is_valid_task_status(s) => Ok(s),
+        other => Err(DomainError::InvalidStatus(other.to_string())),
+    }
 }
 
 pub fn is_valid_task_kind(kind: &str) -> bool {
@@ -65,6 +67,39 @@ pub fn is_valid_task_kind(kind: &str) -> bool {
 
 pub fn is_valid_dep_type(dep_type: &str) -> bool {
     VALID_DEP_TYPES.contains(&dep_type)
+}
+
+pub fn validate_lease_ttl(ttl_secs: i64) -> Result<(), DomainError> {
+    if !(LEASE_TTL_MIN_SECS..=LEASE_TTL_MAX_SECS).contains(&ttl_secs) {
+        return Err(DomainError::InvalidInput(format!(
+            "ttl {ttl_secs}s is outside {LEASE_TTL_MIN_SECS}s to {LEASE_TTL_MAX_SECS}s (1m to 24h)"
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_claim_ttl(ttl_secs: i64) -> Result<(), DomainError> {
+    if !(CLAIM_TTL_MIN_SECS..=CLAIM_TTL_MAX_SECS).contains(&ttl_secs) {
+        return Err(DomainError::InvalidInput(format!(
+            "claim ttl {ttl_secs}s is outside {CLAIM_TTL_MIN_SECS}s to {CLAIM_TTL_MAX_SECS}s (1m to 7d)"
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_lease_purpose(purpose: &str) -> Result<(), DomainError> {
+    if purpose.contains('\0') {
+        return Err(DomainError::InvalidInput(
+            "purpose must not contain NUL bytes".to_string(),
+        ));
+    }
+    let count = purpose.chars().count();
+    if count > LEASE_PURPOSE_MAX_CHARS {
+        return Err(DomainError::InvalidInput(format!(
+            "purpose is {count} characters; the maximum is {LEASE_PURPOSE_MAX_CHARS}"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -89,16 +124,80 @@ impl SchemaStatus {
     }
 }
 
+/// Unified scheduling hold attached directly to a task (replaces legacy
+/// `paused` status, `task_holds`, `defer_until`, and `pinned`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskHold {
+    pub task_id: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub by_actor: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+    pub held_at: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SetHoldInput {
+    pub task_id: String,
+    pub reason: String,
+    pub by_actor: String,
+    pub until: Option<SystemTime>,
+    pub now: Option<SystemTime>,
+}
+
+/// Fenced ownership claim on a task, decoupled from lifecycle status.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskClaim {
+    pub claimed_by: String,
+    pub fencing: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claimed_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ClaimTaskInput {
+    pub task_id: String,
+    pub actor: String,
+    pub ttl_seconds: Option<i64>,
+    pub now: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UnclaimTaskInput {
+    pub task_id: String,
+    pub actor: String,
+    pub expected_fencing: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CloseVerdict {
+    pub id: String,
+    pub task_id: String,
+    pub kind: String,
+    pub actor: String,
+    pub reason: String,
+    pub evidence: Value,
+    pub verified_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskSummary {
     pub id: String,
     pub title: String,
     pub status: String,
     pub priority: i32,
-    pub assignee: String,
-    pub parent_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
+    pub parent_id: Option<String>,
+    pub claimed_by: String,
+    pub claim_fencing: i64,
+    pub held: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hold_until: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -133,16 +232,18 @@ pub struct TaskDetail {
     pub priority: i32,
     pub issue_type: String,
     pub task_kind: String,
-    pub assignee: String,
-    pub parent_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
+    pub parent_id: Option<String>,
+    pub incarnation: i32,
+    pub claim: TaskClaim,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hold: Option<TaskHold>,
     pub description: String,
     pub design: String,
     pub acceptance_criteria: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub defer_until: Option<String>,
-    pub pinned: bool,
+    pub close_verdict_id: Option<String>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub close_reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -158,11 +259,11 @@ pub struct TaskDetail {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskListFilter {
     pub status: Option<String>,
+    pub repo: Option<String>,
     pub include_closed: bool,
     pub limit: Option<i64>,
 }
 
-/// Parameters for creating a new open task, matching Go's `store.TaskCreateInput`.
 #[derive(Debug, Clone, Default)]
 pub struct CreateTaskInput {
     pub title: String,
@@ -172,154 +273,29 @@ pub struct CreateTaskInput {
     pub issue_type: Option<String>,
     pub task_kind: Option<String>,
     pub priority: Option<i32>,
-    pub parent: Option<String>,
-    pub assignee: Option<String>,
-    pub labels: Vec<String>,
     pub repo: Option<String>,
+    pub parent: Option<String>,
+    pub claimed_by: Option<String>,
+    pub labels: Vec<String>,
     pub blocked_by: Vec<String>,
-    pub defer_until: Option<SystemTime>,
-    pub id_prefix: Option<String>,
-    pub default_repo_key: Option<String>,
+    pub actor: String,
     pub explicit_id: Option<String>,
-}
-
-/// Active hold record from `qm_core.task_holds`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TaskHold {
-    pub task_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub job_id: Option<String>,
-    #[serde(default)]
-    pub reason: String,
-    #[serde(default)]
-    pub by_actor: String,
-    pub created_at: String,
-}
-
-/// Parameters for creating or replacing a hold on a task in `qm_core.task_holds`.
-#[derive(Debug, Clone, Default)]
-pub struct SetTaskHoldInput {
-    pub task_id: String,
-    pub job_id: Option<String>,
-    pub reason: String,
-    pub by_actor: String,
-    pub at: Option<SystemTime>,
-}
-
-/// Holder object inside `qm_core.resource_leases.lease_json`.
-/// Post-B2 Go writes `"task"` and reads either `"task"` or legacy `"bead"`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct LeaseHolder {
-    #[serde(alias = "bead")]
-    pub task: String,
-}
-
-/// Actor attestation stored inside lease records and lease events.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct LeaseAttestation {
-    #[serde(default)]
-    pub level: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub via: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub layer: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tty: Option<bool>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub harness: Vec<String>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub pane: String,
-    #[serde(default)]
-    pub relayed: bool,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub role: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub rule: String,
-}
-
-/// Actor stamped onto lease records and events (`qmpActor` / `store.Actor`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct LeaseActor {
-    pub kind: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub name: String,
-    #[serde(default, alias = "bead", skip_serializing_if = "String::is_empty")]
-    pub task: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub claim: String,
-    #[serde(default)]
-    pub attestation: LeaseAttestation,
-}
-
-impl LeaseActor {
-    pub fn cli(name: impl Into<String>, task: Option<&str>) -> Self {
-        let name = name.into();
-        if let Some(t) = task.filter(|t| !t.trim().is_empty()) {
-            Self {
-                kind: "worker".to_string(),
-                name: String::new(),
-                task: t.trim().to_string(),
-                claim: name,
-                attestation: LeaseAttestation {
-                    level: "agent".to_string(),
-                    via: "cli".to_string(),
-                    ..Default::default()
-                },
-            }
-        } else {
-            Self {
-                kind: "operator".to_string(),
-                name: name.clone(),
-                task: String::new(),
-                claim: name,
-                attestation: LeaseAttestation {
-                    level: "claimed".to_string(),
-                    via: "cli".to_string(),
-                    ..Default::default()
-                },
-            }
-        }
-    }
-
-    pub fn system(rule: impl Into<String>) -> Self {
-        Self {
-            kind: "ticker".to_string(),
-            name: "ticker".to_string(),
-            task: String::new(),
-            claim: String::new(),
-            attestation: LeaseAttestation {
-                level: "system".to_string(),
-                rule: rule.into(),
-                ..Default::default()
-            },
-        }
-    }
-
-    pub fn is_holder_worker(&self, task: &str) -> bool {
-        self.kind == "worker" && self.task == task
-    }
-}
-
-fn is_zero_i64(v: &i64) -> bool {
-    *v == 0
 }
 
 fn is_false(v: &bool) -> bool {
     !*v
 }
 
-/// Step-scoped resource lease stored in `qm_core.resource_leases.lease_json`.
+/// Pure relational resource lease (no JSON blob duplication).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ResourceLease {
-    pub v: i32,
-    pub id: String,
+pub struct Lease {
     pub resource: String,
-    pub holder: LeaseHolder,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub purpose: String,
+    pub lease_id: String,
+    pub holder_task_id: String,
     pub fencing: i64,
     pub state: String,
-    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub purpose: String,
     pub ttl_seconds: i64,
     pub acquired_at: String,
     pub expires_at: String,
@@ -329,37 +305,15 @@ pub struct ResourceLease {
     pub ended_at: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub end_reason: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub by: Option<LeaseActor>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub holder_seen_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub holder_missing_since: Option<String>,
-}
-
-/// Append-only lease transition stored in `qm_core.resource_lease_events.payload_json`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ResourceLeaseEvent {
-    pub v: i32,
-    pub at: String,
-    pub event: String,
-    pub lease: String,
-    pub resource: String,
-    pub holder: String,
-    pub fencing: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub reason: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub by: Option<LeaseActor>,
+    pub actor: String,
+    pub updated_at: String,
 }
 
-/// Return envelope for acquire/renew/release matching Go's `leaseResult`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LeaseResult {
     #[serde(flatten)]
-    pub lease: ResourceLease,
+    pub lease: Lease,
     pub outcome: String,
     #[serde(default, skip_serializing_if = "is_false")]
     pub deduped: bool,
@@ -368,61 +322,43 @@ pub struct LeaseResult {
 #[derive(Debug, Clone, Default)]
 pub struct LeaseAcquireInput {
     pub resource: String,
-    pub task: String,
+    pub task_id: String,
     pub ttl_seconds: Option<i64>,
     pub purpose: Option<String>,
     pub key: Option<String>,
-    pub by: Option<LeaseActor>,
+    pub actor: String,
     pub now: Option<SystemTime>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct LeaseRenewInput {
     pub lease_id: String,
-    pub task: String,
+    pub task_id: String,
     pub ttl_seconds: Option<i64>,
-    pub by: Option<LeaseActor>,
+    pub actor: String,
     pub now: Option<SystemTime>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct LeaseReleaseInput {
     pub lease_id: String,
-    pub task: String,
-    pub by: Option<LeaseActor>,
+    pub task_id: String,
+    pub actor: String,
     pub now: Option<SystemTime>,
 }
 
-/// Row from `qm_core.events`.
+/// Single canonical append-only audit & reactive event row (`qm.events`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct EventRow {
+pub struct Event {
     pub seq: i64,
     pub event_id: String,
-    pub lineage: String,
-    pub epoch: String,
+    pub schema_v: i32,
     pub kind: String,
-    pub audience: String,
-    pub audiences: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub task_id: Option<String>,
-    pub payload: serde_json::Value,
+    pub entity_type: String,
+    pub entity_id: String,
+    pub actor: String,
+    pub payload: Value,
     pub created_at: String,
-}
-
-/// Row from `qm_core.journal_entries`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct JournalEntry {
-    pub id: i64,
-    pub at: String,
-    pub kind: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub task_id: Option<String>,
-    pub class: i32,
-    pub action: String,
-    pub amount: String,
-    pub pass: bool,
-    pub text: String,
-    pub verifier_context: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -430,7 +366,7 @@ pub struct NeedsYouTask {
     pub id: String,
     pub title: String,
     pub priority: i32,
-    pub assignee: String,
+    pub claimed_by: String,
     pub parent_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
@@ -463,6 +399,7 @@ pub struct OpenDecision {
 pub struct CatchupData {
     pub status_counts: BTreeMap<String, i64>,
     pub total_non_closed: i64,
+    pub held_count: i64,
     pub needs_you_count: usize,
     pub needs_you: Vec<NeedsYouTask>,
     pub other_open_decisions_count: usize,
@@ -509,41 +446,30 @@ pub struct ScheduleEntry {
 pub struct TableCounts {
     pub tasks: i64,
     pub notes: i64,
-    pub plans: i64,
-    pub delegations: i64,
+    pub labels: i64,
+    pub dependencies: i64,
+    pub leases: i64,
+    pub events: i64,
+    pub decisions: i64,
+    pub close_verdicts: i64,
+    pub review_loops: i64,
+    pub schedule_runs: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ExecutionPlanRow {
-    pub digest: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub task_id: Option<String>,
-    pub actor: String,
-    pub source: String,
-    pub plan_json: String,
-    pub created_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DigestMismatch {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub task_id: Option<String>,
-    pub stored_digest: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub computed_digest: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DigestCheckResult {
-    pub total: usize,
-    pub matched: usize,
-    pub mismatches: Vec<DigestMismatch>,
-}
-
-impl DigestCheckResult {
-    pub fn ok(&self) -> bool {
-        self.matched == self.total && self.mismatches.is_empty()
-    }
+/// Summary returned by the one-time legacy Go DB -> Rust v1 importer.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImportReport {
+    pub tasks: u64,
+    pub closed_verdicts: u64,
+    pub paused_to_holds: u64,
+    pub deferred_to_holds: u64,
+    pub explicit_holds: u64,
+    pub notes: u64,
+    pub labels: u64,
+    pub dependencies: u64,
+    pub leases: u64,
+    pub decisions: u64,
+    pub review_loops: u64,
+    pub review_rounds: u64,
+    pub schedule_runs: u64,
 }

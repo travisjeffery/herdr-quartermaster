@@ -617,7 +617,6 @@ name = "qm-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
- "qm-compat",
  "qm-core",
  "qm-store",
  "serde",
@@ -641,10 +640,12 @@ dependencies = [
 name = "qm-core"
 version = "0.1.0"
 dependencies = [
- "qm-compat",
- "qm-store",
+ "getrandom",
+ "hex",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "toml",
 ]
 
 [[package]]
@@ -671,12 +672,9 @@ name = "qm-store"
 version = "0.1.0"
 dependencies = [
  "deadpool-postgres",
- "getrandom",
- "hex",
- "qm-compat",
+ "qm-core",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tokio",
  "tokio-postgres",
  "toml",

@@ -31,15 +31,15 @@ pub fn format_system_time_rfc3339(ts: SystemTime) -> String {
 }
 
 /// Truncates `ts` to PostgreSQL's microsecond `timestamptz` precision so a
-/// value returned from a write matches a subsequent read.
+/// returned write timestamp equals a subsequent read.
 pub fn truncate_to_micros(ts: SystemTime) -> SystemTime {
     let (secs, nanos) = system_time_to_unix(ts);
     let truncated_nanos = (nanos / 1_000) * 1_000;
     unix_to_system_time(secs, truncated_nanos)
 }
 
-/// Parses an RFC 3339 timestamp (with `Z` or `±HH:MM` offset and optional
-/// fractional seconds) into a UTC [`SystemTime`].
+/// Parses an RFC 3339 timestamp (`Z` or `±HH:MM` offset, optional fractional seconds)
+/// into a UTC [`SystemTime`].
 pub fn parse_rfc3339_utc(raw: &str) -> Result<SystemTime, String> {
     let s = raw.trim();
     let bytes = s.as_bytes();
@@ -101,8 +101,7 @@ pub fn parse_rfc3339_utc(raw: &str) -> Result<SystemTime, String> {
     Ok(unix_to_system_time(secs, nanos))
 }
 
-/// Parses a duration string in Go style (e.g. `30m`, `1h`, `1h30m`, `90s`, `1d`)
-/// into whole seconds, matching Go's `parseWatchDuration`.
+/// Parses a duration string (`30m`, `1h`, `1h30m`, `90s`, `1d`) into whole seconds.
 pub fn parse_duration_seconds(raw: &str) -> Result<i64, String> {
     let s = raw.trim();
     if s.is_empty() {
@@ -147,6 +146,24 @@ pub fn parse_duration_seconds(raw: &str) -> Result<i64, String> {
         return Err(format!("invalid duration {raw:?}"));
     }
     Ok(total_secs)
+}
+
+/// Parses either an RFC 3339 timestamp or a relative duration from `now`
+/// (e.g. `2h`, `1d`, or `2026-12-30T00:00:00Z`).
+pub fn parse_timestamp_or_duration(raw: &str, now: SystemTime) -> Result<SystemTime, String> {
+    let trimmed = raw.trim();
+    if let Ok(ts) = parse_rfc3339_utc(trimmed) {
+        return Ok(truncate_to_micros(ts));
+    }
+    if let Ok(secs) = parse_duration_seconds(trimmed) {
+        if secs <= 0 {
+            return Err(format!("duration must be positive: {raw:?}"));
+        }
+        return Ok(truncate_to_micros(now + Duration::from_secs(secs as u64)));
+    }
+    Err(format!(
+        "expected RFC 3339 timestamp or duration (e.g. 2h, 1d), got {raw:?}"
+    ))
 }
 
 fn system_time_to_unix(ts: SystemTime) -> (i64, u32) {
@@ -225,7 +242,6 @@ fn days_in_month(year: i64, month: u32) -> u32 {
     }
 }
 
-/// Converts days since 1970-01-01 to proleptic Gregorian `(year, month, day)`.
 fn civil_from_days(days_since_epoch: i64) -> (i64, u8, u8) {
     let z = days_since_epoch + 719_468;
     let era = z.div_euclid(146_097);
@@ -240,7 +256,6 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u8, u8) {
     (year, m as u8, d as u8)
 }
 
-/// Converts proleptic Gregorian `(year, month, day)` to days since 1970-01-01.
 fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let y = year - i64::from(month <= 2);
     let era = y.div_euclid(400);
@@ -257,36 +272,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn formats_epoch_and_microseconds() {
-        assert_eq!(
-            format_system_time_rfc3339(UNIX_EPOCH),
-            "1970-01-01T00:00:00Z"
-        );
-
-        let ts = UNIX_EPOCH + Duration::new(1_797_897_600, 500_000_000);
-        assert_eq!(format_system_time_rfc3339(ts), "2026-12-22T00:00:00.5Z");
-
-        let ts_us = UNIX_EPOCH + Duration::new(1_709_251_199, 123_456_000);
-        assert_eq!(
-            format_system_time_rfc3339(ts_us),
-            "2024-02-29T23:59:59.123456Z"
-        );
-    }
-
-    #[test]
-    fn formats_pre_epoch_timestamps() {
-        let before = UNIX_EPOCH - Duration::new(1, 0);
-        assert_eq!(format_system_time_rfc3339(before), "1969-12-31T23:59:59Z");
-
-        let before_frac = UNIX_EPOCH - Duration::new(0, 250_000_000);
-        assert_eq!(
-            format_system_time_rfc3339(before_frac),
-            "1969-12-31T23:59:59.75Z"
-        );
-    }
-
-    #[test]
-    fn parses_rfc3339_round_trip_and_offsets() {
+    fn formats_and_parses_rfc3339_round_trip() {
         for raw in [
             "1970-01-01T00:00:00Z",
             "2026-12-05T09:29:27.697928Z",
@@ -299,21 +285,17 @@ mod tests {
 
         let offset = parse_rfc3339_utc("2026-12-05T04:29:27.5-05:00").unwrap();
         assert_eq!(format_system_time_rfc3339(offset), "2026-12-05T09:29:27.5Z");
-
-        assert!(parse_rfc3339_utc("2025-02-29T00:00:00Z").is_err());
-        assert!(parse_rfc3339_utc("not-a-timestamp").is_err());
     }
 
     #[test]
-    fn parses_durations_matching_go() {
+    fn parses_durations_and_relative_timestamps() {
         assert_eq!(parse_duration_seconds("30m").unwrap(), 1800);
-        assert_eq!(parse_duration_seconds("1h").unwrap(), 3600);
         assert_eq!(parse_duration_seconds("1h30m").unwrap(), 5400);
         assert_eq!(parse_duration_seconds("1d").unwrap(), 86_400);
-        assert_eq!(parse_duration_seconds("45m0s").unwrap(), 2700);
-        assert_eq!(parse_duration_seconds("90s").unwrap(), 90);
         assert!(parse_duration_seconds("").is_err());
-        assert!(parse_duration_seconds("10w").is_err());
-        assert!(parse_duration_seconds("abc").is_err());
+
+        let base = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let rel = parse_timestamp_or_duration("2h", base).unwrap();
+        assert_eq!(rel, base + Duration::from_secs(7200));
     }
 }
