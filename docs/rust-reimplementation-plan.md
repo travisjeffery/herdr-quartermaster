@@ -160,8 +160,8 @@ throughout — see Data and the revised strangler sequence.)
   **Roles/RLS do not carry over either.** The legacy store's
   `qm_app`/`qm_worker` roles and the migration-0004 RLS close guard
   are replaced by schema structure (the close-verdict CHECK) plus
-  the app layer's writer/reader split (forced read-only read path,
-  live-write guard). In a single-operator Herdr world that is a
+  the app layer's writer/reader split (forced read-only read path;
+  the strangler-period live-write guard was retired after cutover). In a single-operator Herdr world that is a
   deliberate trade, but it is a real reduction in defence-in-depth
   and is recorded here as one.
 - **Decided by TJ 2026-12-21: the Go migrations do NOT stay the

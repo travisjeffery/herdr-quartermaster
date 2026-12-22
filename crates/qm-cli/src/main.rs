@@ -2,7 +2,7 @@
 //!
 //! Backed by the clean-slate Rust-owned `qm` Postgres schema (v1). Read
 //! commands stay on forced read-only sessions ([`Store`]); write commands open
-//! an explicit [`WriteStore`] gated by the strangler-period live-write guard.
+//! an explicit [`WriteStore`].
 
 mod dispatch;
 mod messages;
@@ -24,18 +24,17 @@ use messages::{
 };
 use qm_herdr::SocketHerdrBackend;
 use qm_store::{
-    build_evaluation_skeleton, check_config, check_live_write_guard, default_config_path,
-    default_schedules_dir, default_state_dir, is_valid_task_status, load_config_from_path,
-    parse_attestation_json, parse_duration_seconds, parse_evaluation_json,
-    parse_timestamp_or_duration, resolve_worktree_root, validate_writable_status,
-    AnswerMessageInput, AskQuestionInput, AttestCloseInput, BroadcastInput, ClaimTaskInput,
-    ConnectConfig, CreateTaskInput, DispatchMode, DomainError, EvaluateCloseInput, FileClaimInput,
-    HandoffInput, InterfaceProposalInput, LeaseAcquireInput, LeaseReleaseInput, LeaseRenewInput,
-    OperatorCloseInput, PickupHandoffInput, QmConfig, ReleaseFileClaimInput, ReviewAskInput,
-    ReviewVerdictInput, SendTellInput, SetHoldInput, Store, StoreError, TaskListFilter,
-    UnclaimTaskInput, WeakCriteriaCloseInput, WeakCriteriaInput, WorkerIdentity, WriteStore,
-    DEFAULT_PG_DB, DEFAULT_PRIME_NOTES_LIMIT, DEFAULT_REVIEWER_ROLE, MAX_CLOSE_INPUT_BYTES,
-    QM_CONFIG_ENV, QM_WORKER_TASK_ENV,
+    build_evaluation_skeleton, check_config, default_config_path, default_schedules_dir,
+    default_state_dir, is_valid_task_status, load_config_from_path, parse_attestation_json,
+    parse_duration_seconds, parse_evaluation_json, parse_timestamp_or_duration,
+    resolve_worktree_root, validate_writable_status, AnswerMessageInput, AskQuestionInput,
+    AttestCloseInput, BroadcastInput, ClaimTaskInput, ConnectConfig, CreateTaskInput, DispatchMode,
+    DomainError, EvaluateCloseInput, FileClaimInput, HandoffInput, InterfaceProposalInput,
+    LeaseAcquireInput, LeaseReleaseInput, LeaseRenewInput, OperatorCloseInput, PickupHandoffInput,
+    QmConfig, ReleaseFileClaimInput, ReviewAskInput, ReviewVerdictInput, SendTellInput,
+    SetHoldInput, Store, StoreError, TaskListFilter, UnclaimTaskInput, WeakCriteriaCloseInput,
+    WeakCriteriaInput, WorkerIdentity, WriteStore, DEFAULT_PG_DB, DEFAULT_PRIME_NOTES_LIMIT,
+    DEFAULT_REVIEWER_ROLE, MAX_CLOSE_INPUT_BYTES, QM_CONFIG_ENV, QM_WORKER_TASK_ENV,
 };
 use render::{
     build_workflow_prime, render_added_note, render_catchup, render_claimed, render_close_result,
@@ -1453,9 +1452,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 .into());
             }
 
-            // Enforce the live-write guard before reading files/stdin or connecting.
-            check_live_write_guard(&ConnectConfig::from_env())?;
-
             let actor = resolve_actor(actor.as_deref());
             let reason = reason.unwrap_or_default();
 
@@ -1626,8 +1622,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             ttl,
             notes_limit,
         } => {
-            // Enforce the live-write guard before reading config, git, or Herdr.
-            check_live_write_guard(&ConnectConfig::from_env())?;
             let ttl_seconds = match ttl {
                 Some(raw) => Some(
                     parse_duration_seconds(&raw)
@@ -1705,7 +1699,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 notes_limit,
                 actor,
             } => {
-                check_live_write_guard(&ConnectConfig::from_env())?;
                 let cfg = load_optional_config()?;
                 let state_dir = default_state_dir()?;
                 let writer = connect_writer_for_cli().await?;
@@ -1748,7 +1741,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 actor,
                 no_doorbell,
             } => {
-                check_live_write_guard(&ConnectConfig::from_env())?;
                 let within_seconds = match within {
                     Some(raw) => Some(
                         parse_duration_seconds(&raw)
@@ -1799,7 +1791,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     )
                     .into());
                 }
-                check_live_write_guard(&ConnectConfig::from_env())?;
                 let raw = read_close_input(&eval)?;
                 let evaluation = parse_evaluation_json(&raw)?;
                 let weak_override = weak.map(|why| WeakCriteriaInput { why, suggest });
@@ -1863,7 +1854,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 actor,
                 no_doorbell,
             } => {
-                check_live_write_guard(&ConnectConfig::from_env())?;
                 let cfg = load_optional_config()?;
                 let writer = connect_writer_for_cli().await?;
                 let herdr = SocketHerdrBackend::from_env(cfg.herdr_socket.as_deref());
@@ -1896,7 +1886,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 actor,
                 no_doorbell,
             } => {
-                check_live_write_guard(&ConnectConfig::from_env())?;
                 let within_seconds = match within {
                     Some(raw) => Some(
                         parse_duration_seconds(&raw)
@@ -1939,7 +1928,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 actor,
                 no_doorbell,
             } => {
-                check_live_write_guard(&ConnectConfig::from_env())?;
                 let within_seconds = match within {
                     Some(raw) => Some(
                         parse_duration_seconds(&raw)
@@ -1979,7 +1967,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 actor,
                 no_doorbell,
             } => {
-                check_live_write_guard(&ConnectConfig::from_env())?;
                 let cfg = load_optional_config()?;
                 let writer = connect_writer_for_cli().await?;
                 let herdr = SocketHerdrBackend::from_env(cfg.herdr_socket.as_deref());
@@ -2003,7 +1990,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 Ok(ExitCode::SUCCESS)
             }
             MsgCommand::Ack { id, actor } => {
-                check_live_write_guard(&ConnectConfig::from_env())?;
                 let writer = connect_writer_for_cli().await?;
                 let msg = writer
                     .ack_message(&id, &resolve_actor(actor.as_deref()), None)
@@ -2023,7 +2009,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 actor,
                 doorbell,
             } => {
-                check_live_write_guard(&ConnectConfig::from_env())?;
                 let ttl_seconds = match ttl {
                     Some(raw) => Some(
                         parse_duration_seconds(&raw)
@@ -2056,7 +2041,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 Ok(ExitCode::SUCCESS)
             }
             MsgCommand::Withdraw { id, actor } => {
-                check_live_write_guard(&ConnectConfig::from_env())?;
                 let writer = connect_writer_for_cli().await?;
                 let msg = writer
                     .withdraw_message(&id, &resolve_actor(actor.as_deref()), None)
@@ -2075,7 +2059,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 ttl,
                 actor,
             } => {
-                check_live_write_guard(&ConnectConfig::from_env())?;
                 let holder_task = resolve_lease_task(task.as_deref())?;
                 let ttl_seconds = match ttl {
                     Some(raw) => Some(
@@ -2109,7 +2092,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 task,
                 actor,
             } => {
-                check_live_write_guard(&ConnectConfig::from_env())?;
                 let holder_task = resolve_lease_task(task.as_deref())?;
                 let writer = connect_writer_for_cli().await?;
                 let res = execute_release_file_claim(
@@ -2143,7 +2125,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 actor,
                 no_doorbell,
             } => {
-                check_live_write_guard(&ConnectConfig::from_env())?;
                 let within_seconds = match within {
                     Some(raw) => Some(
                         parse_duration_seconds(&raw)
@@ -2182,7 +2163,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 Ok(ExitCode::SUCCESS)
             }
             MsgCommand::Pickup { id, task, actor } => {
-                check_live_write_guard(&ConnectConfig::from_env())?;
                 let claiming_task = resolve_lease_task(task.as_deref())?;
                 let writer = connect_writer_for_cli().await?;
                 let msg = execute_pickup_handoff(
@@ -2230,7 +2210,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 Ok(ExitCode::SUCCESS)
             }
             MsgCommand::Settle { task } => {
-                check_live_write_guard(&ConnectConfig::from_env())?;
                 let writer = connect_writer_for_cli().await?;
                 let report = writer.settle_messages(task.as_deref(), None).await?;
                 if as_json {
@@ -2280,9 +2259,6 @@ fn read_close_input(path: &str) -> Result<String, StoreError> {
 
 async fn connect_writer_for_cli() -> Result<WriteStore, StoreError> {
     let cfg = ConnectConfig::from_env();
-    // Strangler-period guard: refuses QM_PG_DB=quartermaster unless
-    // QM_ALLOW_LIVE_WRITES=1 is set. Comes out at cutover (phase 6).
-    check_live_write_guard(&cfg)?;
     if cfg.dbname != DEFAULT_PG_DB {
         eprintln!("target: socket={} db={}", cfg.host, cfg.dbname);
     }
@@ -2291,9 +2267,6 @@ async fn connect_writer_for_cli() -> Result<WriteStore, StoreError> {
 
 async fn connect_writer_unchecked_for_cli() -> Result<WriteStore, StoreError> {
     let cfg = ConnectConfig::from_env();
-    // Strangler-period guard: refuses QM_PG_DB=quartermaster unless
-    // QM_ALLOW_LIVE_WRITES=1 is set. Comes out at cutover (phase 6).
-    check_live_write_guard(&cfg)?;
     if cfg.dbname != DEFAULT_PG_DB {
         eprintln!("target: socket={} db={}", cfg.host, cfg.dbname);
     }

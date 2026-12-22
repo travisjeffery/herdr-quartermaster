@@ -297,8 +297,8 @@ async fn migration_idempotency_checksum_and_full_legacy_import() {
 }
 
 #[tokio::test]
-async fn writer_connection_separation_and_live_guard() {
-    run_fresh!("writer_connection_separation_and_live_guard", |h| {
+async fn writer_connection_separation() {
+    run_fresh!("writer_connection_separation", |h| {
         check(
             h.reader.is_read_only().await.map_err(|e| e.to_string())?,
             "Store must remain forced read-only",
@@ -307,19 +307,10 @@ async fn writer_connection_separation_and_live_guard() {
             !h.writer.is_read_only().await.map_err(|e| e.to_string())?,
             "WriteStore must NOT set default_transaction_read_only=on",
         )?;
-
-        // Live database writes are refused unless QM_ALLOW_LIVE_WRITES=1.
-        let live_cfg = ConnectConfig::new(h.cfg.host.clone(), DEFAULT_PG_DB, h.cfg.user.clone());
-        if std::env::var("QM_ALLOW_LIVE_WRITES").ok().as_deref() != Some("1") {
-            let err = Store::connect_writer(live_cfg)
-                .await
-                .err()
-                .ok_or("expected LiveWritesRefused for quartermaster")?;
-            check(
-                matches!(err, StoreError::LiveWritesRefused { .. }),
-                format!("unexpected error for live db: {err}"),
-            )?;
-        }
+        check(
+            h.writer.config().dbname == h.cfg.dbname,
+            "WriteStore must target the configured database",
+        )?;
 
         // Verify legacy tables (`journal_entries`, `resource_lease_events`) do NOT exist in v1.
         let legacy_tbl: Option<String> = h

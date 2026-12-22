@@ -43,10 +43,6 @@ pub enum StoreError {
         expected_checksum: String,
         found_checksum: String,
     },
-    LiveWritesRefused {
-        host: String,
-        dbname: String,
-    },
     Domain(DomainError),
     TaskNotFound(String),
     NotFound(String),
@@ -102,10 +98,6 @@ impl fmt::Display for StoreError {
             } => write!(
                 f,
                 "migration {version} checksum mismatch: expected {expected_name} ({expected_checksum}), found {found_name} ({found_checksum})"
-            ),
-            Self::LiveWritesRefused { host, dbname } => write!(
-                f,
-                "refusing write against live database {dbname:?} (socket={host}): set QM_ALLOW_LIVE_WRITES=1 to override during the strangler period, or target a scratch database via QM_PG_DB"
             ),
             Self::Domain(err) => write!(f, "{err}"),
             Self::TaskNotFound(id) => write!(f, "task not found: {id}"),

@@ -112,6 +112,4 @@ pub use store::{
     ConnectConfig, Store, DEFAULT_PG_DB, DEFAULT_PG_SOCKET, DEFAULT_PG_USER, QM_PG_DB_ENV,
     QM_PG_SOCKET_ENV, QM_PG_USER_ENV,
 };
-pub use write::{
-    check_live_write_guard, lease_acquire_request_digest, WriteStore, QM_ALLOW_LIVE_WRITES_ENV,
-};
+pub use write::{lease_acquire_request_digest, WriteStore};

@@ -140,7 +140,7 @@ impl Store {
     }
 
     /// Opens an explicitly write-capable [`WriteStore`] (without
-    /// `default_transaction_read_only=on`), enforcing the live-write guard and
+    /// `default_transaction_read_only=on`), and
     /// verifying `qm.schema_migrations`.
     pub async fn connect_writer(config: ConnectConfig) -> Result<WriteStore, StoreError> {
         WriteStore::connect(config).await

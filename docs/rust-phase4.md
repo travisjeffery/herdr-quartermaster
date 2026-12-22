@@ -58,8 +58,8 @@ No second evaluation store or verifier subprocess chain is introduced:
 
 Hands one task to a Herdr pane worker:
 
-1. Enforces the strangler-period live-write guard (`QM_ALLOW_LIVE_WRITES=1`
-   required to write against the default live database `quartermaster`).
+1. Writes against the default live database `quartermaster` (the
+   strangler-period `QM_ALLOW_LIVE_WRITES` guard was retired after cutover).
 2. Refuses tasks that are `closed`, actively held, blocked on unfinished local
    `blocks` dependencies, or actively claimed by another actor.
 3. Checks Herdr (`agent.list`) first so re-running `dispatch` for a task that

@@ -13,10 +13,10 @@ use qm_schedule_runner::{
     ScheduleRunOutput, ScheduleRunRequest,
 };
 use qm_store::{
-    check_live_write_guard, default_config_path, default_schedules_dir, default_state_dir,
-    load_config_from_path, parse_duration_seconds, resolve_worktree_root, ConnectConfig,
-    DomainError, QmConfig, ScheduleEntry, Store, StoreError, WriteStore, DEFAULT_PG_DB,
-    DEFAULT_PRIME_NOTES_LIMIT, QM_CONFIG_ENV,
+    default_config_path, default_schedules_dir, default_state_dir, load_config_from_path,
+    parse_duration_seconds, resolve_worktree_root, ConnectConfig, DomainError, QmConfig,
+    ScheduleEntry, Store, StoreError, WriteStore, DEFAULT_PG_DB, DEFAULT_PRIME_NOTES_LIMIT,
+    QM_CONFIG_ENV,
 };
 use serde::Serialize;
 
@@ -139,7 +139,6 @@ async fn run(cli: Cli) -> Result<ExitCode, RunnerError> {
                 execute_schedule_dry_run(&store, &cfg, &schedules_dir, &req).await?
             } else {
                 let pg_cfg = ConnectConfig::from_env();
-                check_live_write_guard(&pg_cfg)?;
                 if pg_cfg.dbname != DEFAULT_PG_DB {
                     eprintln!("target: socket={} db={}", pg_cfg.host, pg_cfg.dbname);
                 }
