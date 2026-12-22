@@ -1,0 +1,81 @@
+{
+    "counts": {
+        "tasks": 2918,
+        "memories": 1664,
+        "task_notes": 60376,
+        "delegations": 486,
+        "review_loops": 220,
+        "execution_plans": 32,
+        "resource_leases": 1
+    },
+    "recent_tasks": [
+        {
+            "id": "t-iaj4d",
+            "title": "PR review escalation (#team-infra-internal): 8 PRs (backend#19135,19237,19239,19235,19231,19232,19230; .github#405)",
+            "status": "in_progress"
+        },
+        {
+            "id": "t-oiai6",
+            "title": "Team Infra PR review sweep (#team-infra-internal)",
+            "status": "in_progress"
+        },
+        {
+            "id": "herdr-quartermaster-a548g",
+            "title": "Review Quota readings have been stale for 43 hours and… (herdr-quartermaster-xyb66)",
+            "status": "closed"
+        },
+        {
+            "id": "herdr-quartermaster-64cm2",
+            "title": "Break down coordinator-layer token spend by delegation and prompt type in desk metrics",
+            "status": "open"
+        },
+        {
+            "id": "herdr-quartermaster-u0c0i",
+            "title": "Audit recurring schedule sweep yield and session cost",
+            "status": "open"
+        },
+        {
+            "id": "herdr-quartermaster-aqtpd",
+            "title": "Add per-task token attribution and session outcome class to desk metrics",
+            "status": "open"
+        },
+        {
+            "id": "herdr-quartermaster-yf6gy.1",
+            "title": "Personal: Fix unescaped shell quotes in herdr-quartermaster-yf6gy DISTILL note Proposal 2",
+            "status": "open"
+        },
+        {
+            "id": "t-807iu.1",
+            "title": "Personal: Add Bloomberg (noreply@news.bloomberg.com) to post-Dec-17 delivery watchlist in ~/Notes/unsubscribed-emails.md",
+            "status": "closed"
+        },
+        {
+            "id": "herdr-quartermaster-xyb66",
+            "title": "Quota readings have been stale for 43 hours and nothing acted",
+            "status": "in_progress"
+        },
+        {
+            "id": "herdr-quartermaster-oehuc",
+            "title": "Reclaim headroom in the role briefs",
+            "status": "open"
+        }
+    ],
+    "schema_migrations": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16
+    ]
+}
