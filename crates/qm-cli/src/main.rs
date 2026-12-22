@@ -8,6 +8,7 @@ mod dispatch;
 mod messages;
 mod render;
 mod review;
+mod store_ops;
 
 use std::fs;
 use std::io::{self, Read};
@@ -76,6 +77,11 @@ struct Cli {
 enum Command {
     /// Initialize or migrate the target database to the Rust-owned qm v1 schema
     Init,
+    /// Manage the dedicated PostgreSQL store (backup, restore-verify, WAL archiving)
+    Store {
+        #[command(subcommand)]
+        action: store_ops::StoreCommand,
+    },
     /// One-time read-only import from a legacy Go qm_core database into an empty qm v1 store
     Import {
         /// Legacy Postgres socket directory (default: $QM_PG_SOCKET or /run/user/1000/qm-pg)
@@ -801,6 +807,7 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli) -> Result<ExitCode, CliError> {
     let as_json = cli.json;
     match cli.command {
+        Command::Store { action } => store_ops::execute(action, as_json).await,
         Command::Init => {
             let writer = connect_writer_unchecked_for_cli().await?;
             let status = writer.migrate().await?;
