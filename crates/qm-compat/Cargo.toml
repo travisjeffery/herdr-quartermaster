@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-serde_json.workspace = true
+serde.workspace = true
+# preserve_order is required so serde_json::Value objects keep Go's member-order
+# semantics across rename_new, prefer_new, old_view, and old_view_of.
+serde_json = { workspace = true, features = ["preserve_order"] }
 sha2.workspace = true
 hex.workspace = true
