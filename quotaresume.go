@@ -955,7 +955,8 @@ func evaluateChain(env quotaEnv, task string, d *modelDeath, role string, attemp
 		if q := env.quota[quotaNameForPool(failedPool)]; d.Kind == modelErrorQuota && q != nil {
 			if !quotaProviderFresh(env, q, now) {
 				markStale(failedPool)
-			} else if *q.HeadroomPct <= 0 && q.TightResetsAt != nil {
+			}
+			if q.HeadroomPct != nil && *q.HeadroomPct <= 0 && q.TightResetsAt != nil && q.TightResetsAt.After(now) {
 				deathUntil = *q.TightResetsAt
 			} else {
 				deathUntil = d.Turn.At.Add(modelBackoff(d.Kind, attempts))
@@ -974,15 +975,17 @@ func evaluateChain(env quotaEnv, task string, d *modelDeath, role string, attemp
 		pool := modelPoolOf(ref)
 		until := blocked[pool]
 		if q := env.quota[quotaNameForPool(pool)]; q != nil {
-			if !quotaProviderFresh(env, q, now) {
+			fresh := quotaProviderFresh(env, q, now)
+			if !fresh {
 				markStale(pool)
-			} else {
+			}
+			if q.HeadroomPct != nil {
 				switch {
 				case *q.HeadroomPct <= 0 && q.TightResetsAt != nil && q.TightResetsAt.After(now):
 					if q.TightResetsAt.After(until) {
 						until = *q.TightResetsAt
 					}
-				case pool != failedPool && *q.HeadroomPct >= env.router.RecoverPct && q.At.After(d.Turn.At):
+				case fresh && pool != failedPool && *q.HeadroomPct >= env.router.RecoverPct && q.At.After(d.Turn.At):
 					until = time.Time{} // a newer reading says it recovered
 				}
 			}
