@@ -705,7 +705,20 @@ func staleQuotaSnapshotSource(cfg Config, now time.Time) (SourceHealth, bool) {
 			BookmarkFrozen: true,
 		}, true
 	}
-	chain := routerChainQuotaNames(cfg.routerConfig())
+	rc := cfg.routerConfig()
+	chain := map[string]bool{}
+	for _, list := range [][]string{rc.CoordinatorModels, rc.WorkerModels, rc.RoutineModels} {
+		for _, spec := range list {
+			if qn := quotaNameForPool(modelPoolOf(spec)); qn != "" {
+				chain[qn] = true
+			}
+		}
+	}
+	if rc.Pin != "" {
+		if qn := quotaNameForPool(modelPoolOf(rc.Pin)); qn != "" {
+			chain[qn] = true
+		}
+	}
 	providers := []struct {
 		name string
 		p    *quotaSnapshotProvider

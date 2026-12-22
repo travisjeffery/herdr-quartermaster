@@ -1483,7 +1483,8 @@
         const dl = h('dl', { class: 'facts' });
         fact(dl, 'Source', text(d.source || row.source));
         fact(dl, 'State', [text(d.state), d.bookmark_frozen ? 'bookmark frozen' : ''].filter(Boolean).join(' · '));
-        fact(dl, 'Last OK', d.last_ok_at ? `${M.ago(when(d.last_ok_at))} ago · ${stamp(when(d.last_ok_at))}` : 'never');
+        const lastOkAgo = d.last_ok_at ? M.ago(when(d.last_ok_at)) : '';
+        fact(dl, 'Last OK', d.last_ok_at ? `${lastOkAgo === 'now' ? 'just now' : `${lastOkAgo} ago`} · ${stamp(when(d.last_ok_at))}` : 'never');
         fact(dl, 'Detail', text(d.last_error));
         fact(dl, 'Check', text(d.source) === 'quota' ? 'quartermaster router status' : '');
         appendKids(inner, h('article', { class: 'card' },
