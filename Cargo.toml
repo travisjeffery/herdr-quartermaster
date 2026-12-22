@@ -1,8 +1,6 @@
-# Rust reimplementation of Quartermaster. See
-# docs/rust-reimplementation-plan.md for the design and the strangler
-# sequence. The Go binary stays the production quartermaster until a
-# phase ships; Rust pieces land as the separately-named
-# quartermaster-rs binary first.
+# Quartermaster: the Rust task store and CLI the harnesses drive from
+# Herdr panes. See docs/rust-reimplementation-plan.md for the design and
+# the record of the Go-to-Rust reimplementation.
 [workspace]
 resolver = "2"
 members = ["crates/*"]
