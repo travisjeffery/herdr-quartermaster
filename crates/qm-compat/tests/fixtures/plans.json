@@ -1,0 +1,675 @@
+[
+  {
+    "task_id": "ai-tool-registry-i3npz",
+    "digest": "09e369a808293a1525e0a0f60b376d46344e11f404cca86bcf383b306140d246",
+    "plan": {
+      "task": "ai-tool-registry-i3npz",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "github.pr.automerge",
+          "pre": {
+            "head_sha": "5b752434a99ac48be707585661559d779fd5c53f"
+          },
+          "args": {
+            "method": "squash"
+          },
+          "target": "github:Oscilar/ai-tool-registry#309"
+        }
+      ],
+      "source": "shim"
+    }
+  },
+  {
+    "task_id": "ai-tool-registry-i3npz",
+    "digest": "384c16b8b4d823ed114dc2e99be837048f046fa9cddccfa065852a5dcf8addb3",
+    "plan": {
+      "task": "ai-tool-registry-i3npz",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "github.pr.automerge",
+          "pre": {
+            "head_sha": "8e145b64681e2f2e84b58b7f13fd1da1da678127"
+          },
+          "args": {
+            "method": "squash"
+          },
+          "target": "github:Oscilar/ai-tool-registry#309"
+        }
+      ],
+      "source": "shim"
+    }
+  },
+  {
+    "task_id": "ai-tool-registry-i3npz",
+    "digest": "4348efefe46a52d65009ecd2877064d14990a5f53dec5da58e5f22c012ede77a",
+    "plan": {
+      "task": "ai-tool-registry-i3npz",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "github.pr.automerge",
+          "pre": {
+            "head_sha": "50e7d59b8b750035c489e1aa95d72d1f16816031"
+          },
+          "args": {
+            "method": "squash"
+          },
+          "target": "github:Oscilar/ai-tool-registry#309"
+        }
+      ],
+      "source": "shim"
+    }
+  },
+  {
+    "task_id": "ai-tool-registry-i3npz",
+    "digest": "ae66ee35c611f1c79af98bb4f306228a6262066eae4eb3571b431e9b57d9850c",
+    "plan": {
+      "task": "ai-tool-registry-i3npz",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "github.pr.merge",
+          "pre": {
+            "head_sha": "31297b39e5f51ea6547843f2bec457b21620d8d0"
+          },
+          "args": {
+            "method": "squash"
+          },
+          "target": "github:Oscilar/ai-tool-registry#309"
+        }
+      ],
+      "source": "shim"
+    }
+  },
+  {
+    "task_id": "backend-2klg7",
+    "digest": "2b2b71d6135005ce6d69ad8b997acf3b0737eb0a7c5e13b7844154db15bc1573",
+    "plan": {
+      "bead": "backend-2klg7",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "github.pr.automerge",
+          "pre": {
+            "head_sha": "15a0de7512e9705586b1db4d4cd188ddfbedbcb8"
+          },
+          "args": {
+            "method": "squash"
+          },
+          "target": "github:Oscilar/backend#19204"
+        }
+      ],
+      "source": "shim"
+    }
+  },
+  {
+    "task_id": "backend-aaw9i",
+    "digest": "b0475519c65f9e7c4bdd55fbd729edb72483927d8c49e142f92d774928e44c01",
+    "plan": {
+      "bead": "backend-aaw9i",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "github.pr.merge",
+          "pre": {
+            "head_sha": "6e20865e9b3940bd3864b4ca7b087c35a07804d1"
+          },
+          "args": {
+            "method": "squash"
+          },
+          "target": "github:travisjeffery/herdr-quartermaster#431"
+        }
+      ],
+      "source": "shim"
+    }
+  },
+  {
+    "task_id": "backend-odqo.11.12.7",
+    "digest": "6f9752fe1e6f61050d0fe12d49f81ca2b2e4c546023d1da5ddffca05fa3a92e1",
+    "plan": {
+      "bead": "backend-odqo.11.12.7",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "github.pr.automerge",
+          "pre": {
+            "head_sha": "ba967f9f196ec484bb742424afcc9ea6aac6fbc6"
+          },
+          "args": {
+            "method": "squash"
+          },
+          "target": "github:Oscilar/OscilarReactNativeSampleApp#284"
+        }
+      ],
+      "source": "shim"
+    }
+  },
+  {
+    "task_id": "backend-odqo.11.12.7",
+    "digest": "e951fafbdd5e38ec113a2a053dc69a4d027d0a834dfacf5c5c5bebb0cf4c4ee4",
+    "plan": {
+      "bead": "backend-odqo.11.12.7",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "github.pr.automerge",
+          "pre": {
+            "head_sha": "90aa73bc82a16177010dc9d114cdb581976a08a9"
+          },
+          "args": {
+            "method": "squash"
+          },
+          "target": "github:Oscilar/react-native-oscilar-module#414"
+        }
+      ],
+      "source": "shim"
+    }
+  },
+  {
+    "task_id": "backend-rbi6.55",
+    "digest": "a5f6aca62d0f03cf8ae78bc7c41a082ea247023919e6ceecd2c388f215684863",
+    "plan": {
+      "bead": "backend-rbi6.55",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "github.pr.merge",
+          "pre": {
+            "head_sha": "e046ec8813f54c514575f58174a87d870accf3ca"
+          },
+          "args": {
+            "method": "squash"
+          },
+          "target": "github:travisjeffery/cache-systems#16"
+        }
+      ],
+      "source": "shim"
+    }
+  },
+  {
+    "task_id": "backend-rbi6.59.3",
+    "digest": "433539c970aa893989898fc24350c1cbf7cae0f15fd77dd0bedbd433569f0353",
+    "plan": {
+      "bead": "backend-rbi6.59.3",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "github.pr.merge",
+          "pre": {
+            "head_sha": "d2c7aa16d352c30ec2be009247d300c94057c8b8"
+          },
+          "args": {
+            "method": "squash",
+            "delete_branch": "true"
+          },
+          "target": "github:travisjeffery/cache-systems#17"
+        }
+      ],
+      "source": "shim"
+    }
+  },
+  {
+    "task_id": "backend-rhrk.2",
+    "digest": "3052e85a9eaa9fb6ea8420801ec7f8e6d68b3be7f37483e2b9e47aa475c5e879",
+    "plan": {
+      "bead": "backend-rhrk.2",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "github.pr.merge",
+          "pre": {
+            "head_sha": "44a5e94ed87f1a77ce8f0570a43c4e7cedf90e8e"
+          },
+          "args": {
+            "method": "squash"
+          },
+          "target": "github:travisjeffery/herdr-quartermaster#438"
+        }
+      ],
+      "source": "shim"
+    }
+  },
+  {
+    "task_id": "backend-rhrk.2",
+    "digest": "69923c31ebf624293c490870ef55a81d0cd62620a2906513f05e6b3af6e64d12",
+    "plan": {
+      "bead": "backend-rhrk.2",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "github.pr.merge",
+          "pre": {
+            "head_sha": "c59e0a1c8470b455cee90f7a3f5d7341c9fac76f"
+          },
+          "args": {
+            "method": "squash"
+          },
+          "target": "github:travisjeffery/herdr-quartermaster#438"
+        }
+      ],
+      "source": "shim"
+    }
+  },
+  {
+    "task_id": "backend-rhrk.2",
+    "digest": "a6abf1b44d47ea48a9bd38eee2ffdbc16b4f9910a4e02c3ed0a248f633e7d69f",
+    "plan": {
+      "bead": "backend-rhrk.2",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "github.pr.merge",
+          "pre": {
+            "head_sha": "88c507d798f46c2f7057713cbacc0bdd9c5aaafc"
+          },
+          "args": {
+            "method": "squash"
+          },
+          "target": "github:travisjeffery/herdr-quartermaster#441"
+        }
+      ],
+      "source": "shim"
+    }
+  },
+  {
+    "task_id": "herdr-quartermaster-2hnch",
+    "digest": "594ef689f27b332f74a62ce45885e8e745d81bda381f7f9c835586caec1af6e7",
+    "plan": {
+      "task": "herdr-quartermaster-2hnch",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "github.pr.merge",
+          "pre": {
+            "head_sha": "151792d82553776141402c9f0876e8e70332a900"
+          },
+          "args": {
+            "method": "squash"
+          },
+          "target": "github:travisjeffery/herdr-quartermaster#469"
+        }
+      ],
+      "source": "shim"
+    }
+  },
+  {
+    "task_id": "herdr-quartermaster-2hnch.1",
+    "digest": "10b74db0b91c3b11560034857d3b74ea362c7b80919f570a14640164db8ccc2f",
+    "plan": {
+      "task": "herdr-quartermaster-2hnch.1",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "github.pr.merge",
+          "pre": {
+            "head_sha": "27147fc8fbfb0461c699fd3369b26e94af973dad"
+          },
+          "args": {
+            "method": "squash"
+          },
+          "target": "github:travisjeffery/herdr-quartermaster#511"
+        }
+      ],
+      "source": "shim"
+    }
+  },
+  {
+    "task_id": "herdr-quartermaster-2hnch.1",
+    "digest": "1ce04560f6272759e5cb9dffbc28c57f6138cd90fcce00a7f95ae03c73532544",
+    "plan": {
+      "task": "herdr-quartermaster-2hnch.1",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "github.pr.merge",
+          "pre": {
+            "head_sha": "1a1a62b1e4d80c5b29fb5799d52e5e02e592aec8"
+          },
+          "args": {
+            "method": "squash"
+          },
+          "target": "github:travisjeffery/herdr-quartermaster#512"
+        }
+      ],
+      "source": "shim"
+    }
+  },
+  {
+    "task_id": "herdr-quartermaster-5a9fz",
+    "digest": "c0886574870297dc79f6194ce4a3952cf72d7d76783bc565033bf799a8fa63f1",
+    "plan": {
+      "task": "herdr-quartermaster-5a9fz",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "github.pr.merge",
+          "pre": {
+            "head_sha": "5fdcc1fcba65b23cd0764a30115f510583c78f64"
+          },
+          "args": {
+            "method": "squash"
+          },
+          "target": "github:travisjeffery/herdr-quartermaster#461"
+        }
+      ],
+      "source": "shim"
+    }
+  },
+  {
+    "task_id": "herdr-quartermaster-5a9fz",
+    "digest": "debb6ec24a8683621f3339242335056df9c5a86891a8fa6b267ec372c40e2502",
+    "plan": {
+      "task": "herdr-quartermaster-5a9fz",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "github.pr.merge",
+          "pre": {
+            "head_sha": "e8f05b826fcbd6f09c2282baa2d75edb77fbc87c"
+          },
+          "args": {
+            "method": "squash",
+            "delete_branch": "true"
+          },
+          "target": "github:travisjeffery/herdr-quartermaster#505"
+        }
+      ],
+      "source": "shim"
+    }
+  },
+  {
+    "task_id": "herdr-quartermaster-ecj67",
+    "digest": "588af3bab281528a6e0f4762910d2d5789b15e4f97ec9804ee585476ded52546",
+    "plan": {
+      "task": "herdr-quartermaster-ecj67",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "github.pr.merge",
+          "pre": {
+            "head_sha": "68990121b3640b2eb6f94e02b397a515a4e134b9"
+          },
+          "args": {
+            "method": "squash"
+          },
+          "target": "github:travisjeffery/herdr-quartermaster#513"
+        }
+      ],
+      "source": "shim"
+    }
+  },
+  {
+    "task_id": "herdr-quartermaster-fvoh5",
+    "digest": "cbb920f085f0fef10226ef35f1112b460f86bb08b32889e20b2a51de7ea5a0e5",
+    "plan": {
+      "task": "herdr-quartermaster-fvoh5",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "github.pr.merge",
+          "pre": {
+            "head_sha": "109093188d017e37e840ed7aa93244849d11cfd3"
+          },
+          "args": {
+            "method": "squash"
+          },
+          "target": "github:travisjeffery/herdr-quartermaster#460"
+        }
+      ],
+      "source": "shim"
+    }
+  },
+  {
+    "task_id": "herdr-quartermaster-umzvt",
+    "digest": "33536538919d9e8533a6c32ecf735e1ec76df29f13359063fe7f1d044a7e4ccd",
+    "plan": {
+      "task": "herdr-quartermaster-umzvt",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "github.pr.merge",
+          "pre": {
+            "head_sha": "1126e7c4dd0d992373bb6865604a41c67519ca70"
+          },
+          "args": {
+            "method": "squash"
+          },
+          "target": "github:travisjeffery/herdr-quartermaster#507"
+        }
+      ],
+      "source": "shim"
+    }
+  },
+  {
+    "task_id": "herdr-quartermaster-umzvt",
+    "digest": "379bac3d857fdb079844357051a169f6344961d602fb219bc66b4928b78f89c7",
+    "plan": {
+      "task": "herdr-quartermaster-umzvt",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "github.pr.merge",
+          "pre": {
+            "head_sha": "07be7772f19a69af2bfe3c256406074c431059e7"
+          },
+          "args": {
+            "method": "squash"
+          },
+          "target": "github:travisjeffery/herdr-quartermaster#466"
+        }
+      ],
+      "source": "shim"
+    }
+  },
+  {
+    "task_id": "herdr-quartermaster-w8lzc",
+    "digest": "5fbd578a89cea653a0eff88232cb6ed361fcef296fbc241d851a5a5b76af4364",
+    "plan": {
+      "task": "herdr-quartermaster-w8lzc",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "github.pr.merge",
+          "pre": {
+            "head_sha": "cfa9198c876f393bf32d06505df77b412309b29a"
+          },
+          "args": {
+            "method": "squash",
+            "delete_branch": "true"
+          },
+          "target": "github:travisjeffery/herdr-quartermaster#506"
+        }
+      ],
+      "source": "shim"
+    }
+  },
+  {
+    "task_id": "herdr-quartermaster-wal67",
+    "digest": "2c18f1e28da1e69f0f41bd6060865576b495bfcee0ec041622f912b58dab713a",
+    "plan": {
+      "bead": "herdr-quartermaster-wal67",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "github.pr.merge",
+          "pre": {
+            "head_sha": "3f12d4a1c4e7653a67d564f863ffc1b0aa228c53"
+          },
+          "args": {
+            "method": "squash"
+          },
+          "target": "github:travisjeffery/herdr-quartermaster#415"
+        }
+      ],
+      "source": "shim"
+    }
+  },
+  {
+    "task_id": "herdr-quartermaster-wal67",
+    "digest": "5e22f517689e0fff92341957438e317cc1633c9a005f8981d96cfe1d9918ddde",
+    "plan": {
+      "bead": "herdr-quartermaster-wal67",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "github.pr.merge",
+          "pre": {
+            "head_sha": "21acf24fe345f9d6ab3717cac98486a044cdb684"
+          },
+          "args": {
+            "method": "squash"
+          },
+          "target": "github:travisjeffery/herdr-quartermaster#415"
+        }
+      ],
+      "source": "shim"
+    }
+  },
+  {
+    "task_id": "herdr-quartermaster-xyb66",
+    "digest": "c7bec208378409edb2227a0f269e92ba98ef80b2895ba5138dd7a21f70704a82",
+    "plan": {
+      "task": "herdr-quartermaster-xyb66",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "github.pr.automerge",
+          "pre": {
+            "head_sha": "d963d9add0b6b6a36086fe7601ffcfee27db8536"
+          },
+          "args": {
+            "method": "squash"
+          },
+          "target": "github:travisjeffery/herdr-quartermaster#532"
+        }
+      ],
+      "source": "shim"
+    }
+  },
+  {
+    "task_id": "herdr-quartermaster-xyb66",
+    "digest": "ebb7f32f0d10baa0560644be7af9e509968ac658658c60bbf3e3db1d33a4820e",
+    "plan": {
+      "task": "herdr-quartermaster-xyb66",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "github.pr.merge",
+          "pre": {
+            "head_sha": "22fe09f0b3de30fdb4689033827899af59b88e56"
+          },
+          "args": {
+            "method": "squash"
+          },
+          "target": "github:travisjeffery/herdr-quartermaster#533"
+        }
+      ],
+      "source": "shim"
+    }
+  },
+  {
+    "task_id": "infra-22nou",
+    "digest": "8819b9119e6567fbedadb55084c84885affa2eeda506b7f7bdca0c6c865c8113",
+    "plan": {
+      "bead": "infra-22nou",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "github.pr.automerge",
+          "pre": {
+            "head_sha": "74fa45bdcb9a9758ed68ad5b84e602939d9680c4"
+          },
+          "args": {
+            "method": "squash"
+          },
+          "target": "github:Oscilar/infra#524"
+        }
+      ],
+      "source": "shim"
+    }
+  },
+  {
+    "task_id": "t-730p9",
+    "digest": "8d5c042fe056cc1a03eca096e2f4e20e2ac4e47889a7e4600ea546852cc20b2a",
+    "plan": {
+      "bead": "t-730p9",
+      "steps": [
+        {
+          "op": "github.pr.merge",
+          "pre": {
+            "head_sha": "99dd41bdc2d3870db5997231d53d38ea20cbb094"
+          },
+          "args": {
+            "method": "squash"
+          },
+          "target": "github:travisjeffery/herdr-quartermaster#407"
+        }
+      ]
+    }
+  },
+  {
+    "task_id": "t-dz7j4",
+    "digest": "0b936760170c9e926b88811191fae541ff56f6e7944b3813b08e5d3219310a1c",
+    "plan": {
+      "task": "t-dz7j4",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "github.pr.merge",
+          "pre": {
+            "head_sha": "eb8d9c300fb7ae728b0fb64ed0ef39758c4cdc4b"
+          },
+          "args": {
+            "method": "squash"
+          },
+          "target": "github:travisjeffery/herdr-quartermaster#509"
+        }
+      ],
+      "source": "shim"
+    }
+  },
+  {
+    "task_id": "t-tfabm",
+    "digest": "37e5cdcaf350cc6b7ba8d6eb2562985d8cf839d7e61d4534010846aa5722b9d8",
+    "plan": {
+      "task": "t-tfabm",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "github.pr.automerge",
+          "pre": {
+            "head_sha": "ec3faf6b5c33a26016145efb9cd4a2c22198088e"
+          },
+          "args": {
+            "method": "squash"
+          },
+          "target": "github:Oscilar/backend#19218"
+        }
+      ],
+      "source": "shim"
+    }
+  },
+  {
+    "task_id": "t-tfabm",
+    "digest": "54bc8e983dc995041372d72342c5a8a5737e71f42cce6b6be8fee136e4ed9d67",
+    "plan": {
+      "task": "t-tfabm",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "github.pr.automerge",
+          "pre": {
+            "head_sha": "b6cca85e9de6d3c7963d2b4976d03971434ce06b"
+          },
+          "args": {
+            "method": "squash"
+          },
+          "target": "github:Oscilar/backend#19218"
+        }
+      ],
+      "source": "shim"
+    }
+  }
+]

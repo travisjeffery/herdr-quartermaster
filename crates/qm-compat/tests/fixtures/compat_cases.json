@@ -1,0 +1,348 @@
+[
+  {
+    "name": "plan_old_keys_only",
+    "input": {
+      "bead": "t-compat-1",
+      "actor": "worker",
+      "source": "cli",
+      "steps": [
+        {
+          "op": "github.pr.merge",
+          "target": "github:owner/repo#42",
+          "args": {
+            "method": "squash"
+          },
+          "pre": {
+            "head_sha": "0123456789abcdef0123456789abcdef01234567"
+          }
+        }
+      ]
+    },
+    "old_view": "{\"bead\":\"t-compat-1\",\"actor\":\"worker\",\"source\":\"cli\",\"steps\":[{\"op\":\"github.pr.merge\",\"target\":\"github:owner/repo#42\",\"args\":{\"method\":\"squash\"},\"pre\":{\"head_sha\":\"0123456789abcdef0123456789abcdef01234567\"}}]}",
+    "canonical": "{\"actor\":\"worker\",\"bead\":\"t-compat-1\",\"source\":\"cli\",\"steps\":[{\"args\":{\"method\":\"squash\"},\"op\":\"github.pr.merge\",\"pre\":{\"head_sha\":\"0123456789abcdef0123456789abcdef01234567\"},\"target\":\"github:owner/repo#42\"}]}",
+    "sha256": "6857b99db5d745daea31b22ff17a05e3a638b2c8030b9ec9a65824c457581dc8"
+  },
+  {
+    "name": "plan_new_keys_only",
+    "input": {
+      "task": "t-compat-1",
+      "actor": "worker",
+      "source": "cli",
+      "steps": [
+        {
+          "op": "github.pr.merge",
+          "target": "github:owner/repo#42",
+          "args": {
+            "method": "squash"
+          },
+          "pre": {
+            "head_sha": "0123456789abcdef0123456789abcdef01234567"
+          }
+        }
+      ]
+    },
+    "old_view": "{\"actor\":\"worker\",\"source\":\"cli\",\"steps\":[{\"op\":\"github.pr.merge\",\"target\":\"github:owner/repo#42\",\"args\":{\"method\":\"squash\"},\"pre\":{\"head_sha\":\"0123456789abcdef0123456789abcdef01234567\"}}],\"bead\":\"t-compat-1\"}",
+    "canonical": "{\"actor\":\"worker\",\"bead\":\"t-compat-1\",\"source\":\"cli\",\"steps\":[{\"args\":{\"method\":\"squash\"},\"op\":\"github.pr.merge\",\"pre\":{\"head_sha\":\"0123456789abcdef0123456789abcdef01234567\"},\"target\":\"github:owner/repo#42\"}]}",
+    "sha256": "6857b99db5d745daea31b22ff17a05e3a638b2c8030b9ec9a65824c457581dc8"
+  },
+  {
+    "name": "plan_both_keys_different_new_wins",
+    "input": {
+      "bead": "t-old",
+      "task": "t-new",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "opaque",
+          "text": "echo ok"
+        }
+      ]
+    },
+    "old_view": "{\"bead\":\"t-new\",\"actor\":\"worker\",\"steps\":[{\"op\":\"opaque\",\"text\":\"echo ok\"}]}",
+    "canonical": "{\"actor\":\"worker\",\"bead\":\"t-new\",\"steps\":[{\"op\":\"opaque\",\"text\":\"echo ok\"}]}",
+    "sha256": "927d00992984071f882a6a13f9b41b3ea0ca1c36675fa300530482f9124cb61d"
+  },
+  {
+    "name": "plan_both_keys_same_value",
+    "input": {
+      "bead": "t-same",
+      "task": "t-same",
+      "actor": "worker",
+      "steps": [
+        {
+          "op": "opaque",
+          "text": "echo same"
+        }
+      ]
+    },
+    "old_view": "{\"bead\":\"t-same\",\"actor\":\"worker\",\"steps\":[{\"op\":\"opaque\",\"text\":\"echo same\"}]}",
+    "canonical": "{\"actor\":\"worker\",\"bead\":\"t-same\",\"steps\":[{\"op\":\"opaque\",\"text\":\"echo same\"}]}",
+    "sha256": "d71635675b1563d4d0181734b4b9b9f3b53932043611abcc5202dd3bbbea565c"
+  },
+  {
+    "name": "plan_authority_new_key",
+    "input": {
+      "task": "t-auth-1",
+      "authority": {
+        "task_incarnation": 3,
+        "child_instance_id": "ci-1",
+        "decision_id": "dec-1",
+        "decision_rev": 2,
+        "receipt_id": "rcpt-1",
+        "target_id": "tgt-1",
+        "attempt": 1,
+        "slot_ids": [
+          "slot-b",
+          "slot-a"
+        ],
+        "intent_keys": [
+          "ik-1"
+        ],
+        "use_until": "2026-12-21T12:00:00Z",
+        "standalone": true,
+        "standalone_proof": "proof-1"
+      },
+      "steps": [
+        {
+          "op": "opaque",
+          "text": "run"
+        }
+      ]
+    },
+    "old_view": "{\"authority\":{\"child_instance_id\":\"ci-1\",\"decision_id\":\"dec-1\",\"decision_rev\":2,\"receipt_id\":\"rcpt-1\",\"target_id\":\"tgt-1\",\"attempt\":1,\"slot_ids\":[\"slot-b\",\"slot-a\"],\"intent_keys\":[\"ik-1\"],\"use_until\":\"2026-12-21T12:00:00Z\",\"standalone\":true,\"standalone_proof\":\"proof-1\",\"bead_incarnation\":3},\"steps\":[{\"op\":\"opaque\",\"text\":\"run\"}],\"bead\":\"t-auth-1\"}",
+    "canonical": "{\"authority\":{\"attempt\":1,\"bead_incarnation\":3,\"child_instance_id\":\"ci-1\",\"decision_id\":\"dec-1\",\"decision_rev\":2,\"intent_keys\":[\"ik-1\"],\"receipt_id\":\"rcpt-1\",\"slot_ids\":[\"slot-b\",\"slot-a\"],\"standalone\":true,\"standalone_proof\":\"proof-1\",\"target_id\":\"tgt-1\",\"use_until\":\"2026-12-21T12:00:00Z\"},\"bead\":\"t-auth-1\",\"steps\":[{\"op\":\"opaque\",\"text\":\"run\"}]}",
+    "sha256": "cdb9efd9b09a1f2512959e45f133fd007189f31efb1d97b9a6a8738d29f0e315"
+  },
+  {
+    "name": "plan_authority_old_key",
+    "input": {
+      "bead": "t-auth-1",
+      "authority": {
+        "bead_incarnation": 3,
+        "child_instance_id": "ci-1",
+        "decision_id": "dec-1",
+        "decision_rev": 2,
+        "receipt_id": "rcpt-1",
+        "target_id": "tgt-1",
+        "attempt": 1,
+        "slot_ids": [
+          "slot-b",
+          "slot-a"
+        ],
+        "intent_keys": [
+          "ik-1"
+        ],
+        "use_until": "2026-12-21T12:00:00Z",
+        "standalone": true,
+        "standalone_proof": "proof-1"
+      },
+      "steps": [
+        {
+          "op": "opaque",
+          "text": "run"
+        }
+      ]
+    },
+    "old_view": "{\"bead\":\"t-auth-1\",\"authority\":{\"bead_incarnation\":3,\"child_instance_id\":\"ci-1\",\"decision_id\":\"dec-1\",\"decision_rev\":2,\"receipt_id\":\"rcpt-1\",\"target_id\":\"tgt-1\",\"attempt\":1,\"slot_ids\":[\"slot-b\",\"slot-a\"],\"intent_keys\":[\"ik-1\"],\"use_until\":\"2026-12-21T12:00:00Z\",\"standalone\":true,\"standalone_proof\":\"proof-1\"},\"steps\":[{\"op\":\"opaque\",\"text\":\"run\"}]}",
+    "canonical": "{\"authority\":{\"attempt\":1,\"bead_incarnation\":3,\"child_instance_id\":\"ci-1\",\"decision_id\":\"dec-1\",\"decision_rev\":2,\"intent_keys\":[\"ik-1\"],\"receipt_id\":\"rcpt-1\",\"slot_ids\":[\"slot-b\",\"slot-a\"],\"standalone\":true,\"standalone_proof\":\"proof-1\",\"target_id\":\"tgt-1\",\"use_until\":\"2026-12-21T12:00:00Z\"},\"bead\":\"t-auth-1\",\"steps\":[{\"op\":\"opaque\",\"text\":\"run\"}]}",
+    "sha256": "cdb9efd9b09a1f2512959e45f133fd007189f31efb1d97b9a6a8738d29f0e315"
+  },
+  {
+    "name": "plan_authority_both_keys_new_wins",
+    "input": {
+      "task": "t-auth-2",
+      "authority": {
+        "bead_incarnation": 2,
+        "task_incarnation": 5,
+        "attempt": 4
+      },
+      "steps": [
+        {
+          "op": "opaque",
+          "text": "run"
+        }
+      ]
+    },
+    "old_view": "{\"authority\":{\"bead_incarnation\":5,\"attempt\":4},\"steps\":[{\"op\":\"opaque\",\"text\":\"run\"}],\"bead\":\"t-auth-2\"}",
+    "canonical": "{\"authority\":{\"attempt\":4,\"bead_incarnation\":5},\"bead\":\"t-auth-2\",\"steps\":[{\"op\":\"opaque\",\"text\":\"run\"}]}",
+    "sha256": "d2ce691926256c903478ffcba3d50c47f00d7bbd85ff4a564148c651c7fe5b25"
+  },
+  {
+    "name": "plan_step_op_task_hold",
+    "input": {
+      "task": "t-hold-1",
+      "steps": [
+        {
+          "op": "task.hold",
+          "target": "t-hold-1",
+          "args": {
+            "reason": "wait"
+          }
+        }
+      ]
+    },
+    "old_view": "{\"steps\":[{\"op\":\"task.hold\",\"target\":\"t-hold-1\",\"args\":{\"reason\":\"wait\"}}],\"bead\":\"t-hold-1\"}",
+    "canonical": "{\"bead\":\"t-hold-1\",\"steps\":[{\"args\":{\"reason\":\"wait\"},\"op\":\"bead.hold\",\"target\":\"t-hold-1\"}]}",
+    "sha256": "ea49db242fcdf7b3ee099632db87e82a00f2caf11d5e844e9162879cfa80df25"
+  },
+  {
+    "name": "plan_step_op_legacy_hold",
+    "input": {
+      "bead": "t-hold-1",
+      "steps": [
+        {
+          "op": "bead.hold",
+          "target": "t-hold-1",
+          "args": {
+            "reason": "wait"
+          }
+        }
+      ]
+    },
+    "old_view": "{\"bead\":\"t-hold-1\",\"steps\":[{\"op\":\"bead.hold\",\"target\":\"t-hold-1\",\"args\":{\"reason\":\"wait\"}}]}",
+    "canonical": "{\"bead\":\"t-hold-1\",\"steps\":[{\"args\":{\"reason\":\"wait\"},\"op\":\"bead.hold\",\"target\":\"t-hold-1\"}]}",
+    "sha256": "ea49db242fcdf7b3ee099632db87e82a00f2caf11d5e844e9162879cfa80df25"
+  },
+  {
+    "name": "plan_string_escaping",
+    "input": {
+      "task": "t-esc",
+      "steps": [
+        {
+          "op": "opaque",
+          "text": "quote:\" slash:\\ html:<tag>&\"val\" unicode:café—日本語🚀 ctrl:\u0007\t\n\u001f",
+          "args": {
+            "k<&>": "a < b & c > d"
+          }
+        }
+      ]
+    },
+    "old_view": "{\"steps\":[{\"op\":\"opaque\",\"text\":\"quote:\\\" slash:\\\\ html:<tag>&\\\"val\\\" unicode:café—日本語🚀 ctrl:\\u0007\\t\\n\\u001f\",\"args\":{\"k<&>\":\"a < b & c > d\"}}],\"bead\":\"t-esc\"}",
+    "canonical": "{\"bead\":\"t-esc\",\"steps\":[{\"args\":{\"k<&>\":\"a < b & c > d\"},\"op\":\"opaque\",\"text\":\"quote:\\\" slash:\\\\ html:<tag>&\\\"val\\\" unicode:café—日本語🚀 ctrl:\\u0007\\t\\n\\u001f\"}]}",
+    "sha256": "8f16c9a2a5a44b984106f4befba242f6c11c22a80ff1b35725348f5a916d34f9"
+  },
+  {
+    "name": "plan_numbers_ints",
+    "input": {
+      "task": "t-ints",
+      "authority": {
+        "task_incarnation": 9007199254740991,
+        "decision_rev": -42,
+        "attempt": 0
+      },
+      "steps": [
+        {
+          "op": "opaque",
+          "text": "zero-class",
+          "class": 0
+        },
+        {
+          "op": "opaque",
+          "text": "neg-class",
+          "class": -1
+        },
+        {
+          "op": "opaque",
+          "text": "pos-class",
+          "class": 9
+        }
+      ]
+    },
+    "old_view": "{\"authority\":{\"decision_rev\":-42,\"attempt\":0,\"bead_incarnation\":9007199254740991},\"steps\":[{\"op\":\"opaque\",\"text\":\"zero-class\",\"class\":0},{\"op\":\"opaque\",\"text\":\"neg-class\",\"class\":-1},{\"op\":\"opaque\",\"text\":\"pos-class\",\"class\":9}],\"bead\":\"t-ints\"}",
+    "canonical": "{\"authority\":{\"bead_incarnation\":9007199254740991,\"decision_rev\":-42},\"bead\":\"t-ints\",\"steps\":[{\"op\":\"opaque\",\"text\":\"zero-class\"},{\"class\":-1,\"op\":\"opaque\",\"text\":\"neg-class\"},{\"class\":9,\"op\":\"opaque\",\"text\":\"pos-class\"}]}",
+    "sha256": "7adff703f2059ccae7d4a84e562036bfbf9391394d83b2c51380118db033293a"
+  },
+  {
+    "name": "non_plan_numbers_with_float",
+    "input": {
+      "task": "t-float",
+      "authority": {
+        "task_incarnation": 0
+      },
+      "zero": 0,
+      "neg": -42,
+      "large": 9007199254740991,
+      "float": 1.5,
+      "neg_float": -0.25
+    },
+    "old_view": "{\"authority\":{\"bead_incarnation\":0},\"zero\":0,\"neg\":-42,\"large\":9007199254740991,\"float\":1.5,\"neg_float\":-0.25,\"bead\":\"t-float\"}",
+    "sha256": "804d8b11d52bca3b115d404d2d7e765c91084393f87d686b09ce857c91b97f46"
+  },
+  {
+    "name": "plan_null_and_empty_members",
+    "input": {
+      "task": "t-empty-1",
+      "authority": null,
+      "steps": [
+        {
+          "op": "opaque",
+          "text": "noop",
+          "args": {},
+          "pre": {}
+        }
+      ]
+    },
+    "old_view": "{\"authority\":null,\"steps\":[{\"op\":\"opaque\",\"text\":\"noop\",\"args\":{},\"pre\":{}}],\"bead\":\"t-empty-1\"}",
+    "canonical": "{\"bead\":\"t-empty-1\",\"steps\":[{\"op\":\"opaque\",\"text\":\"noop\"}]}",
+    "sha256": "e101c47d9bfedb822639578ac79f6cd50a3c723d3aece544c1de1dc810396578"
+  },
+  {
+    "name": "plan_empty_steps_and_authority_empties",
+    "input": {
+      "task": "t-empty-2",
+      "authority": {
+        "task_incarnation": 1,
+        "slot_ids": [],
+        "intent_keys": null
+      },
+      "steps": []
+    },
+    "old_view": "{\"authority\":{\"slot_ids\":[],\"intent_keys\":null,\"bead_incarnation\":1},\"steps\":[],\"bead\":\"t-empty-2\"}",
+    "canonical": "{\"authority\":{\"bead_incarnation\":1},\"bead\":\"t-empty-2\",\"steps\":[]}",
+    "sha256": "df1c19765f513b374f27c1ae4771a0642819e5908a04447bf3d87cfd73cab853"
+  },
+  {
+    "name": "non_plan_null_and_empty_members",
+    "input": {
+      "task": "t-empty-3",
+      "null_val": null,
+      "empty_obj": {},
+      "empty_arr": [],
+      "nested": {
+        "a": null,
+        "b": {},
+        "c": []
+      }
+    },
+    "old_view": "{\"null_val\":null,\"empty_obj\":{},\"empty_arr\":[],\"nested\":{\"a\":null,\"b\":{},\"c\":[]},\"bead\":\"t-empty-3\"}",
+    "sha256": "cf2d0b9504e36c196d8b549b8524a27aef23db0f99a8cc33b8f7a9354ec2a79e"
+  },
+  {
+    "name": "plan_args_key_ordering",
+    "input": {
+      "task": "t-order",
+      "steps": [
+        {
+          "op": "opaque",
+          "text": "sort",
+          "args": {
+            "zebra": "1",
+            "alpha": "2",
+            "middle": "3",
+            "B_upper": "4",
+            "a_lower": "5",
+            "0_digit": "6",
+            "task": "map-key-stays"
+          },
+          "pre": {
+            "z_pre": "z",
+            "a_pre": "a"
+          }
+        }
+      ]
+    },
+    "old_view": "{\"steps\":[{\"op\":\"opaque\",\"text\":\"sort\",\"args\":{\"zebra\":\"1\",\"alpha\":\"2\",\"middle\":\"3\",\"B_upper\":\"4\",\"a_lower\":\"5\",\"0_digit\":\"6\",\"task\":\"map-key-stays\"},\"pre\":{\"z_pre\":\"z\",\"a_pre\":\"a\"}}],\"bead\":\"t-order\"}",
+    "canonical": "{\"bead\":\"t-order\",\"steps\":[{\"args\":{\"0_digit\":\"6\",\"B_upper\":\"4\",\"a_lower\":\"5\",\"alpha\":\"2\",\"middle\":\"3\",\"task\":\"map-key-stays\",\"zebra\":\"1\"},\"op\":\"opaque\",\"pre\":{\"a_pre\":\"a\",\"z_pre\":\"z\"},\"text\":\"sort\"}]}",
+    "sha256": "63c4cee53efb8e65ce0366b77d0ec1ce0ccf77d1ebca1fea87dfee0d15a5b9a4"
+  }
+]
