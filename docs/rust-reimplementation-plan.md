@@ -88,28 +88,32 @@ before code is written. No implementation has been dispatched.
 ### Surface
 
 - **~79 registered CLI commands** plus the `task` subcommand family,
-  MCP tools, and `store` subcommands. Help output is the de-facto
-  spec; `cmdhelp_golden_test.go` already pins it, which helps.
+  MCP tools, and `store` subcommands. That inventory is evidence of
+  scope, not a spec to preserve: the Go help output
+  (`cmdhelp_golden_test.go` pins it) describes what the Go CLI does,
+  and the Rust CLI is not designed against it.
 - Config: one TOML file, ~720 lines live, hand-authored (profiles,
   roles, repos, schedules, coordinator rules). Rust must read the
   same file; it does not need to write it in phase 1.
-- Hooks: `quartermaster task prime` is wired into
-  `~/.claude/settings.json` and `~/.codex/hooks.json`. Worker briefs,
-  the QM skills, and Muse's own SSH/CLI route in all shell out to
-  the CLI by name. **The binary name and the core command shapes are
-  load-bearing for things outside this repo.**
-- **Decided by TJ 2026-12-21: command compatibility is NOT a hard
-  requirement.** What replaces it: keep what has dependents, redesign
-  the rest deliberately, list every break. The keep-list - the
-  surfaces with live dependents outside this repo - is: the binary
-  name `quartermaster`; `task prime` (the Claude and Codex hooks
-  above call it verbatim); the task lifecycle verbs Muse's SSH/CLI
-  route and the QM skills/briefs shell out to (`task
-  create/show/list/note/status/claim/close`, `memory get/search`,
-  `catchup`); and the schedule runner's invocation shape. Everything
-  else - the coordinator-era command surface especially - may be
-  redesigned or dropped in the open, with each break named in the
-  phase that makes it.
+- **Decided by TJ 2026-12-21, strengthened the same evening: command
+  compatibility carries no weight at all.** His words: "i dont care
+  about command compatibility - do as you would without burden."
+  The Rust CLI is designed fresh for the Herdr/harness workflow, as
+  if the Go CLI never existed. There is no keep-list.
+- The old CLI does have live call sites - `quartermaster task prime`
+  is wired into `~/.claude/settings.json` and `~/.codex/hooks.json`;
+  worker briefs, the QM skills, Muse's own SSH/CLI route in, and
+  the schedule scripts all shell out to the CLI by name. Those are
+  **call sites to migrate**, not constraints on the design: they are
+  TJ's own configs and tooling, and adapting them to the new surface
+  is work inside the phases that touch them (hooks in phase 4,
+  skills and Muse's route at cutover, schedule scripts in phase 5).
+  If a call site turns out to be cheaper to retire than to migrate,
+  retire it.
+- This freedom covers **commands, not data**. The store, its
+  history, and the digest/compat behaviour that makes existing
+  plans and approvals verify remain hard requirements (see Data and
+  `qm-compat` below). "No burden" was about the command surface.
 - systemd: 24 unit files tracked (ticker, executor, desk-daemon, tap,
   postgres, digest + backup timers), plus launchd equivalents.
 - Herdr integration: pane dispatch over Herdr's socket
@@ -125,7 +129,7 @@ schedules/decisions against the existing schema), task lifecycle CLI
 (create, show, list, note, status, claim, label, close), close
 verification incl. attestation and weak-criteria handling, leases and
 resource locks, dispatch into Herdr panes + worktree management,
-`task prime`, review loop, schedules (the timer-driven runner is
+session priming (today's `task prime`), review loop, schedules (the timer-driven runner is
 already Rust — see "Left over from the timer pass"), catchup/digest/
 report reads, config reading, roles/profiles, circuit breakers,
 quota *readings* (read-only; routing is dropped — see (c)),
@@ -280,15 +284,16 @@ rpc steering) is (c).
 
 ## Target architecture (Rust)
 
-One Cargo workspace, binary still named `quartermaster` (plus `qm`
-alias), command-compatible for group (a):
+One Cargo workspace producing a binary named `quartermaster`
+(plus a `qm` alias) - the product's name, not a compatibility
+concession. The command surface is designed fresh for group (a):
 
 - `qm-store` — Postgres access. **tokio-postgres + deadpool-postgres**
   rather than sqlx: sqlx's compile-time-checked queries need a live
   database (or a prepared offline cache) at build time, which fights
   this repo's build-from-anywhere release flow; runtime-checked
-  queries with the existing golden tests carrying the safety is the
-  honest trade. Owns the migration *check* during the strangler
+  queries with the differential and store-behaviour tests (below)
+  carrying the safety is the honest trade. Owns the migration *check* during the strangler
   period; from cutover it owns migrations outright (TJ's decision -
   the Go chain is frozen, new schema work is authored here, additive
   with respect to the compat view per the data section above). Also
@@ -301,13 +306,15 @@ alias), command-compatible for group (a):
   ports cleanly), verification chain.
 - `qm-herdr` — Herdr socket protocol client (port of
   `internal/protocol` + `herdr.go`), worktree management.
-- `qm-cli` - clap-based CLI. Command compatibility is **not** a hard
-  requirement (TJ's decision): golden tests pin only the keep-list
-  surfaces named in the Surface section (binary name, `task prime`,
-  the lifecycle verbs with dependents, JSON field names those
-  consumers parse - including the compat `bead_id` fields where they
-  still appear). The rest of the surface is redesigned deliberately,
-  and each phase lists the breaks it introduces.
+- `qm-cli` - clap-based CLI, designed fresh for the Herdr/harness
+  workflow (TJ's decision: no command compatibility, no keep-list -
+  see Surface). Command names, groupings, flags and output shapes
+  are whatever the new workflow wants; the Go CLI's shapes are not
+  consulted. Tests for the CLI are behaviour tests written against
+  the new design, not golden matches against Go output. The one
+  place old field names survive is *data*: the compat `bead_id`
+  fields still appear where digests depend on them, because that is
+  the store layer's compat obligation, not the CLI's.
 - `qm-schedule-runner` — already exists (see below); becomes the
   workspace's first crate and the schedules' only driver.
 - Async runtime: **tokio**, because the store and the Herdr socket
@@ -323,24 +330,33 @@ alias), command-compatible for group (a):
 The Go binary stays the production `quartermaster` until a phase
 ships. Each Rust piece lands as a separately-named binary first
 (`quartermaster-rs`), proves itself against the real store, and only
-then takes over a command group via a dispatch shim, so any single
-step can be reversed by flipping the shim back to Go.
+then takes over - by migrating the call sites that use it to the new
+surface, not by impersonating the old one - so any single step can
+be reversed by pointing those call sites back at Go.
 
 | phase | scope | est. agent-days |
 |---|---|---|
-| 0 | Golden-test harness: clone the live store (pg_dump/restore into a scratch DB), record Go-binary behaviour for the core command set (text + JSON + exit codes + store diffs), fixture corpus incl. compatjson digest cases from live execution plans | 3–5 |
-| 1 | `qm-store` + `qm-compat` read path; read-only commands: show, list, catchup, schedule list, context reads, store doctor | 5–8 |
+| 0 | Store/digest test harness: clone the live store (pg_dump/restore into a scratch DB), fixture corpus of compatjson digest cases from live execution plans, and store-behaviour fixtures (fixture state + lifecycle/close operation -> resulting store state, per Go semantics). No CLI golden recording - the command surface is not being preserved | 2–3 |
+| 1 | `qm-store` + `qm-compat` read path; read-only surface designed fresh: show/list/catchup equivalents, schedule list, context reads, store doctor | 5–8 |
 | 2 | Task lifecycle writes: create, note, status, claim, labels, deps, holds, leases — with digest-compat proven against live plans before this phase may write | 5–8 |
 | 3 | Close + verification chain (the `accept*` semantics: verifier backends, weak criteria, attestation, RLS close guard). The hardest phase; nothing else should be scheduled against it | 8–12 |
-| 4 | Dispatch into Herdr + worktrees + `task prime` + focus | 5–8 |
-| 5 | Review loop; schedules fully on the Rust runner + Go `schedule` semantics ported or shimmed | 4–6 |
-| 6 | Cutover: shim flips core commands to Rust by default; Go binary stays installed as fallback for one full schedule cycle + one review cycle | 2–3 |
+| 4 | Dispatch into Herdr + worktrees + session priming (the `task prime` successor, designed fresh) + focus; migrate the Claude/Codex hook call sites to it | 5–8 |
+| 5 | Review loop; schedules fully on the Rust runner + Go `schedule` semantics ported; migrate the schedule scripts' call sites | 4–6 |
+| 6 | Cutover: remaining call sites (QM skills, briefs, Muse's SSH/CLI route) migrate to the Rust surface; Go binary stays installed as fallback for one full schedule cycle + one review cycle | 2–3 |
 
-Core total: **~32-50 agent-days**, plus ~2-3 for sibling messaging
+Core total: **~31-48 agent-days**, plus ~2-3 for sibling messaging
 lite in phase 5, plus **~5 (sized at 4-6) for the board TUI**, which
 TJ decided to keep on 2026-12-21 - a read-mostly terminal UI over
-the phase-1 read path, landing after cutover - **~39-59 all-in for
-everything now in scope.**
+the phase-1 read path, landing after cutover - **~38-56 all-in for
+everything now in scope.** The drop from the previous ~39-59 is
+phase 0: the CLI golden-recording half of it (recording Go text,
+JSON and exit codes across the core command set, ~1-2 agent-days)
+disappears with the keep-list, while the store-clone, digest-fixture
+and store-behaviour half stays, because data compatibility is still
+a hard requirement. The call-site migrations the freedom creates
+(hooks, skills, schedule scripts) are real work, but small, and sit
+inside the existing ranges of the phases that touch them - they do
+not eat the saving.
 The 2026-12-21 decisions removed ~75,000 lines of group (b)
 (pi-rpc ~20,300, desk web UI + tap ~49,000, ticker ~2,500, quota
 routing) from the question entirely: they are (c), not backlog.
@@ -353,16 +369,16 @@ rewrite inherits the overhead it exists to remove.
 
 ## Test strategy
 
-Compatibility - digest compatibility above all, and the keep-list
-surfaces - is the whole risk, so the tests are the product of
-phase 0, not an afterthought:
+Data compatibility - digest compatibility above all - is the whole
+risk, so the tests are the product of phase 0, not an afterthought.
+Command compatibility is not tested for, because it is not a goal:
 
-- **Golden behaviour tests**: for each keep-list command, a fixture
-  store state + argv -> recorded Go stdout/stderr/exit code/store
-  diff. Rust must match byte-for-byte on plain output and
-  field-for-field on JSON (field order pinned where digests depend
-  on it). Non-keep-list commands get behaviour tests for their
-  redesigned shapes, not golden matches.
+- **Store-behaviour tests**: for each lifecycle and close operation,
+  a fixture store state + operation -> resulting store state, per
+  the Go implementation's semantics. What must match is what the
+  operation *does to the store*, never what the old CLI printed
+  while doing it. The new CLI gets ordinary behaviour tests written
+  against its own design.
 - **Digest differential tests**: every live execution plan and
   approval in the real store gets its digest recomputed by
   `qm-compat`; a single mismatch blocks phase 2.
@@ -393,9 +409,12 @@ wrote it.
 **Decided 2026-12-21:** pi-rpc - drop. Ticker - drop (timers + a
 possible reap pass instead). Desk web UI + tap - drop. Quota
 routing - drop (readings stay). Sibling messaging - keep, in the
-store-and-forward form above. **Command compatibility - NOT a hard
-requirement** (keep what has dependents, redesign the rest, list
-every break; see Surface). **Migrations - the Go chain does NOT
+store-and-forward form above. **Command compatibility - no weight
+at all** (TJ, 2026-12-21: "do as you would without burden" - the
+CLI is designed fresh, there is no keep-list, and the old CLI's
+call sites are migrations inside the phases, not constraints; the
+freedom covers commands only, not data - see Surface).
+**Migrations - the Go chain does NOT
 stay the schema's source of truth** (Rust owns the schema from
 cutover; the existing store is read as-is; see Data). **Board TUI -
 keep** (in scope, sized ~5 agent-days; see the estimate).
