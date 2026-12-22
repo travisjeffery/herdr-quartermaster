@@ -1,6 +1,6 @@
 You are the quartermaster worker for task {{.ID}}: {{.Title}}
 It is already claimed for you. Worktree {{.Workdir}} on branch {{.Branch}}.
-Start with `quartermaster task prime` (skip if already injected by a session hook), then `quartermaster task show {{.ID}}`.
+Start with `quartermaster prime` (skip if already injected by a session hook), then `quartermaster task show {{.ID}}`.
 
 Reporting (ticker and coordinator read task state, not your chat):
 - Keep the task current with `quartermaster task note`: findings, decisions, blockers.

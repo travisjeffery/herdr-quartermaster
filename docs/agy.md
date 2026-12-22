@@ -13,7 +13,7 @@ you ask for it. It is the way to run a worker on Google's Gemini models
 | Start | `herdr agent start --kind agy`; herdr detects agy itself, tracks its conversation id (`herdr:antigravity_cli`), and reports working, idle, done and blocked. |
 | Models | agy's own default, unless `[agents.agy] args` passes `--model <name>` (below). `agy models` lists the names your sign-in can run. |
 | Mode | Workers and the coordinator start with `--mode auto` unless `[agents.agy] args` says otherwise (below). |
-| Brief | Typed in with `herdr agent prompt`, as for Claude. A brand-new worktree opens on agy's folder-trust prompt (`↑/↓ Navigate · enter Confirm`); quartermaster queues the brief in the outbox and delivers it once trust is confirmed. agy has no SessionStart hook that loads `quartermaster task prime`; the brief already says to run it first. |
+| Brief | Typed in with `herdr agent prompt`, as for Claude. A brand-new worktree opens on agy's folder-trust prompt (`↑/↓ Navigate · enter Confirm`); quartermaster queues the brief in the outbox and delivers it once trust is confirmed. agy has no SessionStart hook that loads `quartermaster prime`; the brief already says to run it first. |
 | Resume | `quartermaster resume` restarts agy with `--continue` in the task's worktree: its most recent conversation there (same conversation id), as with Claude. A task agy claimed resumes as agy. |
 | Board | `t` starts agy (the board's `a`, `g` and `y` were already taken). The detail pane and Herdr's sidebar show the kind as agy. |
 | Env | Worker actor identity (`QUARTERMASTER_ACTOR=agy`) and store settings are exported in the pane before agy starts, as for every kind, so `quartermaster task` works from the worktree and claims are recorded as agy. |

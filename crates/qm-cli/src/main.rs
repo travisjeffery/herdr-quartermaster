@@ -4,6 +4,7 @@
 //! commands stay on forced read-only sessions ([`Store`]); write commands open
 //! an explicit [`WriteStore`] gated by the strangler-period live-write guard.
 
+mod dispatch;
 mod render;
 
 use std::fs;
@@ -13,24 +14,28 @@ use std::process::ExitCode;
 use std::time::SystemTime;
 
 use clap::{Parser, Subcommand};
+use dispatch::{execute_dispatch, execute_focus, CliError, DispatchRequest, GitWorktreePreparer};
+use qm_herdr::SocketHerdrBackend;
 use qm_store::{
-    check_config, check_live_write_guard, default_config_path, default_schedules_dir,
-    is_valid_task_status, load_config_from_path, parse_attestation_json, parse_duration_seconds,
-    parse_evaluation_json, parse_timestamp_or_duration, validate_writable_status, AttestCloseInput,
-    ClaimTaskInput, ConnectConfig, CreateTaskInput, DomainError, EvaluateCloseInput,
+    build_evaluation_skeleton, check_config, check_live_write_guard, default_config_path,
+    default_schedules_dir, is_valid_task_status, load_config_from_path, parse_attestation_json,
+    parse_duration_seconds, parse_evaluation_json, parse_timestamp_or_duration,
+    resolve_worktree_root, validate_writable_status, AttestCloseInput, ClaimTaskInput,
+    ConnectConfig, CreateTaskInput, DispatchMode, DomainError, EvaluateCloseInput,
     LeaseAcquireInput, LeaseReleaseInput, LeaseRenewInput, OperatorCloseInput, QmConfig,
     SetHoldInput, Store, StoreError, TaskListFilter, UnclaimTaskInput, WeakCriteriaCloseInput,
-    WeakCriteriaInput, WriteStore, DEFAULT_PG_DB, MAX_CLOSE_INPUT_BYTES, QM_CONFIG_ENV,
-    QM_WORKER_TASK_ENV,
+    WeakCriteriaInput, WorkerIdentity, WriteStore, DEFAULT_PG_DB, DEFAULT_PRIME_NOTES_LIMIT,
+    MAX_CLOSE_INPUT_BYTES, QM_CONFIG_ENV, QM_WORKER_TASK_ENV,
 };
 use render::{
-    render_added_note, render_catchup, render_claimed, render_close_result, render_created_task,
-    render_dep_change, render_doctor, render_events, render_hold_clear, render_hold_set,
-    render_hold_show, render_holds, render_import, render_init, render_label_change,
-    render_lease_line, render_lease_result, render_leases, render_schedules, render_status_change,
-    render_task_detail, render_tasks, render_unclaimed, render_verification_state, DepChangeOutput,
-    DoctorConnection, DoctorReport, HoldClearOutput, LabelChangeOutput, TaskClaimOutput,
-    TaskStatusOutput,
+    build_workflow_prime, render_added_note, render_catchup, render_claimed, render_close_result,
+    render_created_task, render_dep_change, render_dispatch_output, render_doctor, render_events,
+    render_focus_output, render_hold_clear, render_hold_set, render_hold_show, render_holds,
+    render_import, render_init, render_label_change, render_lease_line, render_lease_result,
+    render_leases, render_prime, render_schedules, render_status_change, render_task_detail,
+    render_tasks, render_unclaimed, render_verification_state, render_verify_prime,
+    render_workflow_prime, DepChangeOutput, DoctorConnection, DoctorReport, HoldClearOutput,
+    LabelChangeOutput, TaskClaimOutput, TaskStatusOutput,
 };
 use serde::Serialize;
 
@@ -246,6 +251,54 @@ enum Command {
         /// Task identifier
         id: String,
     },
+    /// Render everything a fresh session needs for one task (read-only; succeeds `task prime`)
+    #[command(
+        long_about = "Render a bounded, read-only priming brief for one v1 task (or a short workflow primer when called without a task ID and with QUARTERMASTER_TASK unset).\n\nVerification hand-off flow:\n  1. Run `quartermaster-rs prime <id> --verify` (or `--verify --skeleton > eval.json`) to emit the enumerated criteria, evidence pointers, context digest, and 1:1 evaluation skeleton.\n  2. Fill each criterion's status (`passed`, `failed`, or `blocked`) plus `evidence`/`source` (or `blocked_by`).\n  3. Submit with `quartermaster-rs close <id> --eval eval.json`.\n\nSessions with QUARTERMASTER_TASK set are workers and can never attest a close (`close --attest` is coordinator/operator-only)."
+    )]
+    Prime {
+        /// Task identifier (defaults to $QUARTERMASTER_TASK when omitted)
+        id: Option<String>,
+        /// Maximum number of recent notes to render (bound is noted when truncated)
+        #[arg(long, default_value_t = DEFAULT_PRIME_NOTES_LIMIT)]
+        notes_limit: i64,
+        /// Verification hand-off mode: emit criteria, evidence pointers, context digest, and 1:1 evaluation skeleton for `close --eval`
+        #[arg(long)]
+        verify: bool,
+        /// With --verify, print only the raw evaluation skeleton JSON ready to edit and pass to `close --eval`
+        #[arg(long, requires = "verify")]
+        skeleton: bool,
+    },
+    /// Claim a task, prepare/reuse its git worktree, start a worker pane in Herdr, and record the dispatch
+    Dispatch {
+        /// Task identifier
+        id: String,
+        /// Agent kind (claude, codex, muse, pi, agy, ...; defaults to config worker_agent)
+        #[arg(long = "agent", visible_alias = "kind")]
+        agent: Option<String>,
+        /// Optional model override passed to the agent CLI (no quota routing or fallback chains)
+        #[arg(long)]
+        model: Option<String>,
+        /// Prime the dispatched pane in verification mode (`prime --verify`); worker attestation fence remains armed
+        #[arg(long)]
+        verify: bool,
+        /// Focus the workspace/pane in Herdr when created or already running
+        #[arg(long)]
+        focus: bool,
+        /// Actor claiming the task and recorded on the dispatch event/note (defaults to agent kind, or verifier:<kind> with --verify)
+        #[arg(long)]
+        actor: Option<String>,
+        /// Optional claim lease TTL (1m to 7d, e.g. 2h)
+        #[arg(long)]
+        ttl: Option<String>,
+        /// Maximum number of recent notes included in the dispatched prime brief
+        #[arg(long, default_value_t = DEFAULT_PRIME_NOTES_LIMIT)]
+        notes_limit: i64,
+    },
+    /// Resolve a task to its recorded Herdr dispatch and focus it (with --json, reports without focusing)
+    Focus {
+        /// Task identifier
+        id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -387,7 +440,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(cli: Cli) -> Result<ExitCode, StoreError> {
+async fn run(cli: Cli) -> Result<ExitCode, CliError> {
     let as_json = cli.json;
     match cli.command {
         Command::Init => {
@@ -1139,6 +1192,142 @@ async fn run(cli: Cli) -> Result<ExitCode, StoreError> {
                 print!("{}", render_verification_state(&state));
             }
             Ok(ExitCode::SUCCESS)
+        }
+
+        Command::Prime {
+            id,
+            notes_limit,
+            verify,
+            skeleton,
+        } => {
+            if notes_limit < 0 {
+                return Err(DomainError::InvalidInput(
+                    "--notes-limit must be non-negative".to_string(),
+                )
+                .into());
+            }
+            let worker_task_env = std::env::var(QM_WORKER_TASK_ENV)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+            let target_id = id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| worker_task_env.clone());
+
+            let Some(task_id) = target_id else {
+                if verify || skeleton {
+                    return Err(DomainError::InvalidInput(format!(
+                        "prime --verify requires a task ID (positional argument or {QM_WORKER_TASK_ENV})"
+                    ))
+                    .into());
+                }
+                let worker = WorkerIdentity::from_env_value(None, worker_task_env.as_deref());
+                let out = build_workflow_prime(worker);
+                if as_json {
+                    print_json(&out)?;
+                } else {
+                    print!("{}", render_workflow_prime(&out));
+                }
+                return Ok(ExitCode::SUCCESS);
+            };
+
+            let store = Store::connect_env().await?;
+            let data = store
+                .task_prime_data(&task_id, notes_limit, worker_task_env.as_deref())
+                .await?;
+
+            if skeleton {
+                let sk = build_evaluation_skeleton(&data.criteria);
+                print_json(&sk)?;
+            } else if verify {
+                if as_json {
+                    let vp = data.to_verify_prime();
+                    print_json(&vp)?;
+                } else {
+                    print!("{}", render_verify_prime(&data));
+                }
+            } else if as_json {
+                print_json(&data)?;
+            } else {
+                print!("{}", render_prime(&data));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Command::Dispatch {
+            id,
+            agent,
+            model,
+            verify,
+            focus,
+            actor,
+            ttl,
+            notes_limit,
+        } => {
+            // Enforce the live-write guard before reading config, git, or Herdr.
+            check_live_write_guard(&ConnectConfig::from_env())?;
+            let ttl_seconds = match ttl {
+                Some(raw) => Some(
+                    parse_duration_seconds(&raw)
+                        .map_err(|e| DomainError::InvalidInput(format!("--ttl: {e}")))?,
+                ),
+                None => None,
+            };
+            let cfg = load_optional_config()?;
+            let worktree_root = resolve_worktree_root(&cfg)?;
+            let writer = connect_writer_for_cli().await?;
+            let herdr = SocketHerdrBackend::from_env(cfg.herdr_socket.as_deref());
+            let worktrees = GitWorktreePreparer;
+            let out = execute_dispatch(
+                &writer,
+                &cfg,
+                &worktree_root,
+                &herdr,
+                &worktrees,
+                &DispatchRequest {
+                    task_id: id,
+                    agent_kind: agent,
+                    model,
+                    mode: if verify {
+                        DispatchMode::Verify
+                    } else {
+                        DispatchMode::Work
+                    },
+                    focus,
+                    actor,
+                    ttl_seconds,
+                    notes_limit,
+                },
+            )
+            .await?;
+
+            if as_json {
+                print_json(&out)?;
+            } else {
+                print!("{}", render_dispatch_output(&out));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Command::Focus { id } => {
+            let store = Store::connect_env().await?;
+            let cfg = load_optional_config()?;
+            let herdr = SocketHerdrBackend::from_env(cfg.herdr_socket.as_deref());
+            let out = execute_focus(&store, &herdr, &id, as_json).await?;
+            if as_json {
+                print_json(&out)?;
+                Ok(ExitCode::SUCCESS)
+            } else {
+                print!("{}", render_focus_output(&out));
+                if out.dispatched {
+                    Ok(ExitCode::SUCCESS)
+                } else {
+                    Ok(ExitCode::FAILURE)
+                }
+            }
         }
     }
 }

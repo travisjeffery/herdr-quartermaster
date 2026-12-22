@@ -5,6 +5,13 @@ use serde::{Deserialize, Serialize};
 use crate::error::DomainError;
 use crate::ids::clean_posix_path;
 
+/// Default agent kind when `worker_agent` is unset (or legacy `"auto"`, since
+/// quota routing is dropped in the Rust reimplementation).
+pub const DEFAULT_WORKER_AGENT: &str = "claude";
+
+/// Default base branch when `base_branch` is unset in `config.toml`.
+pub const DEFAULT_BASE_BRANCH: &str = "main";
+
 /// Lenient representation of `~/.config/quartermaster/config.toml` capturing the
 /// sections needed by the Rust CLI while tolerating unknown keys and tables.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -12,11 +19,41 @@ pub struct QmConfig {
     #[serde(default)]
     pub repo: Option<String>,
     #[serde(default)]
+    pub worker_agent: Option<String>,
+    #[serde(default)]
+    pub base_branch: Option<String>,
+    #[serde(default)]
+    pub branch_prefix: Option<String>,
+    #[serde(default)]
+    pub herdr_socket: Option<String>,
+    #[serde(default)]
     pub repos: BTreeMap<String, String>,
     #[serde(default)]
     pub profiles: BTreeMap<String, ProfileEntry>,
     #[serde(default)]
     pub store: Option<StoreSection>,
+    #[serde(default)]
+    pub worktrees: Option<WorktreesSection>,
+    #[serde(default)]
+    pub agents: BTreeMap<String, AgentSection>,
+}
+
+/// `[worktrees]` section of `config.toml`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct WorktreesSection {
+    #[serde(default)]
+    pub directory: Option<String>,
+}
+
+/// `[agents.<kind>]` section of `config.toml`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct AgentSection {
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<String>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 /// Entry inside `[profiles]`. `default` is a bare prose string while named
@@ -111,6 +148,297 @@ impl QmConfig {
         }
         matched
     }
+
+    /// Returns the default agent kind from config, falling back to
+    /// [`DEFAULT_WORKER_AGENT`] when unset or legacy `"auto"`.
+    pub fn default_worker_agent(&self) -> String {
+        match self.worker_agent.as_deref().map(str::trim) {
+            Some(kind) if !kind.is_empty() && !kind.eq_ignore_ascii_case("auto") => {
+                kind.to_ascii_lowercase()
+            }
+            _ => DEFAULT_WORKER_AGENT.to_string(),
+        }
+    }
+
+    /// Returns the configured base branch or [`DEFAULT_BASE_BRANCH`].
+    pub fn base_branch(&self) -> &str {
+        self.base_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_BASE_BRANCH)
+    }
+
+    /// Returns the configured branch prefix (empty string when unset).
+    pub fn branch_prefix(&self) -> &str {
+        self.branch_prefix.as_deref().map(str::trim).unwrap_or("")
+    }
+
+    /// Builds agent launch arguments from `[agents.<kind>].args`, applying an
+    /// explicit `model_override` (or `[agents.<kind>].model` if configured and
+    /// no override was passed). No quota routing or fallback chains apply.
+    pub fn agent_args(&self, kind: &str, model_override: Option<&str>) -> Vec<String> {
+        let section = self.agents.get(kind);
+        let mut args = section.map(|s| s.args.clone()).unwrap_or_default();
+        if let Some(model) = model_override.map(str::trim).filter(|s| !s.is_empty()) {
+            args = set_model_arg(kind, args, model);
+        } else if let Some(model) = section
+            .and_then(|s| s.model.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !has_model_arg(kind, &args) {
+                args = set_model_arg(kind, args, model);
+            }
+        }
+        args
+    }
+
+    /// Parses `KEY=VALUE` entries from `[agents.<kind>].env` into a deterministic map.
+    pub fn agent_env(&self, kind: &str) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        let Some(section) = self.agents.get(kind) else {
+            return out;
+        };
+        for entry in &section.env {
+            if let Some((k, v)) = entry.split_once('=') {
+                let key = k.trim();
+                if !key.is_empty() {
+                    out.insert(key.to_string(), v.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    /// Resolves a task's repository key to `(repo_label, raw_configured_path)`.
+    ///
+    /// When `repo_key` is `Some`, it must exist in `[repos]`. When `repo_key` is
+    /// `None`, falls back to the top-level `repo` path.
+    pub fn resolve_repo_raw(
+        &self,
+        repo_key: Option<&str>,
+    ) -> Result<(String, String), DomainError> {
+        if let Some(key) = repo_key.map(str::trim).filter(|s| !s.is_empty()) {
+            let Some(path) = self.repos.get(key) else {
+                return Err(DomainError::InvalidInput(format!(
+                    "repository {key:?} is not configured under [repos]"
+                )));
+            };
+            let trimmed = path.trim();
+            if trimmed.is_empty() {
+                return Err(DomainError::InvalidInput(format!(
+                    "configured [repos].{key} path is empty"
+                )));
+            }
+            return Ok((key.to_string(), trimmed.to_string()));
+        }
+
+        if let Some(primary) = self
+            .repo
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let label = self.default_repo_key().unwrap_or_else(|| {
+                let clean = clean_posix_path(primary);
+                clean
+                    .rsplit('/')
+                    .find(|seg| !seg.is_empty())
+                    .unwrap_or("default")
+                    .to_string()
+            });
+            return Ok((label, primary.to_string()));
+        }
+
+        Err(DomainError::InvalidInput(
+            "task has no repo set and config has no default `repo` path".to_string(),
+        ))
+    }
+}
+
+/// Validates an explicit agent kind name (rejects empty values, invalid syntax,
+/// and legacy `"auto"` quota routing).
+pub fn validate_agent_kind(raw: &str) -> Result<String, DomainError> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Err(DomainError::InvalidInput(
+            "agent kind must be non-empty".to_string(),
+        ));
+    }
+    if trimmed == "auto" {
+        return Err(DomainError::InvalidInput(
+            "agent kind \"auto\" is not supported (quota routing is dropped); pass an explicit kind such as claude, codex, muse, pi, or agy"
+                .to_string(),
+        ));
+    }
+    let bytes = trimmed.as_bytes();
+    if !bytes[0].is_ascii_lowercase()
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+    {
+        return Err(DomainError::InvalidInput(format!(
+            "invalid agent kind {raw:?} (expected lowercase ASCII identifier)"
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn model_flag_names(kind: &str) -> &'static [&'static str] {
+    if kind == "codex" {
+        &["--model", "-m"]
+    } else {
+        &["--model"]
+    }
+}
+
+fn has_model_arg(kind: &str, args: &[String]) -> bool {
+    let flags = model_flag_names(kind);
+    args.iter().any(|tok| {
+        flags
+            .iter()
+            .any(|f| tok == f || tok.starts_with(&format!("{f}=")))
+    })
+}
+
+/// Replaces any existing `--model` (or `-m` for codex) flag in `args` with
+/// `["--model", model]`, or appends it if none was present.
+pub fn set_model_arg(kind: &str, args: Vec<String>, model: &str) -> Vec<String> {
+    let flags = model_flag_names(kind);
+    let mut out = Vec::with_capacity(args.len() + 2);
+    let mut inserted = false;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        let exact = flags.iter().any(|f| tok == f);
+        let with_eq = flags.iter().any(|f| tok.starts_with(&format!("{f}=")));
+        if !exact && !with_eq {
+            out.push(tok.clone());
+            i += 1;
+            continue;
+        }
+        if exact && i + 1 < args.len() {
+            i += 2;
+        } else {
+            i += 1;
+        }
+        if !inserted {
+            out.push("--model".to_string());
+            out.push(model.to_string());
+            inserted = true;
+        }
+    }
+    if !inserted {
+        out.push("--model".to_string());
+        out.push(model.to_string());
+    }
+    out
+}
+
+/// Maps a task ID onto Herdr's agent-name alphabet (`[a-z][a-z0-9_-]{0,31}`).
+pub fn agent_name_for_task(task_id: &str) -> String {
+    let mut out = String::with_capacity(task_id.len());
+    for ch in task_id.trim().chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() || matches!(lower, '_' | '-') {
+            out.push(lower);
+        } else {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    let mut name = if trimmed.is_empty() {
+        "task".to_string()
+    } else if !trimmed.as_bytes()[0].is_ascii_lowercase() {
+        format!("t-{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    if name.len() > 32 {
+        name.truncate(32);
+        while name.ends_with('-') && name.len() > 1 {
+            name.pop();
+        }
+    }
+    name
+}
+
+/// Collapses any run of non-alphanumeric characters to `-` in lowercase.
+pub fn sanitize_slug(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+/// Maps a branch name onto Herdr's worktree directory slug convention.
+pub fn sanitize_worktree_branch(branch: &str) -> String {
+    let slug = sanitize_slug(branch);
+    if slug.is_empty() {
+        "worktree".to_string()
+    } else {
+        slug
+    }
+}
+
+/// Computes the deterministic git branch name for a task (`<prefix><agent_name>-<slug>`).
+pub fn branch_for_task(prefix: &str, task_id: &str, title: &str) -> String {
+    let mut slug = sanitize_slug(title);
+    if slug.len() > 28 {
+        slug.truncate(28);
+        if let Some(pos) = slug.rfind('-') {
+            if pos > 0 {
+                slug.truncate(pos);
+            }
+        }
+    }
+    let stem = format!("{}{}", prefix.trim(), agent_name_for_task(task_id));
+    if slug.is_empty() {
+        stem
+    } else {
+        format!("{stem}-{slug}")
+    }
+}
+
+/// Reports whether `head` is a branch created for `task_id` (without colliding
+/// with a sub-task whose stem adds a numeric segment, e.g. `backend-x-7`).
+pub fn is_branch_for_task(prefix: &str, task_id: &str, title: &str, head: &str) -> bool {
+    let stem = format!("{}{}", prefix.trim(), agent_name_for_task(task_id));
+    if head == stem || head == branch_for_task(prefix, task_id, title) {
+        return true;
+    }
+    let Some(rest) = head.strip_prefix(&format!("{stem}-")) else {
+        return false;
+    };
+    let first_seg = rest.split('-').next().unwrap_or("");
+    first_seg.parse::<u64>().is_err()
+}
+
+/// Truncates a task title to a clean word-bounded tab label.
+pub fn short_title(title: &str, max_len: usize) -> String {
+    let collapsed = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_len {
+        return collapsed;
+    }
+    let mut clipped: String = collapsed.chars().take(max_len).collect();
+    if let Some(pos) = clipped.rfind(' ') {
+        if pos > 0 {
+            clipped.truncate(pos);
+        }
+    }
+    clipped
 }
 
 #[cfg(test)]
@@ -122,11 +450,22 @@ mod tests {
         let cfg = QmConfig::parse_str(
             r#"
 repo = "/workspace/app/"
+worker_agent = "codex"
+base_branch = "develop"
+branch_prefix = "tj/"
+herdr_socket = "/tmp/herdr.sock"
 unknown_top_level = 123
 
 [repos]
 app = "/workspace/app"
 infra = "/workspace/infra"
+
+[worktrees]
+directory = "/data/worktrees"
+
+[agents.codex]
+args = ["--model", "gpt-6-astra", "--sandbox", "danger-full-access"]
+env = ["FOO=bar", "BAZ=1=2"]
 
 [profiles]
 default = "Be careful."
@@ -146,5 +485,62 @@ port = 5432
         assert_eq!(cfg.default_repo_key().as_deref(), Some("app"));
         assert_eq!(cfg.repo_keys(), vec!["app", "infra"]);
         assert_eq!(cfg.named_profile_groups(), vec!["work"]);
+        assert_eq!(cfg.default_worker_agent(), "codex");
+        assert_eq!(cfg.base_branch(), "develop");
+        assert_eq!(cfg.branch_prefix(), "tj/");
+        assert_eq!(cfg.herdr_socket.as_deref(), Some("/tmp/herdr.sock"));
+        assert_eq!(
+            cfg.worktrees.as_ref().and_then(|w| w.directory.as_deref()),
+            Some("/data/worktrees")
+        );
+        assert_eq!(
+            cfg.agent_args("codex", None),
+            vec!["--model", "gpt-6-astra", "--sandbox", "danger-full-access"]
+        );
+        assert_eq!(
+            cfg.agent_args("codex", Some("custom-model")),
+            vec!["--model", "custom-model", "--sandbox", "danger-full-access"]
+        );
+        let env = cfg.agent_env("codex");
+        assert_eq!(env.get("FOO").map(String::as_str), Some("bar"));
+        assert_eq!(env.get("BAZ").map(String::as_str), Some("1=2"));
+        assert_eq!(
+            cfg.resolve_repo_raw(Some("infra")).unwrap(),
+            ("infra".to_string(), "/workspace/infra".to_string())
+        );
+        assert_eq!(
+            cfg.resolve_repo_raw(None).unwrap(),
+            ("app".to_string(), "/workspace/app/".to_string())
+        );
+        assert!(cfg.resolve_repo_raw(Some("missing")).is_err());
+    }
+
+    #[test]
+    fn agent_name_branch_and_kind_validation() {
+        assert_eq!(agent_name_for_task("backend-abc.1"), "backend-abc-1");
+        assert_eq!(agent_name_for_task("t-0a1b2c"), "t-0a1b2c");
+        assert_eq!(
+            branch_for_task("tj/", "t-0a1b2c", "Add dispatch + prime support!"),
+            "tj/t-0a1b2c-add-dispatch-prime-support"
+        );
+        assert_eq!(
+            sanitize_worktree_branch("tj/t-0a1b2c-add-dispatch"),
+            "tj-t-0a1b2c-add-dispatch"
+        );
+        assert!(is_branch_for_task(
+            "tj/",
+            "backend-x",
+            "Title",
+            "tj/backend-x-title"
+        ));
+        assert!(!is_branch_for_task(
+            "tj/",
+            "backend-x",
+            "Title",
+            "tj/backend-x-7-child"
+        ));
+        assert_eq!(validate_agent_kind("Claude").unwrap(), "claude");
+        assert!(validate_agent_kind("auto").is_err());
+        assert!(validate_agent_kind("").is_err());
     }
 }

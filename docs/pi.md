@@ -14,7 +14,7 @@ router below needs pi 1.6 (virtual models).
 | Start | `herdr agent start --kind pi`; herdr's own pi extension reports working, idle and blocked. |
 | Models | Workers `quartermaster/worker-auto`, coordinator `quartermaster/coordinator-auto`: quartermaster's pi virtual models, preferring `antigravity/gemini-4-neon:xhigh` (Neon at `xhigh` thinking) first and failing over through `anthropic/claude-opus-5-5` / `anthropic/claude-fable-5-2` and `openai-codex/gpt-6.2-astra` on low provider quota or failover errors (below). `[agents.pi] args` and `coordinator_args` replace them; a physical `--model` opts out of routing. |
 | Model check | Before starting pi, quartermaster runs `pi --list-models <id>` (with the extensions the start will load, quartermaster's included, so the virtual models list) and refuses with the fix if the model isn't listed. When its provider lists other models, the provider is signed in, so the error says the id is not listed and names the provider's models (and the `:thinking` form when the id is a listed one with a level fused on by a hyphen, such as `-xhigh`); when the provider lists nothing, `pi auth check --provider <p>` tells a missing sign-in from a model pi doesn't know. For a virtual model, at least one physical model in its ordered chain must be listed by pi; if none is usable, dispatch fails closed with actionable per-model errors before creating a worktree or claiming the task. Neither command prints a credential. |
-| Brief | Typed in with `herdr agent prompt`, as for Claude. pi has no SessionStart hook; the brief already says to run `quartermaster task prime` first. |
+| Brief | Typed in with `herdr agent prompt`, as for Claude. pi has no SessionStart hook; the brief already says to run `quartermaster prime` first. |
 | Prompts after the brief | Workers use their control socket (below), with the existing pane fallback. **Coordinator ticker notifications** use a separate authenticated, durable inbox channel, never terminal paste, even when the socket is absent. |
 | Ask-gates | A guarded command on `[agents.pi] ask` waits for `quartermaster answer` instead of blocking (below). The list starts empty. |
 | Sessions | A worker runs `pi --session-id <task>`, so its session file is `~/.pi/agent/sessions/--<worktree>--/<time>_<task>.jsonl`. Dispatch and resume open that session by id. |
@@ -373,7 +373,7 @@ passed with `-e`):
   thread shows as waiting on you; answer it in the pane. The delegated
   background coordinator runs headless: its supervisor declines every dialog
   at once and puts it to the operator as a desk decision, as above.
-- **Compaction.** For a task worker, `quartermaster task prime` goes back into context after
+- **Compaction.** For a task worker, `quartermaster prime` goes back into context after
   a compaction, like a PreCompact hook — except when
   `QUARTERMASTER_ROLE=autoresearch`, which skips task-prime re-injection so
   `pi-autoresearch`'s deterministic compaction stays compact, and for the desk

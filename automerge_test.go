@@ -165,8 +165,8 @@ func TestUnsafeNativeAutoMergePolicyBAndInboxClear(t *testing.T) {
 
 func TestBriefStartsWithTaskPrime(t *testing.T) {
 	s := brief(defaultConfig(), task(StatusInProgress), "tj/x", "/w/x", "", "")
-	prime, show := strings.Index(s, "`quartermaster task prime`"), strings.Index(s, "`quartermaster task show ")
+	prime, show := strings.Index(s, "`quartermaster prime`"), strings.Index(s, "`quartermaster task show ")
 	if prime < 0 || show < 0 || prime > show {
-		t.Fatalf("the brief should ask for quartermaster task prime before quartermaster task show:\n%s", s)
+		t.Fatalf("the brief should ask for quartermaster prime before quartermaster task show:\n%s", s)
 	}
 }

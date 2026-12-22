@@ -13,6 +13,7 @@ use serde_json::Value;
 use tokio_postgres::{Config as PgConfig, IsolationLevel, NoTls, Row};
 
 use crate::close::load_task_detail_verification_tx;
+use crate::dispatch::{load_active_dispatches_tx, load_latest_dispatch_tx};
 use crate::error::StoreError;
 use crate::migrate::{read_schema_status_from_client, validate_schema_status};
 use crate::schedules::{discover_configured_schedules, merge_schedules};
@@ -473,6 +474,7 @@ impl Store {
                 source,
             })?;
         let recently_closed: Vec<TaskSummary> = closed_rows.iter().map(scan_task_summary).collect();
+        let active_dispatches = load_active_dispatches_tx(&tx).await?;
 
         tx.commit().await.map_err(|source| StoreError::Query {
             context: "commit read-only transaction",
@@ -487,6 +489,7 @@ impl Store {
             needs_you,
             other_open_decisions_count: other_open_decisions.len(),
             other_open_decisions,
+            active_dispatches,
             recently_closed,
         })
     }
@@ -842,6 +845,8 @@ pub(crate) async fn fetch_task_detail(
     )
     .await?;
 
+    let latest_dispatch = load_latest_dispatch_tx(&tx, &task_id).await?;
+
     tx.commit().await.map_err(|source| StoreError::Query {
         context: "commit read-only transaction",
         source,
@@ -881,6 +886,7 @@ pub(crate) async fn fetch_task_detail(
         closed_at: closed_at.map(format_system_time_rfc3339),
         latest_evaluation,
         pending_attestation,
+        latest_dispatch,
         created_at: format_system_time_rfc3339(created_at),
         updated_at: format_system_time_rfc3339(updated_at),
         labels,

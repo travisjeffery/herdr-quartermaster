@@ -1,0 +1,422 @@
+use std::cmp::Ordering;
+use std::time::SystemTime;
+
+use serde::{Deserialize, Serialize};
+
+use crate::close::{
+    build_evaluation_skeleton, validate_attest_caller_context, CriteriaSet, EvaluationSkeleton,
+    EvidencePointers, PendingAttestation, TaskEvaluationEntry, QM_WORKER_TASK_ENV,
+};
+use crate::models::{CloseVerdict, TaskClaim, TaskHold, TaskNote, DEP_BLOCKS};
+
+/// Canonical `qm.events` kind recorded whenever a task is dispatched into Herdr.
+pub const EVENT_TASK_DISPATCHED: &str = "task.dispatched";
+
+/// Prefix used on system-generated dispatch notes (`qm.task_notes`).
+pub const DISPATCH_NOTE_PREFIX: &str = "DISPATCH:";
+
+/// Default bound on recent notes rendered by `prime`.
+pub const DEFAULT_PRIME_NOTES_LIMIT: i64 = 20;
+
+/// Default bound on child tasks rendered by `prime`.
+pub const DEFAULT_PRIME_CHILDREN_LIMIT: i64 = 50;
+
+/// Whether a dispatch started a normal implementation session or a verification session.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchMode {
+    #[default]
+    Work,
+    Verify,
+}
+
+impl DispatchMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Work => "work",
+            Self::Verify => "verify",
+        }
+    }
+}
+
+/// Durable record of a Herdr dispatch stored in `qm.events` (`task.dispatched`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DispatchRecord {
+    pub task_id: String,
+    pub event_id: String,
+    pub dispatched_at: String,
+    pub actor: String,
+    pub agent_name: String,
+    pub agent_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub mode: DispatchMode,
+    pub workspace_id: String,
+    pub pane_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_id: Option<String>,
+    pub worktree_path: String,
+    pub branch: String,
+    pub claim_fencing: i64,
+}
+
+/// Store input for recording a completed Herdr dispatch on a task.
+#[derive(Debug, Clone)]
+pub struct RecordDispatchInput {
+    pub task_id: String,
+    pub actor: String,
+    pub agent_name: String,
+    pub agent_kind: String,
+    pub model: Option<String>,
+    pub mode: DispatchMode,
+    pub workspace_id: String,
+    pub pane_id: String,
+    pub tab_id: Option<String>,
+    pub worktree_path: String,
+    pub branch: String,
+    pub claim_fencing: i64,
+    pub now: Option<SystemTime>,
+}
+
+/// Non-closed dispatched task surfaced in `catchup`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActiveDispatch {
+    pub task_id: String,
+    pub title: String,
+    pub status: String,
+    pub priority: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    pub claimed_by: String,
+    pub dispatch: DispatchRecord,
+}
+
+/// Compact summary of a task's parent or child surfaced in `prime`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskRelationSummary {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub priority: i32,
+}
+
+/// Dependency edge surfaced in `prime`, ordered with blockers first.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrimeDependency {
+    pub id: i64,
+    pub depends_on: String,
+    pub is_external: bool,
+    pub dep_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depends_on_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depends_on_title: Option<String>,
+    pub unresolved_blocker: bool,
+    pub created_at: String,
+}
+
+/// Worker identity and Phase 3 attestation fence status surfaced in `prime`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkerIdentity {
+    pub worker_context: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_task: Option<String>,
+    pub can_attest: bool,
+    pub fence_notice: String,
+}
+
+impl WorkerIdentity {
+    /// Builds worker identity and attestation fence status from the caller's
+    /// `QUARTERMASTER_TASK` value, matching [`validate_attest_caller_context`].
+    pub fn from_env_value(task_id: Option<&str>, worker_task_env: Option<&str>) -> Self {
+        let worker_task = worker_task_env
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let check_task = task_id.unwrap_or("");
+        let can_attest = validate_attest_caller_context(check_task, worker_task.as_deref()).is_ok();
+        match worker_task {
+            Some(ref wt) => Self {
+                worker_context: true,
+                worker_task: Some(wt.clone()),
+                can_attest,
+                fence_notice: format!(
+                    "Worker session ({QM_WORKER_TASK_ENV}={wt}): cannot attest any task close (`close --attest` is refused); attestation is coordinator/operator-only."
+                ),
+            },
+            None => Self {
+                worker_context: false,
+                worker_task: None,
+                can_attest,
+                fence_notice: format!(
+                    "Non-worker session ({QM_WORKER_TASK_ENV} unset). Dispatched worker sessions carry {QM_WORKER_TASK_ENV}=<id> and can never attest a close; attestation is coordinator/operator-only."
+                ),
+            },
+        }
+    }
+}
+
+/// Complete read-only session priming snapshot for one v1 task.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrimeData {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub priority: i32,
+    pub issue_type: String,
+    pub task_kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    pub description: String,
+    pub design: String,
+    pub labels: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hold: Option<TaskHold>,
+    pub hold_active: bool,
+    pub claim: TaskClaim,
+    pub claim_expired: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<TaskRelationSummary>,
+    pub children: Vec<TaskRelationSummary>,
+    pub total_children: i64,
+    pub children_truncated: bool,
+    pub dependencies: Vec<PrimeDependency>,
+    pub criteria: CriteriaSet,
+    pub criteria_digest: String,
+    pub evidence_pointers: EvidencePointers,
+    pub context_digest: String,
+    pub notes: Vec<TaskNote>,
+    pub total_notes: i64,
+    pub notes_limit: i64,
+    pub notes_truncated: bool,
+    pub notes_omitted: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_dispatch: Option<DispatchRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub close_verdict: Option<CloseVerdict>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_evaluation: Option<TaskEvaluationEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_attestation: Option<PendingAttestation>,
+    pub worker: WorkerIdentity,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl PrimeData {
+    /// Projects this prime snapshot into the verification hand-off shape
+    /// (`prime --verify`) containing the 1:1 [`EvaluationSkeleton`] for
+    /// `close --eval`.
+    pub fn to_verify_prime(&self) -> VerifyPrimeData {
+        VerifyPrimeData {
+            task_id: self.id.clone(),
+            title: self.title.clone(),
+            description: self.description.clone(),
+            status: self.status.clone(),
+            repo: self.repo.clone(),
+            criteria: self.criteria.clone(),
+            criteria_digest: self.criteria_digest.clone(),
+            evidence_pointers: self.evidence_pointers.clone(),
+            context_digest: self.context_digest.clone(),
+            latest_evaluation: self.latest_evaluation.clone(),
+            pending_attestation: self.pending_attestation.clone(),
+            worker: self.worker.clone(),
+            evaluation_skeleton: build_evaluation_skeleton(&self.criteria),
+        }
+    }
+}
+
+/// Machine-readable verification hand-off document emitted by `prime --verify`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VerifyPrimeData {
+    pub task_id: String,
+    pub title: String,
+    pub description: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    pub criteria: CriteriaSet,
+    pub criteria_digest: String,
+    pub evidence_pointers: EvidencePointers,
+    pub context_digest: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_evaluation: Option<TaskEvaluationEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_attestation: Option<PendingAttestation>,
+    pub worker: WorkerIdentity,
+    pub evaluation_skeleton: EvaluationSkeleton,
+}
+
+/// Sorts dependencies with blockers first:
+/// 1. Unresolved `blocks` dependencies
+/// 2. Resolved/external `blocks` dependencies
+/// 3. Other dependency types (`related`, `discovered-from`)
+///
+/// Ties break deterministically by `depends_on` then `id`.
+pub fn sort_prime_dependencies(deps: &mut [PrimeDependency]) {
+    deps.sort_by(|a, b| {
+        dep_sort_rank(a)
+            .cmp(&dep_sort_rank(b))
+            .then_with(|| a.depends_on.cmp(&b.depends_on))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
+fn dep_sort_rank(dep: &PrimeDependency) -> u8 {
+    if dep.dep_type == DEP_BLOCKS {
+        if dep.unresolved_blocker {
+            0
+        } else {
+            1
+        }
+    } else {
+        2
+    }
+}
+
+/// Formats the `DISPATCH:` note written to `qm.task_notes` when a task is
+/// dispatched into Herdr. Intentionally omits PR/run URLs and `RAN:` prefixes
+/// so recording a dispatch never alters `evaluation_context_digest`.
+pub fn format_dispatch_note(input: &RecordDispatchInput) -> String {
+    let model_part = input
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|m| format!(" model={m}"))
+        .unwrap_or_default();
+    let tab_part = input
+        .tab_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|t| format!(" tab={t}"))
+        .unwrap_or_default();
+    format!(
+        "{DISPATCH_NOTE_PREFIX} started {} ({}){} as {} workspace={} pane={}{} worktree={} branch={} fencing={}",
+        one_line(&input.agent_kind),
+        input.mode.as_str(),
+        model_part,
+        one_line(&input.agent_name),
+        one_line(&input.workspace_id),
+        one_line(&input.pane_id),
+        tab_part,
+        one_line(&input.worktree_path),
+        one_line(&input.branch),
+        input.claim_fencing
+    )
+}
+
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[allow(dead_code)]
+fn _cmp_assert(_: Ordering) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::close::extract_evidence_pointers;
+    use crate::models::{DEP_DISCOVERED_FROM, DEP_RELATED};
+
+    #[test]
+    fn sorts_dependencies_with_unresolved_blockers_first() {
+        let mut deps = vec![
+            PrimeDependency {
+                id: 1,
+                depends_on: "t-rel001".to_string(),
+                is_external: false,
+                dep_type: DEP_RELATED.to_string(),
+                depends_on_status: Some("open".to_string()),
+                depends_on_title: None,
+                unresolved_blocker: false,
+                created_at: "2026-12-22T00:00:00Z".to_string(),
+            },
+            PrimeDependency {
+                id: 2,
+                depends_on: "t-blk002".to_string(),
+                is_external: false,
+                dep_type: DEP_BLOCKS.to_string(),
+                depends_on_status: Some("closed".to_string()),
+                depends_on_title: None,
+                unresolved_blocker: false,
+                created_at: "2026-12-22T00:00:00Z".to_string(),
+            },
+            PrimeDependency {
+                id: 3,
+                depends_on: "t-blk001".to_string(),
+                is_external: false,
+                dep_type: DEP_BLOCKS.to_string(),
+                depends_on_status: Some("in_progress".to_string()),
+                depends_on_title: None,
+                unresolved_blocker: true,
+                created_at: "2026-12-22T00:00:00Z".to_string(),
+            },
+            PrimeDependency {
+                id: 4,
+                depends_on: "t-disc01".to_string(),
+                is_external: false,
+                dep_type: DEP_DISCOVERED_FROM.to_string(),
+                depends_on_status: Some("open".to_string()),
+                depends_on_title: None,
+                unresolved_blocker: false,
+                created_at: "2026-12-22T00:00:00Z".to_string(),
+            },
+        ];
+
+        sort_prime_dependencies(&mut deps);
+        let ids: Vec<&str> = deps.iter().map(|d| d.depends_on.as_str()).collect();
+        assert_eq!(ids, vec!["t-blk001", "t-blk002", "t-disc01", "t-rel001"]);
+    }
+
+    #[test]
+    fn worker_identity_surfaces_fence_when_quartermaster_task_set() {
+        let worker = WorkerIdentity::from_env_value(Some("t-abc123"), Some("t-abc123"));
+        assert!(worker.worker_context);
+        assert!(!worker.can_attest);
+        assert_eq!(worker.worker_task.as_deref(), Some("t-abc123"));
+        assert!(worker.fence_notice.contains("cannot attest"));
+
+        let human = WorkerIdentity::from_env_value(Some("t-abc123"), None);
+        assert!(!human.worker_context);
+        assert!(human.can_attest);
+        assert!(human.worker_task.is_none());
+        assert!(human.fence_notice.contains("coordinator/operator-only"));
+    }
+
+    #[test]
+    fn dispatch_note_does_not_introduce_evidence_pointers() {
+        let note_body = format_dispatch_note(&RecordDispatchInput {
+            task_id: "t-abc123".to_string(),
+            actor: "claude".to_string(),
+            agent_name: "t-abc123".to_string(),
+            agent_kind: "claude".to_string(),
+            model: Some("claude-opus-5-5".to_string()),
+            mode: DispatchMode::Verify,
+            workspace_id: "w1".to_string(),
+            pane_id: "w1:p1".to_string(),
+            tab_id: Some("w1:t1".to_string()),
+            worktree_path: "/data/worktrees/herdr-quartermaster/t-abc123".to_string(),
+            branch: "tj/t-abc123-verify".to_string(),
+            claim_fencing: 2,
+            now: None,
+        });
+        assert!(note_body.starts_with(DISPATCH_NOTE_PREFIX));
+        assert!(note_body.contains("workspace=w1"));
+        assert!(note_body.contains("pane=w1:p1"));
+        assert!(note_body.contains("worktree=/data/worktrees/herdr-quartermaster/t-abc123"));
+
+        let ptrs = extract_evidence_pointers(&[TaskNote {
+            id: 1,
+            seq: 1,
+            actor: "claude".to_string(),
+            body: note_body,
+            created_at: "2026-12-22T00:00:00Z".to_string(),
+        }]);
+        assert!(ptrs.pr_urls.is_empty());
+        assert!(ptrs.run_urls.is_empty());
+        assert!(ptrs.ran_lines.is_empty());
+    }
+}

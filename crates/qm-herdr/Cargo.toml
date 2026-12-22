@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-tokio.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "time"] }
 serde.workspace = true
 serde_json.workspace = true
+qm-core = { path = "../qm-core" }

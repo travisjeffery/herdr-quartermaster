@@ -618,6 +618,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "qm-core",
+ "qm-herdr",
  "qm-store",
  "serde",
  "serde_json",
@@ -652,6 +653,7 @@ dependencies = [
 name = "qm-herdr"
 version = "0.1.0"
 dependencies = [
+ "qm-core",
  "serde",
  "serde_json",
  "tokio",

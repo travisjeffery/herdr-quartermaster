@@ -1,12 +1,17 @@
 use std::fmt::Write as _;
 
 use qm_store::{
-    CatchupData, CloseOutcome, CloseResult, ConfigCheck, CriterionStatus, EvaluationOutcome, Event,
-    ImportReport, Lease, LeaseResult, ScheduleEntry, SchemaStatus, TableCounts, TaskDetail,
-    TaskHold, TaskNote, TaskSummary, TaskVerificationState, LEASE_STATE_HELD,
+    build_evaluation_skeleton, CatchupData, CloseOutcome, CloseResult, ConfigCheck,
+    CriterionStatus, DispatchMode, EvaluationOutcome, Event, ImportReport, Lease, LeaseResult,
+    PrimeData, ScheduleEntry, SchemaStatus, TableCounts, TaskDetail, TaskHold, TaskNote,
+    TaskSummary, TaskVerificationState, WorkerIdentity, LEASE_STATE_HELD, QM_WORKER_TASK_ENV,
     VERDICT_KIND_ATTESTED,
 };
 use serde::Serialize;
+
+use crate::dispatch::{DispatchOutput, FocusOutput};
+
+const MAX_PRIME_NOTE_CHARS: usize = 2000;
 
 #[derive(Debug, Serialize)]
 pub struct DoctorConnection {
@@ -206,6 +211,24 @@ pub fn render_task_detail(task: &TaskDetail) -> String {
         }
         let _ = writeln!(out, "Hold:     {hold_line}");
     }
+    if let Some(disp) = &task.latest_dispatch {
+        let model_part = disp
+            .model
+            .as_deref()
+            .map(|m| format!(" model={m}"))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "Dispatch: {} ({}){}  workspace={}  pane={}  worktree={}  branch={}",
+            disp.agent_kind,
+            disp.mode.as_str(),
+            model_part,
+            disp.workspace_id,
+            disp.pane_id,
+            disp.worktree_path,
+            non_empty_or(&disp.branch, "-")
+        );
+    }
     let _ = writeln!(out, "Created:  {}", task.created_at);
     let _ = writeln!(out, "Updated:  {}", task.updated_at);
     if let Some(closed_at) = &task.closed_at {
@@ -392,6 +415,35 @@ pub fn render_catchup(data: &CatchupData) -> String {
                 task,
                 status,
                 truncate(&single_line(&dec.question), 100)
+            );
+        }
+    }
+
+    if !data.active_dispatches.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nActive dispatches ({}):",
+            data.active_dispatches.len()
+        );
+        let id_w = data
+            .active_dispatches
+            .iter()
+            .map(|d| d.task_id.len())
+            .max()
+            .unwrap_or(2);
+        for item in &data.active_dispatches {
+            let d = &item.dispatch;
+            let _ = writeln!(
+                out,
+                "  {:<id_w$}  {:<11}  {}({})  ws={}  pane={}  wt={}  {}",
+                item.task_id,
+                item.status,
+                d.agent_kind,
+                d.mode.as_str(),
+                d.workspace_id,
+                d.pane_id,
+                d.worktree_path,
+                single_line(&item.title)
             );
         }
     }
@@ -1201,5 +1253,585 @@ fn truncate(s: &str, max_chars: usize) -> String {
         format!("{prefix}…")
     } else {
         prefix
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkflowPrimeOutput {
+    pub task_id: Option<String>,
+    pub worker: WorkerIdentity,
+    pub workflow: Vec<String>,
+}
+
+pub fn build_workflow_prime(worker: WorkerIdentity) -> WorkflowPrimeOutput {
+    WorkflowPrimeOutput {
+        task_id: None,
+        worker,
+        workflow: vec![
+            "Inspect tasks: `quartermaster-rs tasks`, `quartermaster-rs task <id>`, `quartermaster-rs prime <id>`, `quartermaster-rs catchup`.".to_string(),
+            "Claim and work: `quartermaster-rs claim <id>`, `quartermaster-rs note <id> \"<text>\"`, `quartermaster-rs status <id> <status>`.".to_string(),
+            "Record evidence pointers in notes so the Phase 3 context digest tracks them: PR URLs (`PR: https://github.com/<owner>/<repo>/pull/<n>`), Actions run URLs, and `RAN: <command> -> <result>` lines.".to_string(),
+            "Verify and close: `quartermaster-rs prime <id> --verify` emits the 1:1 evaluation skeleton; fill it and submit `quartermaster-rs close <id> --eval <file|->`.".to_string(),
+            format!("Attestation fence: any session with {QM_WORKER_TASK_ENV} set is a worker and can NEVER attest a close (`close --attest` is coordinator/operator-only)."),
+        ],
+    }
+}
+
+pub fn render_workflow_prime(out_data: &WorkflowPrimeOutput) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "# Quartermaster session prime (no active task)");
+    let _ = writeln!(
+        out,
+        "\nNo task ID was passed and {QM_WORKER_TASK_ENV} is unset."
+    );
+    let _ = writeln!(out, "Worker fence: {}", out_data.worker.fence_notice);
+    let _ = writeln!(out, "\n## Workflow");
+    for line in &out_data.workflow {
+        let _ = writeln!(out, "- {line}");
+    }
+    let _ = writeln!(
+        out,
+        "\nRun `quartermaster-rs prime <id>` for a task's full brief, or `quartermaster-rs prime <id> --verify` for its evaluation skeleton."
+    );
+    out
+}
+
+pub fn render_prime(data: &PrimeData) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "# Task prime: {} — {}",
+        data.id,
+        single_line(&data.title)
+    );
+    let _ = writeln!(
+        out,
+        "Status:    {}  (P{}, {}, {})",
+        data.status, data.priority, data.issue_type, data.task_kind
+    );
+    if let Some(repo) = &data.repo {
+        let _ = writeln!(out, "Repo:      {repo}");
+    }
+    if !data.labels.is_empty() {
+        let _ = writeln!(out, "Labels:    {}", data.labels.join(", "));
+    }
+    if let Some(parent) = &data.parent {
+        let _ = writeln!(
+            out,
+            "Parent:    {}  [{} P{}]  {}",
+            parent.id,
+            parent.status,
+            parent.priority,
+            single_line(&parent.title)
+        );
+    }
+
+    // Claim state
+    if !data.claim.claimed_by.is_empty() {
+        let mut claim_line = format!("{} (fencing {}", data.claim.claimed_by, data.claim.fencing);
+        if let Some(at) = &data.claim.claimed_at {
+            let _ = write!(claim_line, ", since {at}");
+        }
+        if let Some(exp) = &data.claim.expires_at {
+            if data.claim_expired {
+                let _ = write!(claim_line, ", EXPIRED at {exp}");
+            } else {
+                let _ = write!(claim_line, ", expires {exp}");
+            }
+        } else {
+            claim_line.push_str(", no TTL");
+        }
+        claim_line.push(')');
+        let _ = writeln!(out, "Claim:     {claim_line}");
+    } else {
+        let _ = writeln!(out, "Claim:     unclaimed (fencing {})", data.claim.fencing);
+    }
+
+    // Hold state
+    if let Some(hold) = &data.hold {
+        let state = if data.hold_active {
+            "ACTIVE"
+        } else {
+            "expired"
+        };
+        let by = non_empty_or(&hold.by_actor, "unknown");
+        let mut hold_line = format!("{state} by {by} at {}", hold.held_at);
+        if let Some(until) = &hold.until {
+            let _ = write!(hold_line, " until {until}");
+        }
+        if !hold.reason.trim().is_empty() {
+            let _ = write!(hold_line, " — {}", single_line(&hold.reason));
+        }
+        let _ = writeln!(out, "Hold:      {hold_line}");
+    }
+
+    // Recorded dispatch state
+    if let Some(disp) = &data.latest_dispatch {
+        let model_part = disp
+            .model
+            .as_deref()
+            .map(|m| format!(" model={m}"))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "Dispatch:  {} ({}){}  workspace={}  pane={}  worktree={}  branch={}",
+            disp.agent_kind,
+            disp.mode.as_str(),
+            model_part,
+            disp.workspace_id,
+            disp.pane_id,
+            disp.worktree_path,
+            non_empty_or(&disp.branch, "-")
+        );
+    }
+
+    // Worker identity & Phase 3 attestation fence
+    let _ = writeln!(out, "\n## Worker identity & attestation fence");
+    let _ = writeln!(out, "- {}", data.worker.fence_notice);
+
+    // Goal / description / design
+    let _ = writeln!(out, "\n## Goal / Description");
+    if data.description.trim().is_empty() {
+        let _ = writeln!(out, "(no description)");
+    } else {
+        let _ = writeln!(out, "{}", data.description.trim_end());
+    }
+    if !data.design.trim().is_empty() {
+        let _ = writeln!(out, "\n## Design");
+        let _ = writeln!(out, "{}", data.design.trim_end());
+    }
+
+    // Enumerated acceptance criteria (exact Phase 3 enumeration)
+    let derived_tag = if data.criteria.derived {
+        " [derived from goal/description]"
+    } else {
+        ""
+    };
+    let _ = writeln!(
+        out,
+        "\n## Acceptance criteria ({}){derived_tag}",
+        data.criteria.criteria.len()
+    );
+    for (idx, crit) in data.criteria.criteria.iter().enumerate() {
+        let _ = writeln!(out, "{}. {}", idx + 1, crit);
+    }
+    let _ = writeln!(out, "Criteria digest: {}", data.criteria_digest);
+    let _ = writeln!(out, "Context digest:  {}", data.context_digest);
+
+    // Dependencies (blockers first)
+    let _ = writeln!(
+        out,
+        "\n## Dependencies ({}, blockers first)",
+        data.dependencies.len()
+    );
+    if data.dependencies.is_empty() {
+        let _ = writeln!(out, "(none)");
+    } else {
+        for dep in &data.dependencies {
+            let tag = if dep.unresolved_blocker {
+                "[UNRESOLVED BLOCKER] "
+            } else {
+                ""
+            };
+            let status = if dep.is_external {
+                " [external]".to_string()
+            } else if let Some(st) = &dep.depends_on_status {
+                format!(" ({st})")
+            } else {
+                String::new()
+            };
+            let title = dep
+                .depends_on_title
+                .as_deref()
+                .map(|t| format!(" — {}", single_line(t)))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "- {tag}{} -> {}{}{}",
+                dep.dep_type, dep.depends_on, status, title
+            );
+        }
+    }
+
+    // Children
+    if data.total_children > 0 {
+        let trunc = if data.children_truncated {
+            format!(
+                " (showing {} of {}; truncated)",
+                data.children.len(),
+                data.total_children
+            )
+        } else {
+            format!(" ({})", data.total_children)
+        };
+        let _ = writeln!(out, "\n## Children{trunc}");
+        for child in &data.children {
+            let _ = writeln!(
+                out,
+                "- {}  [{} P{}]  {}",
+                child.id,
+                child.status,
+                child.priority,
+                single_line(&child.title)
+            );
+        }
+    }
+
+    // Current evidence pointers & verification state
+    render_evidence_and_verification_section(&mut out, data);
+
+    // Recent notes (bounded)
+    render_bounded_notes_section(&mut out, data);
+
+    // How to work this task
+    let _ = writeln!(out, "\n## How to work this task");
+    let _ = writeln!(
+        out,
+        "- Every acceptance criterion above will be evaluated strictly on observed evidence via `quartermaster-rs close {} --eval <file|->`.",
+        data.id
+    );
+    let _ = writeln!(
+        out,
+        "- Evidence pointers hashed into the verification context digest are extracted from non-`VERIFY:` task notes:"
+    );
+    let _ = writeln!(
+        out,
+        "  - GitHub PR URLs: `quartermaster-rs note {} \"PR: https://github.com/<owner>/<repo>/pull/<n>\"`",
+        data.id
+    );
+    let _ = writeln!(
+        out,
+        "  - GitHub Actions run URLs: `quartermaster-rs note {} \"RUN: https://github.com/<owner>/<repo>/actions/runs/<n>\"`",
+        data.id
+    );
+    let _ = writeln!(
+        out,
+        "  - Command/test receipts (`RAN:` lines): `quartermaster-rs note {} \"RAN: <command> -> <observed result>\"`",
+        data.id
+    );
+    let _ = writeln!(
+        out,
+        "- Adding or changing criteria or evidence pointers changes `context_digest` and invalidates any pending attestation hand-off."
+    );
+    let _ = writeln!(
+        out,
+        "- To prepare a verification evaluation, run `quartermaster-rs prime {} --verify` (or `--verify --skeleton`), fill every criterion's `status`/`evidence`/`source` (or `blocked_by`), and pass it to `quartermaster-rs close {} --eval <file|->`.",
+        data.id, data.id
+    );
+    let _ = writeln!(
+        out,
+        "- Worker fence: a session with `{QM_WORKER_TASK_ENV}` set can NEVER attest a close (`close --attest` is refused); attestation is coordinator/operator-only."
+    );
+
+    out
+}
+
+pub fn render_verify_prime(data: &PrimeData) -> String {
+    let skeleton = build_evaluation_skeleton(&data.criteria);
+    let skeleton_json =
+        serde_json::to_string_pretty(&skeleton).unwrap_or_else(|_| "{}".to_string());
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "# Verification prime: {} — {}",
+        data.id,
+        single_line(&data.title)
+    );
+    let _ = writeln!(
+        out,
+        "Status:          {}  (P{}, {}, {})",
+        data.status, data.priority, data.issue_type, data.task_kind
+    );
+    if let Some(repo) = &data.repo {
+        let _ = writeln!(out, "Repo:            {repo}");
+    }
+    let _ = writeln!(out, "Criteria digest: {}", data.criteria_digest);
+    let _ = writeln!(out, "Context digest:  {}", data.context_digest);
+
+    let _ = writeln!(out, "\n## Worker identity & attestation fence");
+    let _ = writeln!(out, "- {}", data.worker.fence_notice);
+    let _ = writeln!(
+        out,
+        "- You may run `quartermaster-rs close {} --eval <file|->` to record your verification evaluation; if criteria are blocked, the store records `unverifiable` for coordinator/operator attestation.",
+        data.id
+    );
+
+    let _ = writeln!(out, "\n## Goal / Description");
+    if data.description.trim().is_empty() {
+        let _ = writeln!(out, "(no description)");
+    } else {
+        let _ = writeln!(out, "{}", data.description.trim_end());
+    }
+
+    let derived_tag = if data.criteria.derived {
+        " [derived from goal/description]"
+    } else {
+        ""
+    };
+    let _ = writeln!(
+        out,
+        "\n## Acceptance criteria ({}){derived_tag}",
+        data.criteria.criteria.len()
+    );
+    for (idx, crit) in data.criteria.criteria.iter().enumerate() {
+        let _ = writeln!(out, "{}. {}", idx + 1, crit);
+    }
+
+    render_evidence_and_verification_section(&mut out, data);
+    render_bounded_notes_section(&mut out, data);
+
+    let _ = writeln!(
+        out,
+        "\n## Evaluation skeleton (1:1 input for `close --eval`)"
+    );
+    let _ = writeln!(out, "```json\n{skeleton_json}\n```");
+
+    let _ = writeln!(out, "\n## Verification hand-off instructions");
+    let _ = writeln!(
+        out,
+        "1. Verify each criterion independently from observed evidence (files, commands, PRs, Actions runs, notes)."
+    );
+    let _ = writeln!(
+        out,
+        "2. Populate the skeleton above keeping every `criterion` string verbatim, exactly once:"
+    );
+    let _ = writeln!(
+        out,
+        "   - `status`: `\"passed\"`, `\"failed\"`, or `\"blocked\"`."
+    );
+    let _ = writeln!(
+        out,
+        "   - For `passed` / `failed`: set non-empty `evidence` and `source`, and leave `blocked_by` empty (`\"\"`)."
+    );
+    let _ = writeln!(
+        out,
+        "   - For `blocked`: set non-empty `blocked_by` explaining why it could not be observed."
+    );
+    let _ = writeln!(
+        out,
+        "   - Optional (explicit criteria only): add `\"weak\": {{\"why\": \"...\", \"suggest\": [\"...\"]}}` if the criteria set itself is too weak."
+    );
+    let _ = writeln!(
+        out,
+        "3. Submit the filled JSON to `quartermaster-rs close {} --eval <file|-> --actor verifier` (do NOT call `close --attest` from a worker context).",
+        data.id
+    );
+
+    out
+}
+
+pub fn render_dispatch_brief(
+    mode: DispatchMode,
+    data: &PrimeData,
+    worktree_path: &str,
+    branch: &str,
+    fencing: i64,
+) -> String {
+    let mut out = String::new();
+    match mode {
+        DispatchMode::Work => {
+            let _ = writeln!(
+                out,
+                "You have been dispatched to work on task {}: {}",
+                data.id,
+                single_line(&data.title)
+            );
+            let _ = writeln!(
+                out,
+                "Claimed for you (fencing {fencing}). Worktree: {worktree_path} (branch {branch})."
+            );
+            let _ = writeln!(
+                out,
+                "{QM_WORKER_TASK_ENV}={} is set in this pane's environment (worker attestation fence armed).\n",
+                data.id
+            );
+            out.push_str(&render_prime(data));
+        }
+        DispatchMode::Verify => {
+            let _ = writeln!(
+                out,
+                "You have been dispatched to VERIFY task {}: {}",
+                data.id,
+                single_line(&data.title)
+            );
+            let _ = writeln!(
+                out,
+                "Claimed for verification (fencing {fencing}). Worktree: {worktree_path} (branch {branch})."
+            );
+            let _ = writeln!(
+                out,
+                "{QM_WORKER_TASK_ENV}={} is set in this pane's environment: submit `close {} --eval <file|->`, never `close --attest`.\n",
+                data.id, data.id
+            );
+            out.push_str(&render_verify_prime(data));
+        }
+    }
+    out
+}
+
+pub fn render_dispatch_output(out_data: &DispatchOutput) -> String {
+    let mut out = String::new();
+    if out_data.already_running {
+        let focus_note = if out_data.focused { " (focused)" } else { "" };
+        let _ = writeln!(
+            out,
+            "Task {} is already running as {} ({}){focus_note}",
+            out_data.task_id,
+            out_data.agent_name,
+            non_empty_or(&out_data.agent_kind, "unknown")
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "Dispatched {} ({}, {} as {}, fencing {})",
+            out_data.task_id,
+            out_data.mode.as_str(),
+            out_data.agent_kind,
+            out_data.agent_name,
+            out_data.claim_fencing
+        );
+    }
+    let _ = writeln!(out, "  workspace: {}", out_data.workspace_id);
+    let _ = writeln!(out, "  pane:      {}", out_data.pane_id);
+    if let Some(tab) = &out_data.tab_id {
+        let _ = writeln!(out, "  tab:       {tab}");
+    }
+    if !out_data.worktree_path.is_empty() {
+        let reused = if out_data.worktree_reused {
+            " (reused)"
+        } else {
+            ""
+        };
+        let _ = writeln!(out, "  worktree:  {}{reused}", out_data.worktree_path);
+    }
+    if !out_data.branch.is_empty() {
+        let _ = writeln!(out, "  branch:    {}", out_data.branch);
+    }
+    if let Some(model) = &out_data.model {
+        let _ = writeln!(out, "  model:     {model}");
+    }
+    if let Some(ev) = &out_data.event_id {
+        let _ = writeln!(out, "  event:     {ev}");
+    }
+    out
+}
+
+pub fn render_focus_output(out_data: &FocusOutput) -> String {
+    let Some(disp) = &out_data.dispatch else {
+        return format!("No dispatch recorded for {}.\n", out_data.task_id);
+    };
+    let mut out = String::new();
+    let via = out_data
+        .focus_target
+        .as_deref()
+        .map(|t| format!(" via {t}"))
+        .unwrap_or_default();
+    let _ = writeln!(out, "Focused {}{via}", out_data.task_id);
+    let _ = writeln!(out, "  workspace: {}", disp.workspace_id);
+    let _ = writeln!(out, "  pane:      {}", disp.pane_id);
+    if !disp.worktree_path.is_empty() {
+        let _ = writeln!(out, "  worktree:  {}", disp.worktree_path);
+    }
+    if !disp.branch.is_empty() {
+        let _ = writeln!(out, "  branch:    {}", disp.branch);
+    }
+    out
+}
+
+fn render_evidence_and_verification_section(out: &mut String, data: &PrimeData) {
+    let ptrs = &data.evidence_pointers;
+    let total_ptrs = ptrs.pr_urls.len() + ptrs.run_urls.len() + ptrs.ran_lines.len();
+    let _ = writeln!(out, "\n## Evidence pointers ({total_ptrs})");
+    if total_ptrs == 0 {
+        let _ = writeln!(out, "(none recorded yet)");
+    } else {
+        for url in &ptrs.pr_urls {
+            let _ = writeln!(out, "- PR:  {url}");
+        }
+        for url in &ptrs.run_urls {
+            let _ = writeln!(out, "- RUN: {url}");
+        }
+        for ran in &ptrs.ran_lines {
+            let _ = writeln!(out, "- {ran}");
+        }
+    }
+
+    if let Some(v) = &data.close_verdict {
+        let _ = writeln!(
+            out,
+            "\nClose verdict: {} ({}, by {}, {})",
+            v.id,
+            close_kind_label(&v.kind),
+            non_empty_or(&v.actor, "unknown"),
+            v.verified_at
+        );
+    } else if let Some(pa) = &data.pending_attestation {
+        let _ = writeln!(
+            out,
+            "\nPending attestation ({}, recorded {}): {} passed, {} blocked",
+            pa.event_id,
+            pa.recorded_at,
+            pa.passed_criteria.len(),
+            pa.blocked_criteria.len()
+        );
+        for b in &pa.blocked_criteria {
+            let _ = writeln!(
+                out,
+                "  ? {} [blocked: {}]",
+                single_line(&b.criterion),
+                single_line(&b.blocked_by)
+            );
+        }
+    } else if let Some(ev) = &data.latest_evaluation {
+        let _ = writeln!(
+            out,
+            "\nLatest evaluation: {} (by {}, {}, {})",
+            evaluation_outcome_label(ev.record.outcome),
+            non_empty_or(&ev.actor, "verifier"),
+            ev.created_at,
+            ev.event_id
+        );
+    }
+}
+
+fn render_bounded_notes_section(out: &mut String, data: &PrimeData) {
+    if data.notes_truncated {
+        let _ = writeln!(
+            out,
+            "\n## Recent notes (showing {} of {}; {} older note(s) omitted, limit={}, newest first)",
+            data.notes.len(),
+            data.total_notes,
+            data.notes_omitted,
+            data.notes_limit
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "\n## Recent notes ({} of {}, newest first)",
+            data.notes.len(),
+            data.total_notes
+        );
+    }
+    if data.notes.is_empty() {
+        let _ = writeln!(out, "(none)");
+    } else {
+        for note in &data.notes {
+            let actor = non_empty_or(&note.actor, "unknown");
+            let _ = writeln!(out, "- #{}  {}  {}", note.seq, note.created_at, actor);
+            let trimmed = note.body.trim_end();
+            let char_count = trimmed.chars().count();
+            let body_display = if char_count > MAX_PRIME_NOTE_CHARS {
+                let prefix: String = trimmed.chars().take(MAX_PRIME_NOTE_CHARS).collect();
+                format!(
+                    "{prefix}\n[note body truncated to {MAX_PRIME_NOTE_CHARS} of {char_count} chars]"
+                )
+            } else {
+                trimmed.to_string()
+            };
+            for line in body_display.lines() {
+                let _ = writeln!(out, "    {line}");
+            }
+        }
     }
 }
