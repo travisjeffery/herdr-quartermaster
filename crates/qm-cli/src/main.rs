@@ -6,25 +6,31 @@
 
 mod render;
 
+use std::fs;
+use std::io::{self, Read};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::SystemTime;
 
 use clap::{Parser, Subcommand};
 use qm_store::{
     check_config, check_live_write_guard, default_config_path, default_schedules_dir,
-    is_valid_task_status, load_config_from_path, parse_duration_seconds,
-    parse_timestamp_or_duration, validate_writable_status, ClaimTaskInput, ConnectConfig,
-    CreateTaskInput, DomainError, LeaseAcquireInput, LeaseReleaseInput, LeaseRenewInput, QmConfig,
-    SetHoldInput, Store, StoreError, TaskListFilter, UnclaimTaskInput, WriteStore, DEFAULT_PG_DB,
-    QM_CONFIG_ENV,
+    is_valid_task_status, load_config_from_path, parse_attestation_json, parse_duration_seconds,
+    parse_evaluation_json, parse_timestamp_or_duration, validate_writable_status, AttestCloseInput,
+    ClaimTaskInput, ConnectConfig, CreateTaskInput, DomainError, EvaluateCloseInput,
+    LeaseAcquireInput, LeaseReleaseInput, LeaseRenewInput, OperatorCloseInput, QmConfig,
+    SetHoldInput, Store, StoreError, TaskListFilter, UnclaimTaskInput, WeakCriteriaCloseInput,
+    WeakCriteriaInput, WriteStore, DEFAULT_PG_DB, MAX_CLOSE_INPUT_BYTES, QM_CONFIG_ENV,
+    QM_WORKER_TASK_ENV,
 };
 use render::{
-    render_added_note, render_catchup, render_claimed, render_created_task, render_dep_change,
-    render_doctor, render_events, render_hold_clear, render_hold_set, render_hold_show,
-    render_holds, render_import, render_init, render_label_change, render_lease_line,
-    render_lease_result, render_leases, render_schedules, render_status_change, render_task_detail,
-    render_tasks, render_unclaimed, DepChangeOutput, DoctorConnection, DoctorReport,
-    HoldClearOutput, LabelChangeOutput, TaskClaimOutput, TaskStatusOutput,
+    render_added_note, render_catchup, render_claimed, render_close_result, render_created_task,
+    render_dep_change, render_doctor, render_events, render_hold_clear, render_hold_set,
+    render_hold_show, render_holds, render_import, render_init, render_label_change,
+    render_lease_line, render_lease_result, render_leases, render_schedules, render_status_change,
+    render_task_detail, render_tasks, render_unclaimed, render_verification_state, DepChangeOutput,
+    DoctorConnection, DoctorReport, HoldClearOutput, LabelChangeOutput, TaskClaimOutput,
+    TaskStatusOutput,
 };
 use serde::Serialize;
 
@@ -208,6 +214,37 @@ enum Command {
     Lease {
         #[command(subcommand)]
         action: LeaseCommand,
+    },
+    /// Close a task via verification evaluation, attestation, operator override, or flag weak criteria
+    Close {
+        /// Task identifier
+        id: String,
+        /// Structured per-criterion evaluation JSON file (or `-` for stdin)
+        #[arg(long = "eval", visible_alias = "evaluation", value_name = "FILE|-")]
+        eval: Option<String>,
+        /// Structured attestation JSON file (or `-` for stdin)
+        #[arg(long = "attest", value_name = "FILE|-")]
+        attest: Option<String>,
+        /// Close directly as operator (requires --reason; no evaluation or attestation)
+        #[arg(long = "by-operator")]
+        by_operator: bool,
+        /// Mark the task's acceptance criteria set as weak (standalone or with --eval)
+        #[arg(long = "weak", value_name = "WHY", allow_hyphen_values = true)]
+        weak: Option<String>,
+        /// Suggested replacement/additional criterion (repeatable; requires --weak)
+        #[arg(long = "suggest", value_name = "CRITERION", allow_hyphen_values = true)]
+        suggest: Vec<String>,
+        /// Close reason (required for --by-operator; optional for other close modes)
+        #[arg(short = 'r', long, allow_hyphen_values = true)]
+        reason: Option<String>,
+        /// Actor recorded on the verdict/evaluation (default: $QUARTERMASTER_ACTOR or OS user)
+        #[arg(long)]
+        actor: Option<String>,
+    },
+    /// Show close verdicts, evaluation history, and pending attestation state for a task (read-only)
+    Verdicts {
+        /// Task identifier
+        id: String,
     },
 }
 
@@ -964,6 +1001,179 @@ async fn run(cli: Cli) -> Result<ExitCode, StoreError> {
                 Ok(ExitCode::SUCCESS)
             }
         },
+
+        Command::Close {
+            id,
+            eval,
+            attest,
+            by_operator,
+            weak,
+            suggest,
+            reason,
+            actor,
+        } => {
+            let mode_count = usize::from(eval.is_some())
+                + usize::from(attest.is_some())
+                + usize::from(by_operator);
+            if mode_count > 1 {
+                return Err(DomainError::InvalidInput(
+                    "specify only one of --eval, --attest, or --by-operator".to_string(),
+                )
+                .into());
+            }
+            if weak.is_some() && (attest.is_some() || by_operator) {
+                return Err(DomainError::InvalidInput(
+                    "--weak cannot be combined with --attest or --by-operator".to_string(),
+                )
+                .into());
+            }
+            if !suggest.is_empty() && weak.is_none() {
+                return Err(DomainError::InvalidInput(
+                    "--suggest requires --weak <why>".to_string(),
+                )
+                .into());
+            }
+            if mode_count == 0 && weak.is_none() {
+                return Err(DomainError::InvalidInput(
+                    "close requires one of --eval <file|->, --attest <file|->, --by-operator, or --weak <why>"
+                        .to_string(),
+                )
+                .into());
+            }
+
+            // Enforce the live-write guard before reading files/stdin or connecting.
+            check_live_write_guard(&ConnectConfig::from_env())?;
+
+            let actor = resolve_actor(actor.as_deref());
+            let reason = reason.unwrap_or_default();
+
+            let res = if by_operator {
+                if reason.trim().is_empty() {
+                    return Err(DomainError::InvalidInput(
+                        "--by-operator requires a non-empty --reason".to_string(),
+                    )
+                    .into());
+                }
+                let writer = connect_writer_for_cli().await?;
+                writer
+                    .close_by_operator(&OperatorCloseInput {
+                        task_id: id,
+                        actor,
+                        reason,
+                        now: None,
+                    })
+                    .await?
+            } else if let Some(attest_path) = attest {
+                let caller_worker_task = std::env::var(QM_WORKER_TASK_ENV)
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty());
+                let raw = read_close_input(&attest_path)?;
+                let attestation = parse_attestation_json(&raw)?;
+                let writer = connect_writer_for_cli().await?;
+                writer
+                    .attest_close(&AttestCloseInput {
+                        task_id: id,
+                        actor,
+                        reason,
+                        attestation,
+                        caller_worker_task,
+                        now: None,
+                    })
+                    .await?
+            } else if let Some(eval_path) = eval {
+                let raw = read_close_input(&eval_path)?;
+                let mut evaluation = parse_evaluation_json(&raw)?;
+                if let Some(why) = weak {
+                    if evaluation.weak.is_some() {
+                        return Err(DomainError::InvalidInput(
+                            "weak criteria specified both in evaluation JSON and via --weak"
+                                .to_string(),
+                        )
+                        .into());
+                    }
+                    evaluation.weak = Some(WeakCriteriaInput { why, suggest });
+                }
+                let writer = connect_writer_for_cli().await?;
+                writer
+                    .evaluate_close(&EvaluateCloseInput {
+                        task_id: id,
+                        actor,
+                        reason,
+                        evaluation,
+                        now: None,
+                    })
+                    .await?
+            } else {
+                let why = weak.expect("checked above");
+                let writer = connect_writer_for_cli().await?;
+                writer
+                    .record_weak_criteria(&WeakCriteriaCloseInput {
+                        task_id: id,
+                        actor,
+                        reason,
+                        weak: WeakCriteriaInput { why, suggest },
+                        now: None,
+                    })
+                    .await?
+            };
+
+            if as_json {
+                print_json(&res)?;
+            } else {
+                print!("{}", render_close_result(&res));
+            }
+            if res.closed {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::FAILURE)
+            }
+        }
+
+        Command::Verdicts { id } => {
+            let store = Store::connect_env().await?;
+            let state = store.task_verification_state(&id).await?;
+            if as_json {
+                print_json(&state)?;
+            } else {
+                print!("{}", render_verification_state(&state));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn read_close_input(path: &str) -> Result<String, StoreError> {
+    let limit = (MAX_CLOSE_INPUT_BYTES + 1) as u64;
+    if path == "-" {
+        let mut buf = Vec::new();
+        io::stdin()
+            .take(limit)
+            .read_to_end(&mut buf)
+            .map_err(|source| StoreError::Io {
+                path: PathBuf::from("-"),
+                source,
+            })?;
+        String::from_utf8(buf).map_err(|err| {
+            DomainError::InvalidInput(format!("stdin is not valid UTF-8: {err}")).into()
+        })
+    } else {
+        let path_buf = PathBuf::from(path);
+        let file = fs::File::open(&path_buf).map_err(|source| StoreError::Io {
+            path: path_buf.clone(),
+            source,
+        })?;
+        let mut buf = Vec::new();
+        file.take(limit)
+            .read_to_end(&mut buf)
+            .map_err(|source| StoreError::Io {
+                path: path_buf.clone(),
+                source,
+            })?;
+        String::from_utf8(buf).map_err(|err| {
+            DomainError::InvalidInput(format!("{} is not valid UTF-8: {err}", path_buf.display()))
+                .into()
+        })
     }
 }
 

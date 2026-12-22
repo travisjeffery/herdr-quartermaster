@@ -12,6 +12,7 @@ use qm_core::{
 use serde_json::Value;
 use tokio_postgres::{Config as PgConfig, IsolationLevel, NoTls, Row};
 
+use crate::close::load_task_detail_verification_tx;
 use crate::error::StoreError;
 use crate::migrate::{read_schema_status_from_client, validate_schema_status};
 use crate::schedules::{discover_configured_schedules, merge_schedules};
@@ -162,7 +163,7 @@ impl Store {
             })
     }
 
-    async fn get_conn(&self) -> Result<deadpool_postgres::Object, StoreError> {
+    pub(crate) async fn get_conn(&self) -> Result<deadpool_postgres::Object, StoreError> {
         self.pool.get().await.map_err(|err| match err {
             deadpool_postgres::PoolError::Backend(pg_err) => StoreError::CannotConnect {
                 host: self.config.host.clone(),
@@ -223,11 +224,14 @@ impl Store {
             })?;
         let rows = tx
             .query(
-                "SELECT id, title, status, priority, repo, parent_id, claimed_by, claim_fencing, \
-                        (held_at IS NOT NULL AND (hold_until IS NULL OR hold_until > now())) AS held, \
-                        hold_until, created_at, updated_at, closed_at \
-                 FROM qm.tasks \
-                 ORDER BY created_at DESC, id DESC \
+                "SELECT t.id, t.title, t.status, t.priority, t.repo, t.parent_id, \
+                        t.claimed_by, t.claim_fencing, \
+                        (t.held_at IS NOT NULL AND (t.hold_until IS NULL OR t.hold_until > now())) AS held, \
+                        t.hold_until, t.created_at, t.updated_at, t.closed_at, \
+                        v.kind AS close_verdict_kind \
+                 FROM qm.tasks t \
+                 LEFT JOIN qm.close_verdicts v ON v.id = t.close_verdict_id \
+                 ORDER BY t.created_at DESC, t.id DESC \
                  LIMIT $1",
                 &[&limit],
             )
@@ -260,7 +264,8 @@ impl Store {
         let rows = tx
             .query(
                 "SELECT id, title, status, priority, repo, parent_id, claimed_by, claim_fencing, \
-                        FALSE AS held, hold_until, created_at, updated_at, closed_at \
+                        FALSE AS held, hold_until, created_at, updated_at, closed_at, \
+                        NULL::text AS close_verdict_kind \
                  FROM qm.ready_tasks \
                  ORDER BY priority ASC, created_at ASC, id ASC \
                  LIMIT $1",
@@ -450,12 +455,15 @@ impl Store {
 
         let closed_rows = tx
             .query(
-                "SELECT id, title, status, priority, repo, parent_id, claimed_by, claim_fencing, \
-                        (held_at IS NOT NULL AND (hold_until IS NULL OR hold_until > now())) AS held, \
-                        hold_until, created_at, updated_at, closed_at \
-                 FROM qm.tasks \
-                 WHERE status = 'closed' \
-                 ORDER BY closed_at DESC NULLS LAST, id DESC \
+                "SELECT t.id, t.title, t.status, t.priority, t.repo, t.parent_id, \
+                        t.claimed_by, t.claim_fencing, \
+                        (t.held_at IS NOT NULL AND (t.hold_until IS NULL OR t.hold_until > now())) AS held, \
+                        t.hold_until, t.created_at, t.updated_at, t.closed_at, \
+                        v.kind AS close_verdict_kind \
+                 FROM qm.tasks t \
+                 LEFT JOIN qm.close_verdicts v ON v.id = t.close_verdict_id \
+                 WHERE t.status = 'closed' \
+                 ORDER BY t.closed_at DESC NULLS LAST, t.id DESC \
                  LIMIT 10",
                 &[],
             )
@@ -618,10 +626,13 @@ pub(crate) async fn fetch_list_tasks(
         })?;
 
     let mut sql = String::from(
-        "SELECT id, title, status, priority, repo, parent_id, claimed_by, claim_fencing, \
-                (held_at IS NOT NULL AND (hold_until IS NULL OR hold_until > now())) AS held, \
-                hold_until, created_at, updated_at, closed_at \
-         FROM qm.tasks",
+        "SELECT t.id, t.title, t.status, t.priority, t.repo, t.parent_id, \
+                t.claimed_by, t.claim_fencing, \
+                (t.held_at IS NOT NULL AND (t.hold_until IS NULL OR t.hold_until > now())) AS held, \
+                t.hold_until, t.created_at, t.updated_at, t.closed_at, \
+                v.kind AS close_verdict_kind \
+         FROM qm.tasks t \
+         LEFT JOIN qm.close_verdicts v ON v.id = t.close_verdict_id",
     );
     let mut conds: Vec<String> = Vec::new();
     let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = Vec::new();
@@ -632,9 +643,9 @@ pub(crate) async fn fetch_list_tasks(
     if let Some(status) = &filter.status {
         status_param = status.as_str();
         params.push(&status_param);
-        conds.push(format!("status = ${}", params.len()));
+        conds.push(format!("t.status = ${}", params.len()));
     } else if !filter.include_closed {
-        conds.push("status <> 'closed'".to_string());
+        conds.push("t.status <> 'closed'".to_string());
     }
     if let Some(repo) = filter
         .repo
@@ -644,7 +655,7 @@ pub(crate) async fn fetch_list_tasks(
     {
         repo_param = repo;
         params.push(&repo_param);
-        conds.push(format!("repo = ${}", params.len()));
+        conds.push(format!("t.repo = ${}", params.len()));
     }
 
     if !conds.is_empty() {
@@ -652,7 +663,7 @@ pub(crate) async fn fetch_list_tasks(
         sql.push_str(&conds.join(" AND "));
     }
 
-    sql.push_str(" ORDER BY priority ASC, created_at DESC, id ASC");
+    sql.push_str(" ORDER BY t.priority ASC, t.created_at DESC, t.id ASC");
 
     if let Some(limit) = filter.limit {
         limit_param = limit;
@@ -802,21 +813,39 @@ pub(crate) async fn fetch_task_detail(
         })
         .collect();
 
-    tx.commit().await.map_err(|source| StoreError::Query {
-        context: "commit read-only transaction",
-        source,
-    })?;
-
     let task_id: String = row.get(0);
+    let title: String = row.get(1);
+    let status: String = row.get(2);
     let claimed_at: Option<SystemTime> = row.get(11);
     let claim_expires_at: Option<SystemTime> = row.get(12);
     let hold_reason: String = row.get(13);
     let hold_by: String = row.get(14);
     let hold_until: Option<SystemTime> = row.get(15);
     let held_at: Option<SystemTime> = row.get(16);
+    let description: String = row.get(17);
+    let design: String = row.get(18);
+    let acceptance_criteria: String = row.get(19);
+    let close_verdict_id: Option<String> = row.get(20);
+    let close_reason: String = row.get(21);
     let closed_at: Option<SystemTime> = row.get(22);
     let created_at: SystemTime = row.get(23);
     let updated_at: SystemTime = row.get(24);
+
+    let (close_verdict, latest_evaluation, pending_attestation) = load_task_detail_verification_tx(
+        &tx,
+        &task_id,
+        &title,
+        &description,
+        &acceptance_criteria,
+        &status,
+        close_verdict_id.as_deref(),
+    )
+    .await?;
+
+    tx.commit().await.map_err(|source| StoreError::Query {
+        context: "commit read-only transaction",
+        source,
+    })?;
 
     let hold = held_at.map(|at| TaskHold {
         task_id: task_id.clone(),
@@ -828,8 +857,8 @@ pub(crate) async fn fetch_task_detail(
 
     Ok(TaskDetail {
         id: task_id,
-        title: row.get(1),
-        status: row.get(2),
+        title,
+        status,
         priority: row.get(3),
         issue_type: row.get(4),
         task_kind: row.get(5),
@@ -843,12 +872,15 @@ pub(crate) async fn fetch_task_detail(
             expires_at: claim_expires_at.map(format_system_time_rfc3339),
         },
         hold,
-        description: row.get(17),
-        design: row.get(18),
-        acceptance_criteria: row.get(19),
-        close_verdict_id: row.get(20),
-        close_reason: row.get(21),
+        description,
+        design,
+        acceptance_criteria,
+        close_verdict_id,
+        close_verdict,
+        close_reason,
         closed_at: closed_at.map(format_system_time_rfc3339),
+        latest_evaluation,
+        pending_attestation,
         created_at: format_system_time_rfc3339(created_at),
         updated_at: format_system_time_rfc3339(updated_at),
         labels,
@@ -1116,6 +1148,7 @@ fn scan_task_summary(row: &Row) -> TaskSummary {
     let created_at: SystemTime = row.get(10);
     let updated_at: SystemTime = row.get(11);
     let closed_at: Option<SystemTime> = row.get(12);
+    let close_verdict_kind: Option<String> = row.get(13);
     TaskSummary {
         id: row.get(0),
         title: row.get(1),
@@ -1130,6 +1163,7 @@ fn scan_task_summary(row: &Row) -> TaskSummary {
         created_at: format_system_time_rfc3339(created_at),
         updated_at: format_system_time_rfc3339(updated_at),
         closed_at: closed_at.map(format_system_time_rfc3339),
+        close_verdict_kind,
     }
 }
 

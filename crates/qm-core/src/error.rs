@@ -24,7 +24,7 @@ impl fmt::Display for DomainError {
             ),
             Self::CloseNotSupported => write!(
                 f,
-                "closing tasks is not supported here: closing requires a close verdict (phase 3 verification chain)"
+                "closing tasks via status is not supported: a close verdict is required; use `close` instead"
             ),
             Self::ParseConfig(msg) => write!(f, "cannot parse config: {msg}"),
         }

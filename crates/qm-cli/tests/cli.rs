@@ -1,6 +1,7 @@
 use std::fs;
+use std::io::Write;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use qm_store::{clean_posix_path, DEFAULT_PG_DB, DEFAULT_PG_SOCKET, DEFAULT_PG_USER};
@@ -136,8 +137,8 @@ fn invalid_closed_and_paused_statuses_rejected_without_connecting() {
     assert!(!closed.status.success());
     let closed_err = String::from_utf8_lossy(&closed.stderr);
     assert!(
-        closed_err.contains("close verdict") && closed_err.contains("phase 3"),
-        "expected verdict/phase 3 message, got: {closed_err}"
+        closed_err.contains("close verdict") && closed_err.contains("close"),
+        "expected close verdict message, got: {closed_err}"
     );
 
     let paused = Command::new(bin_path())
@@ -168,6 +169,10 @@ fn write_commands_refuse_live_db_without_override() {
         &["dep", "add", "t-123456", "t-654321"][..],
         &["hold", "set", "t-123456", "--reason", "wait"][..],
         &["lease", "acquire", "iac:x", "--task", "t-123456"][..],
+        &["close", "t-123456", "--by-operator", "--reason", "test"][..],
+        &["close", "t-123456", "--eval", "/nonexistent/eval.json"][..],
+        &["close", "t-123456", "--attest", "/nonexistent/attest.json"][..],
+        &["close", "t-123456", "--weak", "too vague"][..],
     ] {
         let out = Command::new(bin_path())
             .args(args)
@@ -621,6 +626,288 @@ port = 5432
             if !kinds.contains(&want) {
                 return Err(format!("missing {want} in CLI events: {kinds:?}"));
             }
+        }
+
+        // 12. Phase 3 CLI close flows: verified, failed, weak, unverifiable -> attested (with
+        //     QUARTERMASTER_TASK refusal and stdin `-`), operator close, verdicts, and catchup.
+        let eval_fail_path = tmp.join("eval-fail.json");
+        fs::write(
+            &eval_fail_path,
+            r#"{"criteria":[{"criterion":"works end to end","status":"failed","evidence":"returned 500","source":"curl"}]}"#,
+        )
+        .unwrap();
+        let fail_close = run_cli(&[
+            "close",
+            &parent_id,
+            "--eval",
+            eval_fail_path.to_str().unwrap(),
+            "--actor",
+            "verifier",
+            "--json",
+        ]);
+        if fail_close.status.success() {
+            return Err("failed evaluation close unexpectedly exited 0".to_string());
+        }
+        let fail_json: Value =
+            serde_json::from_slice(&fail_close.stdout).map_err(|e| e.to_string())?;
+        if fail_json["closed"] != false || fail_json["outcome"] != "failed" {
+            return Err(format!("unexpected failed close json: {fail_json}"));
+        }
+
+        // Verified close on parent_id succeeds.
+        let eval_pass_path = tmp.join("eval-pass.json");
+        fs::write(
+            &eval_pass_path,
+            r#"{"criteria":[{"criterion":"works end to end","status":"passed","evidence":"returned 200","source":"curl"}]}"#,
+        )
+        .unwrap();
+        let pass_close = run_cli(&[
+            "close",
+            &parent_id,
+            "--eval",
+            eval_pass_path.to_str().unwrap(),
+            "--actor",
+            "verifier",
+            "--reason",
+            "verified end to end",
+            "--json",
+        ]);
+        if !pass_close.status.success() {
+            return Err(format!(
+                "verified close failed: {}",
+                String::from_utf8_lossy(&pass_close.stderr)
+            ));
+        }
+        let pass_json: Value =
+            serde_json::from_slice(&pass_close.stdout).map_err(|e| e.to_string())?;
+        if pass_json["closed"] != true
+            || pass_json["outcome"] != "verified"
+            || pass_json["verdict"]["kind"] != "verified"
+        {
+            return Err(format!("unexpected verified close json: {pass_json}"));
+        }
+
+        // Weak -> unverifiable -> attested close (via stdin `-`) + worker fence check.
+        let att_task_out = run_cli(&[
+            "create",
+            "Attested CLI task",
+            "--acceptance",
+            "- Code compiles\n- Live pod ready",
+            "--json",
+        ]);
+        let att_task: Value =
+            serde_json::from_slice(&att_task_out.stdout).map_err(|e| e.to_string())?;
+        let att_id = att_task["id"].as_str().ok_or("missing att_id")?.to_string();
+
+        let weak_out = run_cli(&[
+            "close",
+            &att_id,
+            "--weak",
+            "example weak note",
+            "--suggest",
+            "check readiness probe",
+            "--json",
+        ]);
+        if weak_out.status.success() {
+            return Err("weak close unexpectedly exited 0".to_string());
+        }
+        let weak_json: Value =
+            serde_json::from_slice(&weak_out.stdout).map_err(|e| e.to_string())?;
+        if weak_json["outcome"] != "weak" {
+            return Err(format!("unexpected weak json: {weak_json}"));
+        }
+
+        let eval_unv_path = tmp.join("eval-unv.json");
+        fs::write(
+            &eval_unv_path,
+            r#"{"criteria":[{"criterion":"Code compiles","status":"passed","evidence":"compiled","source":"cargo check"},{"criterion":"Live pod ready","status":"blocked","blocked_by":"no kube access"}]}"#,
+        )
+        .unwrap();
+        let unv_out = run_cli(&[
+            "close",
+            &att_id,
+            "--eval",
+            eval_unv_path.to_str().unwrap(),
+            "--actor",
+            "verifier",
+            "--json",
+        ]);
+        if unv_out.status.success() {
+            return Err("unverifiable close unexpectedly exited 0".to_string());
+        }
+        let unv_json: Value = serde_json::from_slice(&unv_out.stdout).map_err(|e| e.to_string())?;
+        if unv_json["outcome"] != "unverifiable" || unv_json["pending_attestation"].is_null() {
+            return Err(format!("unexpected unverifiable json: {unv_json}"));
+        }
+
+        // Worker-context refusal via QUARTERMASTER_TASK env var.
+        let attest_payload = r#"{"criteria":[{"criterion":"Live pod ready","evidence":"1/1 Running","source":"kubectl get pods"}]}"#;
+        let mut worker_child = Command::new(bin_path())
+            .args([
+                "close",
+                &att_id,
+                "--attest",
+                "-",
+                "--actor",
+                "coordinator",
+                "--json",
+            ])
+            .env("QM_PG_SOCKET", &host)
+            .env("QM_PG_DB", DEFAULT_CLI_TEST_DB)
+            .env("QM_PG_USER", &user)
+            .env("QM_CONFIG", &cfg_path)
+            .env("QUARTERMASTER_TASK", &att_id)
+            .env_remove("QM_ALLOW_LIVE_WRITES")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn worker attest");
+        worker_child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(attest_payload.as_bytes())
+            .unwrap();
+        let worker_out = worker_child.wait_with_output().unwrap();
+        if worker_out.status.success() {
+            return Err("worker-context attestation unexpectedly succeeded".to_string());
+        }
+        let worker_err = String::from_utf8_lossy(&worker_out.stderr);
+        if !worker_err.contains("QUARTERMASTER_TASK") {
+            return Err(format!("expected worker fence error, got: {worker_err}"));
+        }
+
+        // Coordinator attestation via stdin `-` succeeds when QUARTERMASTER_TASK is unset.
+        let mut att_child = Command::new(bin_path())
+            .args([
+                "close",
+                &att_id,
+                "--attest",
+                "-",
+                "--actor",
+                "coordinator",
+                "--reason",
+                "observed live pod",
+                "--json",
+            ])
+            .env("QM_PG_SOCKET", &host)
+            .env("QM_PG_DB", DEFAULT_CLI_TEST_DB)
+            .env("QM_PG_USER", &user)
+            .env("QM_CONFIG", &cfg_path)
+            .env_remove("QUARTERMASTER_TASK")
+            .env_remove("QM_ALLOW_LIVE_WRITES")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn coordinator attest");
+        att_child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(attest_payload.as_bytes())
+            .unwrap();
+        let att_out = att_child.wait_with_output().unwrap();
+        if !att_out.status.success() {
+            return Err(format!(
+                "attested close failed: {}",
+                String::from_utf8_lossy(&att_out.stderr)
+            ));
+        }
+        let att_json: Value = serde_json::from_slice(&att_out.stdout).map_err(|e| e.to_string())?;
+        if att_json["closed"] != true
+            || att_json["outcome"] != "attested"
+            || att_json["verdict"]["kind"] != "attested"
+        {
+            return Err(format!("unexpected attested close json: {att_json}"));
+        }
+
+        // Operator close on child_id works without evaluation.
+        let op_out = run_cli(&[
+            "close",
+            &child_id,
+            "--by-operator",
+            "--actor",
+            "tj",
+            "--reason",
+            "superseded by parent",
+            "--json",
+        ]);
+        if !op_out.status.success() {
+            return Err(format!(
+                "operator close failed: {}",
+                String::from_utf8_lossy(&op_out.stderr)
+            ));
+        }
+        let op_json: Value = serde_json::from_slice(&op_out.stdout).map_err(|e| e.to_string())?;
+        if op_json["closed"] != true || op_json["verdict"]["kind"] != "operator" {
+            return Err(format!("unexpected operator close json: {op_json}"));
+        }
+
+        // Already-closed task refused.
+        let dup_close = run_cli(&[
+            "close",
+            &child_id,
+            "--by-operator",
+            "--actor",
+            "tj",
+            "--reason",
+            "again",
+        ]);
+        if dup_close.status.success() {
+            return Err("closing an already-closed task unexpectedly succeeded".to_string());
+        }
+
+        // `verdicts` command reads verdicts + evaluation history (JSON + human text).
+        let vrd_out = run_cli(&["verdicts", &att_id, "--json"]);
+        if !vrd_out.status.success() {
+            return Err(format!(
+                "verdicts command failed: {}",
+                String::from_utf8_lossy(&vrd_out.stderr)
+            ));
+        }
+        let vrd_json: Value = serde_json::from_slice(&vrd_out.stdout).map_err(|e| e.to_string())?;
+        if vrd_json["close_verdict"]["kind"] != "attested"
+            || vrd_json["evaluation_history"].as_array().unwrap().len() != 2
+        {
+            return Err(format!("unexpected verdicts json: {vrd_json}"));
+        }
+        let vrd_text_out = run_cli(&["verdicts", &att_id]);
+        if !vrd_text_out.status.success() {
+            return Err("verdicts text command failed".to_string());
+        }
+        let vrd_text = String::from_utf8_lossy(&vrd_text_out.stdout);
+        if !vrd_text.contains("closed on attestation") || !vrd_text.contains("Live pod ready") {
+            return Err(format!("unexpected verdicts text:\n{vrd_text}"));
+        }
+
+        // `task` show includes close verdict details.
+        let att_show = run_cli(&["task", &att_id]);
+        if !att_show.status.success() {
+            return Err("task show failed for attested task".to_string());
+        }
+        let att_show_text = String::from_utf8_lossy(&att_show.stdout);
+        if !att_show_text.contains("closed on attestation") {
+            return Err(format!(
+                "task show did not display close verdict kind:\n{att_show_text}"
+            ));
+        }
+
+        // `catchup` visibly distinguishes attested closes as "closed on attestation".
+        let catchup_text_out = run_cli(&["catchup"]);
+        if !catchup_text_out.status.success() {
+            return Err("catchup text failed".to_string());
+        }
+        let catchup_text = String::from_utf8_lossy(&catchup_text_out.stdout);
+        if !catchup_text.contains("[closed on attestation]")
+            || !catchup_text.contains(&att_id)
+            || !catchup_text.contains("[verified]")
+            || !catchup_text.contains("[operator]")
+        {
+            return Err(format!(
+                "catchup output did not distinguish close kinds:\n{catchup_text}"
+            ));
         }
 
         Ok(())

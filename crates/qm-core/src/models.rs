@@ -4,6 +4,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::close::{PendingAttestation, TaskEvaluationEntry};
 use crate::error::DomainError;
 
 /// Current Rust-owned schema version (`qm.schema_migrations`).
@@ -202,6 +203,8 @@ pub struct TaskSummary {
     pub updated_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_verdict_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -244,10 +247,16 @@ pub struct TaskDetail {
     pub acceptance_criteria: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub close_verdict_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_verdict: Option<CloseVerdict>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub close_reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_evaluation: Option<TaskEvaluationEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_attestation: Option<PendingAttestation>,
     pub created_at: String,
     pub updated_at: String,
     pub labels: Vec<String>,
