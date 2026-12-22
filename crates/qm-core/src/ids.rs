@@ -123,6 +123,43 @@ pub fn is_valid_verdict_id(id: &str) -> bool {
     is_prefixed_hex12(id, "vrd-")
 }
 
+/// Validates a sibling message identifier (`^msg-[0-9a-f]{12}$`).
+pub fn is_valid_message_id(id: &str) -> bool {
+    is_prefixed_hex12(id, "msg-")
+}
+
+/// Validates a 40-character lowercase hexadecimal Git commit / context SHA.
+pub fn is_valid_head_sha(sha: &str) -> bool {
+    sha.len() == 40
+        && sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+/// Validates a schedule name (`^[a-z0-9][a-z0-9_-]*$`, 1..=64 bytes).
+pub fn is_valid_schedule_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+/// Maps a normalized file claim path onto a valid `qm.leases.resource` name
+/// (`file:<16-char lowercase sha256 prefix>`).
+pub fn file_claim_resource(clean_path: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"qm:file_claim:v1:");
+    hasher.update(clean_path.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!("file:{}", &digest[..16])
+}
+
 fn is_prefixed_hex12(id: &str, prefix: &str) -> bool {
     let Some(hex_part) = id.strip_prefix(prefix) else {
         return false;

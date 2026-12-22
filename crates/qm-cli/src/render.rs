@@ -1,15 +1,20 @@
 use std::fmt::Write as _;
 
 use qm_store::{
-    build_evaluation_skeleton, CatchupData, CloseOutcome, CloseResult, ConfigCheck,
-    CriterionStatus, DispatchMode, EvaluationOutcome, Event, ImportReport, Lease, LeaseResult,
-    PrimeData, ScheduleEntry, SchemaStatus, TableCounts, TaskDetail, TaskHold, TaskNote,
-    TaskSummary, TaskVerificationState, WorkerIdentity, LEASE_STATE_HELD, QM_WORKER_TASK_ENV,
+    build_evaluation_skeleton, format_round_progress, CatchupData, CloseOutcome, CloseResult,
+    ConfigCheck, CriterionStatus, DispatchMode, DoorbellOutcome, EvaluationOutcome, Event,
+    FileClaimResult, ImportReport, Lease, LeaseResult, Message, PrimeData, PrimeSiblingInbox,
+    ReviewLoop, ReviewLoopSummary, ScheduleEntry, SchemaStatus, SettleMessagesReport, TableCounts,
+    TaskDetail, TaskHold, TaskNote, TaskSummary, TaskVerificationState, WorkerIdentity,
+    LEASE_STATE_HELD, MSG_KIND_BROADCAST, MSG_KIND_FILE_CLAIM, MSG_KIND_HANDOFF,
+    MSG_KIND_INTERFACE_PROPOSAL, MSG_KIND_QUESTION, MSG_KIND_REVIEW_QUESTION, QM_WORKER_TASK_ENV,
     VERDICT_KIND_ATTESTED,
 };
 use serde::Serialize;
 
 use crate::dispatch::{DispatchOutput, FocusOutput};
+use crate::messages::MessageOutput;
+use crate::review::{ReviewAskOutput, ReviewStartOutcome, ReviewStartOutput, ReviewVerdictOutput};
 
 const MAX_PRIME_NOTE_CHARS: usize = 2000;
 
@@ -394,6 +399,41 @@ pub fn render_catchup(data: &CatchupData) -> String {
         }
     }
 
+    if !data.awaiting_attestation.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nAwaiting operator attestation ({}) [operator-only — run `quartermaster-rs close <id> --attest <file>`]:",
+            data.awaiting_attestation.len()
+        );
+        for item in &data.awaiting_attestation {
+            let repo = item
+                .repo
+                .as_deref()
+                .map(|r| format!(" ({r})"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "  {}  P{}  [{}]{}  {}  ({} blocked, {} passed; {})",
+                item.task_id,
+                item.priority,
+                item.status,
+                repo,
+                single_line(&item.title),
+                item.pending.blocked_criteria.len(),
+                item.pending.passed_criteria.len(),
+                item.pending.event_id
+            );
+            for b in &item.pending.blocked_criteria {
+                let _ = writeln!(
+                    out,
+                    "    ? {} [blocked: {}]",
+                    truncate(&single_line(&b.criterion), 100),
+                    truncate(&single_line(&b.blocked_by), 80)
+                );
+            }
+        }
+    }
+
     if !data.other_open_decisions.is_empty() {
         let _ = writeln!(
             out,
@@ -415,6 +455,35 @@ pub fn render_catchup(data: &CatchupData) -> String {
                 task,
                 status,
                 truncate(&single_line(&dec.question), 100)
+            );
+        }
+    }
+
+    if !data.active_review_loops.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nActive review loops ({}):",
+            data.active_review_loops.len()
+        );
+        for lp in &data.active_review_loops {
+            let round_str = format_round_progress(lp.current_round, lp.max_rounds);
+            let why = if !lp.escalated_why.is_empty() {
+                format!(" — {}", single_line(&lp.escalated_why))
+            } else {
+                String::new()
+            };
+            let _ = writeln!(
+                out,
+                "  {}  [{}]  round {}  head={}  {}{why}",
+                lp.task_id,
+                lp.state,
+                round_str,
+                if lp.last_head_sha.len() >= 12 {
+                    &lp.last_head_sha[..12]
+                } else {
+                    non_empty_or(&lp.last_head_sha, "-")
+                },
+                single_line(&lp.task_title)
             );
         }
     }
@@ -444,6 +513,47 @@ pub fn render_catchup(data: &CatchupData) -> String {
                 d.pane_id,
                 d.worktree_path,
                 single_line(&item.title)
+            );
+        }
+    }
+
+    if !data.overdue_handoffs.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nOverdue unclaimed handoffs ({}):",
+            data.overdue_handoffs.len()
+        );
+        for h in &data.overdue_handoffs {
+            let from = h
+                .from_task_id
+                .as_deref()
+                .unwrap_or(non_empty_or(&h.from_actor, "sibling"));
+            let _ = writeln!(
+                out,
+                "  {}  from={} -> {}  due={}  {}",
+                h.id,
+                from,
+                h.to_task_id,
+                h.deadline_at.as_deref().unwrap_or("-"),
+                truncate(&single_line(&h.body), 100)
+            );
+        }
+    }
+
+    if !data.recent_sibling_activity.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nRecent task activity ({}):",
+            data.recent_sibling_activity.len()
+        );
+        for ev in &data.recent_sibling_activity {
+            let _ = writeln!(
+                out,
+                "  {}  {}  {} — {}",
+                ev.created_at,
+                ev.task_id,
+                single_line(&ev.summary),
+                truncate(&single_line(&ev.task_title), 80)
             );
         }
     }
@@ -567,7 +677,7 @@ pub fn render_doctor(report: &DoctorReport) -> String {
 
     let _ = writeln!(
         out,
-        "Counts:     tasks={}, notes={}, labels={}, deps={}, leases={}, events={}, decisions={}, verdicts={}, review_loops={}, schedules={}",
+        "Counts:     tasks={}, notes={}, labels={}, deps={}, leases={}, events={}, decisions={}, verdicts={}, review_loops={}, schedules={}, messages={}",
         report.counts.tasks,
         report.counts.notes,
         report.counts.labels,
@@ -577,7 +687,8 @@ pub fn render_doctor(report: &DoctorReport) -> String {
         report.counts.decisions,
         report.counts.close_verdicts,
         report.counts.review_loops,
-        report.counts.schedule_runs
+        report.counts.schedule_runs,
+        report.counts.messages
     );
 
     if report.config.ok {
@@ -1480,6 +1591,16 @@ pub fn render_prime(data: &PrimeData) -> String {
     // Current evidence pointers & verification state
     render_evidence_and_verification_section(&mut out, data);
 
+    // Review loop state (if active or recorded)
+    if let Some(ref lp) = data.review_loop {
+        render_prime_review_section(&mut out, lp);
+    }
+
+    // Sibling inbox: pending tells, questions, broadcasts, handoffs, file claims, folded activity
+    if !data.siblings.is_empty() {
+        render_prime_siblings_section(&mut out, &data.siblings);
+    }
+
     // Recent notes (bounded)
     render_bounded_notes_section(&mut out, data);
 
@@ -1579,6 +1700,12 @@ pub fn render_verify_prime(data: &PrimeData) -> String {
     }
 
     render_evidence_and_verification_section(&mut out, data);
+    if let Some(ref lp) = data.review_loop {
+        render_prime_review_section(&mut out, lp);
+    }
+    if !data.siblings.is_empty() {
+        render_prime_siblings_section(&mut out, &data.siblings);
+    }
     render_bounded_notes_section(&mut out, data);
 
     let _ = writeln!(
@@ -1833,5 +1960,782 @@ fn render_bounded_notes_section(out: &mut String, data: &PrimeData) {
                 let _ = writeln!(out, "    {line}");
             }
         }
+    }
+}
+
+fn render_prime_review_section(out: &mut String, lp: &ReviewLoop) {
+    let round_str = format_round_progress(lp.current_round, lp.max_rounds);
+    let _ = writeln!(
+        out,
+        "\n## Review loop (state={}, round {}, last_head={})",
+        lp.state,
+        round_str,
+        non_empty_or(&lp.last_head_sha, "-")
+    );
+    if !lp.escalated_why.is_empty() {
+        let _ = writeln!(out, "- Escalated: {}", single_line(&lp.escalated_why));
+    }
+    for r in lp.rounds.iter().rev().take(3) {
+        let v = non_empty_or(&r.verdict, "pending");
+        let route = if r.route_result.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", r.route_result)
+        };
+        let _ = writeln!(
+            out,
+            "- Round {}  head={}  verdict={v}{route}  by={}",
+            r.round,
+            r.head_sha,
+            non_empty_or(&r.verdict_by, "-")
+        );
+        if !r.summary.trim().is_empty() {
+            let _ = writeln!(out, "    summary: {}", single_line(&r.summary));
+        }
+        if let Some(ref q) = r.question {
+            let _ = writeln!(
+                out,
+                "    question {} [{}]: {}",
+                q.id,
+                q.effective_state,
+                truncate(&single_line(&q.body), 140)
+            );
+            if !q.answer_body.trim().is_empty() {
+                let _ = writeln!(
+                    out,
+                    "      answer: {}",
+                    truncate(&single_line(&q.answer_body), 140)
+                );
+            } else if q.effective_state == "defaulted" {
+                let _ = writeln!(
+                    out,
+                    "      defaulted: {}",
+                    truncate(&single_line(&q.default_action), 140)
+                );
+            }
+        }
+    }
+}
+
+fn render_prime_siblings_section(out: &mut String, sib: &PrimeSiblingInbox) {
+    let _ = writeln!(out, "\n## Sibling inbox & activity (store-and-forward)");
+    let _ = writeln!(
+        out,
+        "Note: sibling messages and broadcasts are store records; your task remains the authority."
+    );
+
+    if !sib.active_broadcasts.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n### Active plan broadcasts ({})",
+            sib.active_broadcasts.len()
+        );
+        for bc in &sib.active_broadcasts {
+            let _ = writeln!(
+                out,
+                "- {} [plan {}, by {}, expires {}]: {}",
+                bc.id,
+                bc.to_task_id,
+                non_empty_or(&bc.from_actor, "operator"),
+                bc.deadline_at.as_deref().unwrap_or("-"),
+                single_line(&bc.body)
+            );
+        }
+    }
+
+    if !sib.open_questions.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n### Open questions for this task ({})",
+            sib.open_questions.len()
+        );
+        for q in &sib.open_questions {
+            let from = q
+                .from_task_id
+                .as_deref()
+                .unwrap_or(non_empty_or(&q.from_actor, "sibling"));
+            let _ = writeln!(
+                out,
+                "- {} [{}] from={} due={} (default: {}): {}",
+                q.id,
+                q.kind,
+                from,
+                q.deadline_at.as_deref().unwrap_or("-"),
+                single_line(&q.default_action),
+                single_line(&q.body)
+            );
+            if let Some(flagging) = q.metadata.get("flagging").and_then(|v| v.as_str()) {
+                let _ = writeln!(out, "    about to flag: {}", single_line(flagging));
+            }
+            let _ = writeln!(
+                out,
+                "    answer via: `quartermaster-rs msg answer {} \"<answer>\"`",
+                q.id
+            );
+        }
+    }
+
+    if !sib.pending_tells.is_empty() {
+        let _ = writeln!(out, "\n### Pending messages ({})", sib.pending_tells.len());
+        for m in &sib.pending_tells {
+            let from = m
+                .from_task_id
+                .as_deref()
+                .unwrap_or(non_empty_or(&m.from_actor, "sibling"));
+            let _ = writeln!(
+                out,
+                "- {} from={} ({}): {}",
+                m.id,
+                from,
+                m.created_at,
+                single_line(&m.body)
+            );
+            let _ = writeln!(out, "    ack via: `quartermaster-rs msg ack {}`", m.id);
+        }
+    }
+
+    if !sib.question_outcomes.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n### Answered / defaulted questions ({})",
+            sib.question_outcomes.len()
+        );
+        for q in &sib.question_outcomes {
+            let lazy = if q.lazily_settled { " (lazy)" } else { "" };
+            let _ = writeln!(
+                out,
+                "- {} [{} -> {}{lazy}] {}: {}",
+                q.id,
+                q.kind,
+                q.effective_state,
+                q.to_task_id,
+                truncate(&single_line(&q.body), 120)
+            );
+            if !q.answer_body.trim().is_empty() {
+                let _ = writeln!(
+                    out,
+                    "    answer (by {}): {}",
+                    non_empty_or(&q.answered_by, "-"),
+                    single_line(&q.answer_body)
+                );
+            } else if q.effective_state == "defaulted" {
+                let _ = writeln!(
+                    out,
+                    "    default stands: {}",
+                    single_line(&q.default_action)
+                );
+                if !q.late_answer_body.trim().is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "    LATE answer (by {}): {}",
+                        non_empty_or(&q.late_answered_by, "-"),
+                        single_line(&q.late_answer_body)
+                    );
+                }
+            }
+        }
+    }
+
+    if !sib.pending_handoffs.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n### Pending partial-work handoffs ({})",
+            sib.pending_handoffs.len()
+        );
+        for h in &sib.pending_handoffs {
+            let from = h
+                .from_task_id
+                .as_deref()
+                .unwrap_or(non_empty_or(&h.from_actor, "sibling"));
+            let _ = writeln!(
+                out,
+                "- {} [{}] from={} target={} due={}: {}",
+                h.id,
+                h.effective_state,
+                from,
+                h.to_task_id,
+                h.deadline_at.as_deref().unwrap_or("-"),
+                single_line(&h.body)
+            );
+            if let Some(p) = h.metadata.get("proven").and_then(|v| v.as_str()) {
+                let _ = writeln!(out, "    proven (sender claim, verify): {}", single_line(p));
+            }
+            if let Some(u) = h.metadata.get("unproven").and_then(|v| v.as_str()) {
+                let _ = writeln!(out, "    unproven: {}", single_line(u));
+            }
+            if let Some(s) = h.metadata.get("stopped_at").and_then(|v| v.as_str()) {
+                let _ = writeln!(out, "    stopped at: {}", single_line(s));
+            }
+            if let Some(br) = h.metadata.get("branch").and_then(|v| v.as_str()) {
+                let head = h
+                    .metadata
+                    .get("head_sha")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-");
+                let _ = writeln!(out, "    branch: {br} (head {head})");
+            }
+            let _ = writeln!(
+                out,
+                "    claim via: `quartermaster-rs msg pickup {} --task <your-task-id>`",
+                h.id
+            );
+        }
+    }
+
+    if !sib.active_file_claims.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n### Active sibling file claims ({})",
+            sib.active_file_claims.len()
+        );
+        for fc in &sib.active_file_claims {
+            let _ = writeln!(
+                out,
+                "- {}  holder={}  lease={} (fencing {}, expires {})  {}",
+                fc.path,
+                fc.holder_task_id,
+                fc.lease_id,
+                fc.fencing,
+                fc.expires_at,
+                single_line(&fc.why)
+            );
+        }
+    }
+
+    if !sib.sibling_activity.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n### Recent sibling activity ({})",
+            sib.sibling_activity.len()
+        );
+        for ev in &sib.sibling_activity {
+            let _ = writeln!(
+                out,
+                "- {}  {}  {} — {}",
+                ev.created_at,
+                ev.task_id,
+                single_line(&ev.summary),
+                truncate(&single_line(&ev.task_title), 80)
+            );
+        }
+    }
+}
+
+pub struct ReviewDispatchBrief<'a> {
+    pub data: &'a PrimeData,
+    pub round: i32,
+    pub max_rounds: i32,
+    pub head_sha: &'a str,
+    pub reviewer_actor: &'a str,
+    pub reviewer_role: &'a str,
+    pub role_instructions: Option<&'a str>,
+    pub workdir: &'a str,
+    pub branch: &'a str,
+}
+
+pub fn render_review_dispatch_brief(b: ReviewDispatchBrief<'_>) -> String {
+    let round_str = format_round_progress(b.round, b.max_rounds);
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "You are a FRESH independent reviewer for task {}: {}",
+        b.data.id,
+        single_line(&b.data.title)
+    );
+    let _ = writeln!(
+        out,
+        "Review round {round_str} at head {}. Reviewer actor: {} (role: {}).",
+        b.head_sha, b.reviewer_actor, b.reviewer_role
+    );
+    if !b.branch.is_empty() {
+        let _ = writeln!(
+            out,
+            "Working directory (read-only inspection): {} (branch {}).",
+            b.workdir, b.branch
+        );
+    } else {
+        let _ = writeln!(out, "Working directory: {}.", b.workdir);
+    }
+    let _ = writeln!(
+        out,
+        "{QM_WORKER_TASK_ENV}={} and QUARTERMASTER_ACTOR={} are set in this pane's environment.",
+        b.data.id, b.reviewer_actor
+    );
+    if let Some(instr) = b.role_instructions.filter(|s| !s.trim().is_empty()) {
+        let _ = writeln!(
+            out,
+            "\n## Role instructions ({})\n{}",
+            b.reviewer_role,
+            instr.trim_end()
+        );
+    }
+    let _ = writeln!(out, "\n## Review loop rules");
+    let _ = writeln!(
+        out,
+        "- Produce an evidence-backed evaluation using the 1:1 evaluation skeleton below (never self-report; never modify code or create branches)."
+    );
+    let _ = writeln!(
+        out,
+        "- Something looks deliberate? Ask the worker at most ONCE before flagging: `quartermaster-rs review ask {} \"<question>\" --flagging \"<finding>\" --actor {}`.",
+        b.data.id, b.reviewer_actor
+    );
+    let _ = writeln!(
+        out,
+        "- Submit your filled evaluation JSON via `quartermaster-rs review verdict {} --eval <file|-> --head {} --actor {}` (which runs Phase 3's exact `close --eval` path).",
+        b.data.id, b.head_sha, b.reviewer_actor
+    );
+    let _ = writeln!(
+        out,
+        "- Attestation is operator-only: mark any unobservable criterion `\"blocked\"` with `blocked_by` — it will route to the operator in `catchup`, never to the worker. Never call `close --attest`.\n"
+    );
+    out.push_str(&render_verify_prime(b.data));
+    out
+}
+
+pub fn render_review_start_output(out_data: &ReviewStartOutput) -> String {
+    let mut out = String::new();
+    match out_data.outcome {
+        ReviewStartOutcome::WorkerRunning => {
+            let _ = writeln!(
+                out,
+                "Observed live worker on {} — review NOT started (no intervention taken).",
+                out_data.task_id
+            );
+            if let Some(ref w) = out_data.live_worker {
+                let _ = writeln!(
+                    out,
+                    "  worker:    {} ({}, status={})",
+                    w.name,
+                    non_empty_or(&w.agent_kind, "unknown"),
+                    non_empty_or(&w.status, "running")
+                );
+                let _ = writeln!(out, "  workspace: {}", w.workspace_id);
+                let _ = writeln!(out, "  pane:      {}", w.pane_id);
+                if let Some(ref cwd) = w.cwd {
+                    let _ = writeln!(out, "  cwd:       {cwd}");
+                }
+            }
+            if let Some(ref claimed) = out_data.claimed_by {
+                let _ = writeln!(out, "  claimed:   {claimed}");
+            }
+        }
+        ReviewStartOutcome::ReviewerAlreadyRunning => {
+            let focus_note = if out_data.focused { " (focused)" } else { "" };
+            let _ = writeln!(
+                out,
+                "Fresh reviewer is already running for {} (round {}){focus_note}",
+                out_data.task_id,
+                out_data.round.unwrap_or(1)
+            );
+            if let Some(ref r) = out_data.live_reviewer {
+                let _ = writeln!(
+                    out,
+                    "  reviewer:  {} ({}, status={})",
+                    r.name,
+                    non_empty_or(&r.agent_kind, "unknown"),
+                    non_empty_or(&r.status, "running")
+                );
+                let _ = writeln!(out, "  workspace: {}", r.workspace_id);
+                let _ = writeln!(out, "  pane:      {}", r.pane_id);
+            }
+        }
+        ReviewStartOutcome::AlreadyPassed => {
+            let _ = writeln!(
+                out,
+                "Task {} already passed review at head {} (round {}).",
+                out_data.task_id,
+                out_data.head_sha.as_deref().unwrap_or("-"),
+                out_data.round.unwrap_or(1)
+            );
+        }
+        ReviewStartOutcome::Dispatched => {
+            let _ = writeln!(
+                out,
+                "Started fresh review round {} for {} (head {}, reviewer={})",
+                out_data.round.unwrap_or(1),
+                out_data.task_id,
+                out_data.head_sha.as_deref().unwrap_or("-"),
+                out_data.reviewer_actor.as_deref().unwrap_or("-")
+            );
+            if let Some(ref agent) = out_data.agent_name {
+                let _ = writeln!(
+                    out,
+                    "  session:   {} ({})",
+                    agent,
+                    out_data.agent_kind.as_deref().unwrap_or("-")
+                );
+            }
+            if let Some(ref ws) = out_data.workspace_id {
+                let _ = writeln!(out, "  workspace: {ws}");
+            }
+            if let Some(ref pane) = out_data.pane_id {
+                let _ = writeln!(out, "  pane:      {pane}");
+            }
+            if let Some(ref wd) = out_data.workdir {
+                let _ = writeln!(out, "  workdir:   {wd}");
+            }
+            if let Some(ref ev) = out_data.dispatch_event_id {
+                let _ = writeln!(out, "  event:     {ev}");
+            }
+        }
+        ReviewStartOutcome::Recorded => {
+            let _ = writeln!(
+                out,
+                "Recorded pending review round {} for {} (head {}, reviewer={}; --no-dispatch)",
+                out_data.round.unwrap_or(1),
+                out_data.task_id,
+                out_data.head_sha.as_deref().unwrap_or("-"),
+                out_data.reviewer_actor.as_deref().unwrap_or("-")
+            );
+        }
+    }
+    out
+}
+
+pub fn render_review_ask_output(out_data: &ReviewAskOutput) -> String {
+    let m = &out_data.ask.message;
+    let mut out = format!(
+        "Recorded review question {} on {} (round {}, head {}, due {}, default: {})\n",
+        m.id,
+        m.to_task_id,
+        out_data.ask.round,
+        out_data.ask.head_sha,
+        m.deadline_at.as_deref().unwrap_or("-"),
+        single_line(&m.default_action)
+    );
+    append_doorbell_line(&mut out, &out_data.doorbell);
+    out
+}
+
+pub fn render_review_verdict_output(out_data: &ReviewVerdictOutput) -> String {
+    let mut out = render_close_result(&out_data.verdict.close);
+    if let Some(ref r) = out_data.verdict.round {
+        let _ = writeln!(
+            out,
+            "Review round {}: verdict={} route={}",
+            r.round,
+            non_empty_or(&r.verdict, "-"),
+            non_empty_or(&r.route_result, "-")
+        );
+    }
+    if let Some(ref q) = out_data.verdict.question {
+        let _ = writeln!(
+            out,
+            "  round question {} [{}]: {}",
+            q.id,
+            q.effective_state,
+            truncate(&single_line(&q.body), 120)
+        );
+    }
+    if out_data.verdict.routed_to_operator {
+        let _ = writeln!(
+            out,
+            "  routed to OPERATOR for attestation (surfaces in `catchup`; never sent to worker or auto-attested)"
+        );
+    } else if let Some(ref fb) = out_data.verdict.feedback_message {
+        let _ = writeln!(out, "  feedback message recorded: {}", fb.id);
+        append_doorbell_line(&mut out, &out_data.doorbell);
+    }
+    out
+}
+
+pub fn render_review_loop_detail(task_id: &str, lp: Option<&ReviewLoop>) -> String {
+    let Some(lp) = lp else {
+        return format!("No review loop recorded for {task_id}.\n");
+    };
+    let round_str = format_round_progress(lp.current_round, lp.max_rounds);
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{}  state={}  round={}  role={}",
+        lp.task_id,
+        non_empty_or(&lp.state, "-"),
+        round_str,
+        non_empty_or(&lp.reviewer_role, "-")
+    );
+    if !lp.last_head_sha.is_empty() {
+        let _ = writeln!(out, "Last head:   {}", lp.last_head_sha);
+    }
+    if !lp.passed_head_sha.is_empty() {
+        let _ = writeln!(out, "Passed head: {}", lp.passed_head_sha);
+    }
+    if !lp.escalated_why.is_empty() {
+        let _ = writeln!(
+            out,
+            "Escalated:   {} ({})",
+            single_line(&lp.escalated_why),
+            lp.escalated_at.as_deref().unwrap_or("-")
+        );
+    }
+    let _ = writeln!(out, "\nRounds ({}):", lp.rounds.len());
+    for r in &lp.rounds {
+        let _ = writeln!(
+            out,
+            "  #{}  head={}  verdict={}  route={}  by={}  requested={}",
+            r.round,
+            r.head_sha,
+            non_empty_or(&r.verdict, "pending"),
+            non_empty_or(&r.route_result, "-"),
+            non_empty_or(&r.verdict_by, "-"),
+            r.requested_at
+        );
+        if !r.summary.trim().is_empty() {
+            let _ = writeln!(out, "      summary: {}", single_line(&r.summary));
+        }
+        for f in &r.findings {
+            let _ = writeln!(out, "      finding: {}", f.format_line());
+        }
+        if let Some(ref q) = r.question {
+            let _ = writeln!(
+                out,
+                "      question {} [{}]: {}",
+                q.id,
+                q.effective_state,
+                single_line(&q.body)
+            );
+            if let Some(fl) = q.metadata.get("flagging").and_then(|v| v.as_str()) {
+                let _ = writeln!(out, "        flagging: {}", single_line(fl));
+            }
+            if !q.answer_body.trim().is_empty() {
+                let _ = writeln!(
+                    out,
+                    "        answer (by {}): {}",
+                    non_empty_or(&q.answered_by, "-"),
+                    single_line(&q.answer_body)
+                );
+            } else if q.effective_state == "defaulted" {
+                let _ = writeln!(out, "        defaulted: {}", single_line(&q.default_action));
+                if !q.late_answer_body.trim().is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "        LATE answer (by {}): {}",
+                        non_empty_or(&q.late_answered_by, "-"),
+                        single_line(&q.late_answer_body)
+                    );
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn render_review_loop_summaries(loops: &[ReviewLoopSummary]) -> String {
+    if loops.is_empty() {
+        return "No review loops found.\n".to_string();
+    }
+    let id_w = loops
+        .iter()
+        .map(|l| l.task_id.len())
+        .max()
+        .unwrap_or(4)
+        .max("TASK".len());
+    let state_w = loops
+        .iter()
+        .map(|l| l.state.len())
+        .max()
+        .unwrap_or(5)
+        .max("STATE".len());
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{:<id_w$}  {:<state_w$}  ROUND  HEAD          TITLE",
+        "TASK", "STATE"
+    );
+    for l in loops {
+        let round_str = format_round_progress(l.current_round, l.max_rounds);
+        let head = if l.last_head_sha.len() >= 12 {
+            &l.last_head_sha[..12]
+        } else {
+            non_empty_or(&l.last_head_sha, "-")
+        };
+        let suffix = if l.awaiting_attestation {
+            " [awaiting operator attestation]"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "{:<id_w$}  {:<state_w$}  {:<5}  {:<12}  {}{suffix}",
+            l.task_id,
+            non_empty_or(&l.state, "-"),
+            round_str,
+            head,
+            single_line(&l.task_title)
+        );
+    }
+    out
+}
+
+pub fn render_message_output(out_data: &MessageOutput) -> String {
+    let mut out = render_message_detail(&out_data.message);
+    append_doorbell_line(&mut out, &out_data.doorbell);
+    out
+}
+
+pub fn render_message_detail(m: &Message) -> String {
+    let mut out = String::new();
+    let lazy = if m.lazily_settled { " (lazy)" } else { "" };
+    let _ = writeln!(
+        out,
+        "{}  [{}]  state={}{lazy}",
+        m.id, m.kind, m.effective_state
+    );
+    let from = match (&m.from_task_id, m.from_actor.trim()) {
+        (Some(t), "") => t.clone(),
+        (Some(t), a) => format!("{t} ({a})"),
+        (None, "") => "-".to_string(),
+        (None, a) => a.to_string(),
+    };
+    let _ = writeln!(out, "From:     {from}");
+    let _ = writeln!(out, "To:       {}", m.to_task_id);
+    let _ = writeln!(out, "Created:  {}", m.created_at);
+    if let Some(ref dl) = m.deadline_at {
+        let _ = writeln!(out, "Deadline: {dl}");
+    }
+    if !m.default_action.is_empty() {
+        let _ = writeln!(out, "Default:  {}", single_line(&m.default_action));
+    }
+    if m.kind == MSG_KIND_REVIEW_QUESTION {
+        if let Some(fl) = m.metadata.get("flagging").and_then(|v| v.as_str()) {
+            let _ = writeln!(out, "Flagging: {}", single_line(fl));
+        }
+    }
+    if m.kind == MSG_KIND_INTERFACE_PROPOSAL {
+        if let Some(loc) = m.metadata.get("location").and_then(|v| v.as_str()) {
+            let _ = writeln!(out, "At:       {}", single_line(loc));
+        }
+    }
+    if m.kind == MSG_KIND_FILE_CLAIM {
+        if let Some(path) = m.metadata.get("path").and_then(|v| v.as_str()) {
+            let _ = writeln!(out, "Path:     {path}");
+        }
+        if !m.lease_id.is_empty() {
+            let _ = writeln!(out, "Lease:    {} ({})", m.lease_id, m.lease_resource);
+        }
+    }
+    if m.kind == MSG_KIND_HANDOFF {
+        if let Some(p) = m.metadata.get("proven").and_then(|v| v.as_str()) {
+            let _ = writeln!(out, "Proven:   {}", single_line(p));
+        }
+        if let Some(u) = m.metadata.get("unproven").and_then(|v| v.as_str()) {
+            let _ = writeln!(out, "Unproven: {}", single_line(u));
+        }
+        if let Some(s) = m.metadata.get("stopped_at").and_then(|v| v.as_str()) {
+            let _ = writeln!(out, "Stopped:  {}", single_line(s));
+        }
+        if let Some(ref by_t) = m.picked_up_by_task {
+            let _ = writeln!(
+                out,
+                "PickedUp: {by_t} (by {}, {})",
+                non_empty_or(&m.picked_up_by_actor, "-"),
+                m.picked_up_at.as_deref().unwrap_or("-")
+            );
+        }
+    }
+    let _ = writeln!(out, "\nBody:\n{}", m.body.trim_end());
+    if !m.answer_body.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nAnswer (by {}, {}):\n{}",
+            non_empty_or(&m.answered_by, "-"),
+            m.answered_at.as_deref().unwrap_or("-"),
+            m.answer_body.trim_end()
+        );
+    }
+    if !m.late_answer_body.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nLATE Answer (by {}, {}):\n{}",
+            non_empty_or(&m.late_answered_by, "-"),
+            m.late_answered_at.as_deref().unwrap_or("-"),
+            m.late_answer_body.trim_end()
+        );
+    }
+    if m.kind == MSG_KIND_QUESTION
+        || m.kind == MSG_KIND_REVIEW_QUESTION
+        || m.kind == MSG_KIND_INTERFACE_PROPOSAL
+    {
+        if m.effective_state == "open" {
+            let _ = writeln!(
+                out,
+                "\nReply via: `quartermaster-rs msg answer {} \"<answer>\"`",
+                m.id
+            );
+        }
+    } else if m.kind == MSG_KIND_BROADCAST && m.effective_state == "open" {
+        let _ = writeln!(
+            out,
+            "\nWithdraw via: `quartermaster-rs msg withdraw {}`",
+            m.id
+        );
+    }
+    out
+}
+
+pub fn render_messages_list(messages: &[Message]) -> String {
+    if messages.is_empty() {
+        return "No messages found.\n".to_string();
+    }
+    let mut out = String::new();
+    for m in messages {
+        let from = m
+            .from_task_id
+            .as_deref()
+            .unwrap_or(non_empty_or(&m.from_actor, "-"));
+        let _ = writeln!(
+            out,
+            "{}  {:<18}  {:<12}  {} -> {}  {}",
+            m.id,
+            m.kind,
+            m.effective_state,
+            from,
+            m.to_task_id,
+            truncate(&single_line(&m.body), 90)
+        );
+    }
+    out
+}
+
+pub fn render_file_claim_result(res: &FileClaimResult, released: bool) -> String {
+    if released {
+        format!(
+            "Released file claim {} on {} (lease {}, resource {})\n",
+            res.message.id, res.path, res.lease.lease.lease_id, res.lease.lease.resource
+        )
+    } else {
+        format!(
+            "Claimed file {} for {} ({}, lease {}, fencing {}, expires {})\n",
+            res.path,
+            res.lease.lease.holder_task_id,
+            res.message.id,
+            res.lease.lease.lease_id,
+            res.lease.lease.fencing,
+            res.lease.lease.expires_at
+        )
+    }
+}
+
+pub fn render_settle_report(report: &SettleMessagesReport) -> String {
+    format!(
+        "Settled {} overdue message(s): {} defaulted, {} expired\n",
+        report.total(),
+        report.defaulted_ids.len(),
+        report.expired_ids.len()
+    )
+}
+
+fn append_doorbell_line(out: &mut String, db: &DoorbellOutcome) {
+    if db.rung {
+        let _ = writeln!(
+            out,
+            "Doorbell: rung {} (one-line pointer; payload stays in store)",
+            db.target.as_deref().unwrap_or("-")
+        );
+    } else if db.attempted {
+        let _ = writeln!(
+            out,
+            "Doorbell: not rung ({})",
+            db.skipped_reason.as_deref().unwrap_or("skipped")
+        );
     }
 }

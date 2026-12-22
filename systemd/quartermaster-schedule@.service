@@ -1,0 +1,21 @@
+# Template oneshot service for recurring Quartermaster schedules driven by
+# per-schedule systemd timers (`quartermaster-schedule-<name>.timer`).
+# Delivered as a repo unit file only; install into ~/.config/systemd/user/
+# and enable timers at Phase 6 cutover.
+[Unit]
+Description=quartermaster: run scheduled mission %i
+Documentation=https://github.com/travisjeffery/herdr-quartermaster/blob/main/docs/schedules.md
+After=quartermaster-postgres.service herdr.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/qm-schedule-runner run %i
+# Optional machine-local overrides (e.g. QM_CONFIG, QM_PG_SOCKET, PATH). Absent is fine.
+EnvironmentFile=-%h/.config/quartermaster/schedule-runner.env
+Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
+# Reach the desktop session bus when credentials/notifications need it.
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
+# Keep KillMode=process so the dispatched Herdr worker outlives this oneshot exit.
+KillMode=process
+TimeoutStartSec=2min
+Nice=10

@@ -15,7 +15,9 @@ use tokio_postgres::{Config as PgConfig, IsolationLevel, NoTls, Row};
 use crate::close::load_task_detail_verification_tx;
 use crate::dispatch::{load_active_dispatches_tx, load_latest_dispatch_tx};
 use crate::error::StoreError;
+use crate::messages::load_catchup_sibling_data_tx;
 use crate::migrate::{read_schema_status_from_client, validate_schema_status};
+use crate::review::{load_awaiting_attestation_tasks_tx, load_review_loop_summaries_tx};
 use crate::schedules::{discover_configured_schedules, merge_schedules};
 use crate::write::WriteStore;
 
@@ -475,6 +477,10 @@ impl Store {
             })?;
         let recently_closed: Vec<TaskSummary> = closed_rows.iter().map(scan_task_summary).collect();
         let active_dispatches = load_active_dispatches_tx(&tx).await?;
+        let awaiting_attestation = load_awaiting_attestation_tasks_tx(&tx).await?;
+        let active_review_loops = load_review_loop_summaries_tx(&tx, false).await?;
+        let (overdue_handoffs, recent_sibling_activity) =
+            load_catchup_sibling_data_tx(&tx, SystemTime::now()).await?;
 
         tx.commit().await.map_err(|source| StoreError::Query {
             context: "commit read-only transaction",
@@ -487,9 +493,13 @@ impl Store {
             held_count,
             needs_you_count: needs_you.len(),
             needs_you,
+            awaiting_attestation,
             other_open_decisions_count: other_open_decisions.len(),
             other_open_decisions,
+            active_review_loops,
             active_dispatches,
+            overdue_handoffs,
+            recent_sibling_activity,
             recently_closed,
         })
     }
@@ -571,7 +581,8 @@ impl Store {
                     (SELECT COUNT(*) FROM qm.decisions), \
                     (SELECT COUNT(*) FROM qm.close_verdicts), \
                     (SELECT COUNT(*) FROM qm.review_loops), \
-                    (SELECT COUNT(*) FROM qm.schedule_runs)",
+                    (SELECT COUNT(*) FROM qm.schedule_runs), \
+                    (to_regclass('qm.messages') IS NOT NULL)",
                 &[],
             )
             .await
@@ -579,6 +590,18 @@ impl Store {
                 context: "count core tables",
                 source,
             })?;
+        let has_messages: bool = row.get(10);
+        let messages_count: i64 = if has_messages {
+            tx.query_one("SELECT COUNT(*) FROM qm.messages", &[])
+                .await
+                .map_err(|source| StoreError::Query {
+                    context: "count qm.messages",
+                    source,
+                })?
+                .get(0)
+        } else {
+            0
+        };
         tx.commit().await.map_err(|source| StoreError::Query {
             context: "commit read-only transaction",
             source,
@@ -595,6 +618,7 @@ impl Store {
             close_verdicts: row.get(7),
             review_loops: row.get(8),
             schedule_runs: row.get(9),
+            messages: messages_count,
         })
     }
 }
@@ -1216,28 +1240,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schema_validation_requires_exact_v1() {
+    fn schema_validation_requires_exact_current_version() {
         let ok = SchemaStatus {
-            versions: vec![1],
+            versions: vec![1, CURRENT_SCHEMA_VERSION],
             migrations: Vec::new(),
-            max_version: 1,
+            max_version: CURRENT_SCHEMA_VERSION,
             expected_version: CURRENT_SCHEMA_VERSION,
         };
         assert!(validate_schema_status(&ok).is_ok());
 
-        for bad in [0, 2, 16] {
+        for bad in [0, 1, 3, 16] {
             let status = SchemaStatus {
                 versions: vec![bad],
                 migrations: Vec::new(),
                 max_version: bad,
                 expected_version: CURRENT_SCHEMA_VERSION,
             };
-            let err = validate_schema_status(&status).expect_err("non-v1 schema must be refused");
+            let err =
+                validate_schema_status(&status).expect_err("non-current schema must be refused");
             assert!(matches!(
                 err,
                 StoreError::UnsupportedSchema {
                     found,
-                    expected: 1,
+                    expected: CURRENT_SCHEMA_VERSION,
                     ..
                 } if found == bad
             ));

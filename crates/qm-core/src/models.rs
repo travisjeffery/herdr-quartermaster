@@ -6,10 +6,12 @@ use serde_json::Value;
 
 use crate::close::{PendingAttestation, TaskEvaluationEntry};
 use crate::error::DomainError;
+use crate::messages::{Message, SiblingActivityItem};
 use crate::prime::{ActiveDispatch, DispatchRecord};
+use crate::review::{AwaitingAttestationTask, ReviewLoopSummary};
 
 /// Current Rust-owned schema version (`qm.schema_migrations`).
-pub const CURRENT_SCHEMA_VERSION: i32 = 1;
+pub const CURRENT_SCHEMA_VERSION: i32 = 2;
 
 /// Clean task lifecycle statuses (pause/deferral/hold live on the task's hold fields).
 pub const VALID_TASK_STATUSES: &[&str] = &["open", "in_progress", "blocked", "needs_me", "closed"];
@@ -414,10 +416,18 @@ pub struct CatchupData {
     pub held_count: i64,
     pub needs_you_count: usize,
     pub needs_you: Vec<NeedsYouTask>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub awaiting_attestation: Vec<AwaitingAttestationTask>,
     pub other_open_decisions_count: usize,
     pub other_open_decisions: Vec<OpenDecision>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_review_loops: Vec<ReviewLoopSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_dispatches: Vec<ActiveDispatch>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overdue_handoffs: Vec<Message>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_sibling_activity: Vec<SiblingActivityItem>,
     pub recently_closed: Vec<TaskSummary>,
 }
 
@@ -468,6 +478,8 @@ pub struct TableCounts {
     pub close_verdicts: i64,
     pub review_loops: i64,
     pub schedule_runs: i64,
+    #[serde(default)]
+    pub messages: i64,
 }
 
 /// Summary returned by the one-time legacy Go DB -> Rust v1 importer.

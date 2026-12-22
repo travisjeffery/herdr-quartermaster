@@ -16,6 +16,9 @@ use serde_json::{json, Value};
 use tokio_postgres::{IsolationLevel, Row, Transaction};
 
 use crate::error::StoreError;
+use crate::review::{
+    check_self_review_tx, mark_review_loop_attested_closed_tx, sync_pending_review_round_tx,
+};
 use crate::store::Store;
 use crate::write::{append_event_tx, WriteStore};
 
@@ -91,7 +94,6 @@ impl WriteStore {
     ) -> Result<CloseResult, StoreError> {
         let task_id = require_task_id(&input.task_id, "task id")?;
         let actor = input.actor.trim().to_string();
-        let reason = input.reason.trim().to_string();
         let now = truncate_to_micros(input.now.unwrap_or_else(SystemTime::now));
 
         let mut client = self.get_conn().await?;
@@ -105,234 +107,8 @@ impl WriteStore {
 
         // Lock ordering matches add_note: task_notes advisory lock before qm.tasks row lock.
         lock_task_notes_tx(&tx, &task_id).await?;
-        let task = lock_task_for_close_tx(&tx, &task_id).await?;
-
-        if task.status == "closed" {
-            tx.rollback().await.ok();
-            return Err(StoreError::InvalidTransition(format!(
-                "task {task_id} is already closed"
-            )));
-        }
-
-        let criteria_set = enumerate_criteria(&task.acceptance_criteria);
-        let validated = evaluate_criteria(&criteria_set, &input.evaluation)?;
-        let notes = load_task_notes_asc_tx(&tx, &task_id).await?;
-        let pointers = extract_evidence_pointers(&notes);
-        let crit_digest = criteria_digest(&criteria_set)?;
-        let ctx_digest =
-            evaluation_context_digest(&task.title, &task.description, &criteria_set, &pointers)?;
-
-        let result = match validated.outcome {
-            EvaluationOutcome::Passed => {
-                let verdict_id = mint_protocol_id("vrd")?;
-                let evidence = json!({
-                    "derived": validated.derived,
-                    "criteria_digest": crit_digest,
-                    "context_digest": ctx_digest,
-                    "criteria": validated.criteria,
-                });
-                let verdict = insert_close_verdict_tx(
-                    &tx,
-                    &verdict_id,
-                    &task_id,
-                    VERDICT_KIND_VERIFIED,
-                    &actor,
-                    &reason,
-                    &evidence,
-                    now,
-                )
-                .await?;
-                close_task_row_tx(&tx, &task_id, &verdict.id, &reason, now).await?;
-
-                let note_body = format_verified_note(&actor, &validated.passed, &reason);
-                let note = append_note_tx(&tx, &task_id, &actor, &note_body, now).await?;
-                let event_id = append_event_tx(
-                    &tx,
-                    EVENT_TASK_CLOSED,
-                    "task",
-                    &task_id,
-                    &actor,
-                    &json!({
-                        "verdict_id": verdict.id,
-                        "kind": VERDICT_KIND_VERIFIED,
-                        "reason": reason,
-                        "derived": validated.derived,
-                        "criteria_count": validated.passed.len(),
-                        "criteria_digest": crit_digest,
-                        "context_digest": ctx_digest,
-                    }),
-                    now,
-                )
-                .await?;
-
-                CloseResult {
-                    task_id: task_id.clone(),
-                    closed: true,
-                    outcome: CloseOutcome::Verified,
-                    status: "closed".to_string(),
-                    verdict: Some(verdict),
-                    evaluation: None,
-                    pending_attestation: None,
-                    event_id: Some(event_id),
-                    note_seq: Some(note.seq),
-                }
-            }
-            EvaluationOutcome::Failed => {
-                let record = EvaluationRecord {
-                    outcome: EvaluationOutcome::Failed,
-                    derived: validated.derived,
-                    criteria_digest: crit_digest,
-                    context_digest: ctx_digest,
-                    criteria: validated.criteria.clone(),
-                    passed_criteria: validated.passed.clone(),
-                    failed_criteria: validated.failed.clone(),
-                    blocked_criteria: validated.blocked.clone(),
-                    weak: validated.weak.clone(),
-                    reason: reason.clone(),
-                    awaiting_attestation: false,
-                    blocked_by_failure_event_id: None,
-                };
-                let payload = serialize_eval_record(&record)?;
-                let event_id = append_event_tx(
-                    &tx,
-                    EVENT_VERIFY_FAILED,
-                    "task",
-                    &task_id,
-                    &actor,
-                    &payload,
-                    now,
-                )
-                .await?;
-                let note_body = format_failed_note(&actor, &validated, &reason);
-                let note = append_note_tx(&tx, &task_id, &actor, &note_body, now).await?;
-                touch_task_updated_tx(&tx, &task_id, now).await?;
-
-                CloseResult {
-                    task_id: task_id.clone(),
-                    closed: false,
-                    outcome: CloseOutcome::Failed,
-                    status: task.status,
-                    verdict: None,
-                    evaluation: Some(record),
-                    pending_attestation: None,
-                    event_id: Some(event_id),
-                    note_seq: Some(note.seq),
-                }
-            }
-            EvaluationOutcome::Weak => {
-                let weak = validated
-                    .weak
-                    .clone()
-                    .expect("Weak outcome guarantees weak criteria metadata");
-                let record = EvaluationRecord {
-                    outcome: EvaluationOutcome::Weak,
-                    derived: validated.derived,
-                    criteria_digest: crit_digest,
-                    context_digest: ctx_digest,
-                    criteria: validated.criteria,
-                    passed_criteria: validated.passed,
-                    failed_criteria: Vec::new(),
-                    blocked_criteria: validated.blocked,
-                    weak: Some(weak.clone()),
-                    reason: reason.clone(),
-                    awaiting_attestation: false,
-                    blocked_by_failure_event_id: None,
-                };
-                let payload = serialize_eval_record(&record)?;
-                let event_id = append_event_tx(
-                    &tx,
-                    EVENT_VERIFY_WEAK,
-                    "task",
-                    &task_id,
-                    &actor,
-                    &payload,
-                    now,
-                )
-                .await?;
-                let note_body = format_weak_note(&actor, &weak, &reason);
-                let note = append_note_tx(&tx, &task_id, &actor, &note_body, now).await?;
-                touch_task_updated_tx(&tx, &task_id, now).await?;
-
-                CloseResult {
-                    task_id: task_id.clone(),
-                    closed: false,
-                    outcome: CloseOutcome::Weak,
-                    status: task.status,
-                    verdict: None,
-                    evaluation: Some(record),
-                    pending_attestation: None,
-                    event_id: Some(event_id),
-                    note_seq: Some(note.seq),
-                }
-            }
-            EvaluationOutcome::Unverifiable => {
-                // "Couldn't verify" never outranks a standing failed verdict
-                // for the same criteria + evidence context.
-                let standing_failure =
-                    find_standing_failure_for_context_tx(&tx, &task_id, &ctx_digest).await?;
-                let awaiting_attestation = standing_failure.is_none();
-
-                let record = EvaluationRecord {
-                    outcome: EvaluationOutcome::Unverifiable,
-                    derived: validated.derived,
-                    criteria_digest: crit_digest,
-                    context_digest: ctx_digest.clone(),
-                    criteria: validated.criteria,
-                    passed_criteria: validated.passed.clone(),
-                    failed_criteria: Vec::new(),
-                    blocked_criteria: validated.blocked.clone(),
-                    weak: None,
-                    reason: reason.clone(),
-                    awaiting_attestation,
-                    blocked_by_failure_event_id: standing_failure.clone(),
-                };
-                let payload = serialize_eval_record(&record)?;
-                let event_id = append_event_tx(
-                    &tx,
-                    EVENT_VERIFY_UNVERIFIABLE,
-                    "task",
-                    &task_id,
-                    &actor,
-                    &payload,
-                    now,
-                )
-                .await?;
-                let note_body = format_unverifiable_note(
-                    &actor,
-                    &validated.passed,
-                    &validated.blocked,
-                    awaiting_attestation,
-                    standing_failure.as_deref(),
-                    &reason,
-                );
-                let note = append_note_tx(&tx, &task_id, &actor, &note_body, now).await?;
-                touch_task_updated_tx(&tx, &task_id, now).await?;
-
-                let pending = if awaiting_attestation {
-                    Some(PendingAttestation {
-                        event_id: event_id.clone(),
-                        recorded_at: format_system_time_rfc3339(now),
-                        context_digest: ctx_digest,
-                        passed_criteria: validated.passed,
-                        blocked_criteria: validated.blocked,
-                    })
-                } else {
-                    None
-                };
-
-                CloseResult {
-                    task_id: task_id.clone(),
-                    closed: false,
-                    outcome: CloseOutcome::Unverifiable,
-                    status: task.status,
-                    verdict: None,
-                    evaluation: Some(record),
-                    pending_attestation: pending,
-                    event_id: Some(event_id),
-                    note_seq: Some(note.seq),
-                }
-            }
-        };
+        let result = evaluate_close_in_tx(&tx, input).await?;
+        let _ = sync_pending_review_round_tx(&tx, &task_id, &actor, "", &[], &result, now).await?;
 
         tx.commit().await.map_err(|source| StoreError::Query {
             context: "commit evaluate_close transaction",
@@ -593,6 +369,7 @@ impl WriteStore {
         )
         .await?;
         close_task_row_tx(&tx, &task_id, &verdict.id, &reason, now).await?;
+        mark_review_loop_attested_closed_tx(&tx, &task_id, now).await?;
 
         let note_body = format_attested_note(
             &actor,
@@ -1035,6 +812,254 @@ pub(crate) async fn load_task_detail_verification_tx(
     Ok((close_verdict, Some(latest_eval), pending_attestation))
 }
 
+/// Core transactional implementation of Phase 3 verification evaluation,
+/// shared by `WriteStore::evaluate_close` and `WriteStore::submit_review_verdict`
+/// so there is one evaluation store and zero divergence.
+///
+/// Enforces self-review refusal against the task's `claimed_by` and latest
+/// `work`-mode dispatch actor.
+pub(crate) async fn evaluate_close_in_tx(
+    tx: &Transaction<'_>,
+    input: &EvaluateCloseInput,
+) -> Result<CloseResult, StoreError> {
+    let task_id = require_task_id(&input.task_id, "task id")?;
+    let actor = input.actor.trim().to_string();
+    let reason = input.reason.trim().to_string();
+    let now = truncate_to_micros(input.now.unwrap_or_else(SystemTime::now));
+
+    let task = lock_task_for_close_tx(tx, &task_id).await?;
+    if task.status == "closed" {
+        return Err(StoreError::InvalidTransition(format!(
+            "task {task_id} is already closed"
+        )));
+    }
+
+    // Refuse self-review: reviewer/evaluator actor must not match worker claim or work dispatch actor.
+    check_self_review_tx(tx, &task_id, &actor, &task.claimed_by).await?;
+
+    let criteria_set = enumerate_criteria(&task.acceptance_criteria);
+    let validated = evaluate_criteria(&criteria_set, &input.evaluation)?;
+    let notes = load_task_notes_asc_tx(tx, &task_id).await?;
+    let pointers = extract_evidence_pointers(&notes);
+    let crit_digest = criteria_digest(&criteria_set)?;
+    let ctx_digest =
+        evaluation_context_digest(&task.title, &task.description, &criteria_set, &pointers)?;
+
+    let result = match validated.outcome {
+        EvaluationOutcome::Passed => {
+            let verdict_id = mint_protocol_id("vrd")?;
+            let evidence = json!({
+                "derived": validated.derived,
+                "criteria_digest": crit_digest,
+                "context_digest": ctx_digest,
+                "criteria": validated.criteria,
+            });
+            let verdict = insert_close_verdict_tx(
+                tx,
+                &verdict_id,
+                &task_id,
+                VERDICT_KIND_VERIFIED,
+                &actor,
+                &reason,
+                &evidence,
+                now,
+            )
+            .await?;
+            close_task_row_tx(tx, &task_id, &verdict.id, &reason, now).await?;
+
+            let note_body = format_verified_note(&actor, &validated.passed, &reason);
+            let note = append_note_tx(tx, &task_id, &actor, &note_body, now).await?;
+            let event_id = append_event_tx(
+                tx,
+                EVENT_TASK_CLOSED,
+                "task",
+                &task_id,
+                &actor,
+                &json!({
+                    "verdict_id": verdict.id,
+                    "kind": VERDICT_KIND_VERIFIED,
+                    "reason": reason,
+                    "derived": validated.derived,
+                    "criteria_count": validated.passed.len(),
+                    "criteria_digest": crit_digest,
+                    "context_digest": ctx_digest,
+                }),
+                now,
+            )
+            .await?;
+
+            CloseResult {
+                task_id: task_id.clone(),
+                closed: true,
+                outcome: CloseOutcome::Verified,
+                status: "closed".to_string(),
+                verdict: Some(verdict),
+                evaluation: None,
+                pending_attestation: None,
+                event_id: Some(event_id),
+                note_seq: Some(note.seq),
+            }
+        }
+        EvaluationOutcome::Failed => {
+            let record = EvaluationRecord {
+                outcome: EvaluationOutcome::Failed,
+                derived: validated.derived,
+                criteria_digest: crit_digest,
+                context_digest: ctx_digest,
+                criteria: validated.criteria.clone(),
+                passed_criteria: validated.passed.clone(),
+                failed_criteria: validated.failed.clone(),
+                blocked_criteria: validated.blocked.clone(),
+                weak: validated.weak.clone(),
+                reason: reason.clone(),
+                awaiting_attestation: false,
+                blocked_by_failure_event_id: None,
+            };
+            let payload = serialize_eval_record(&record)?;
+            let event_id = append_event_tx(
+                tx,
+                EVENT_VERIFY_FAILED,
+                "task",
+                &task_id,
+                &actor,
+                &payload,
+                now,
+            )
+            .await?;
+            let note_body = format_failed_note(&actor, &validated, &reason);
+            let note = append_note_tx(tx, &task_id, &actor, &note_body, now).await?;
+            touch_task_updated_tx(tx, &task_id, now).await?;
+
+            CloseResult {
+                task_id: task_id.clone(),
+                closed: false,
+                outcome: CloseOutcome::Failed,
+                status: task.status,
+                verdict: None,
+                evaluation: Some(record),
+                pending_attestation: None,
+                event_id: Some(event_id),
+                note_seq: Some(note.seq),
+            }
+        }
+        EvaluationOutcome::Weak => {
+            let weak = validated
+                .weak
+                .clone()
+                .expect("Weak outcome guarantees weak criteria metadata");
+            let record = EvaluationRecord {
+                outcome: EvaluationOutcome::Weak,
+                derived: validated.derived,
+                criteria_digest: crit_digest,
+                context_digest: ctx_digest,
+                criteria: validated.criteria,
+                passed_criteria: validated.passed,
+                failed_criteria: Vec::new(),
+                blocked_criteria: validated.blocked,
+                weak: Some(weak.clone()),
+                reason: reason.clone(),
+                awaiting_attestation: false,
+                blocked_by_failure_event_id: None,
+            };
+            let payload = serialize_eval_record(&record)?;
+            let event_id = append_event_tx(
+                tx,
+                EVENT_VERIFY_WEAK,
+                "task",
+                &task_id,
+                &actor,
+                &payload,
+                now,
+            )
+            .await?;
+            let note_body = format_weak_note(&actor, &weak, &reason);
+            let note = append_note_tx(tx, &task_id, &actor, &note_body, now).await?;
+            touch_task_updated_tx(tx, &task_id, now).await?;
+
+            CloseResult {
+                task_id: task_id.clone(),
+                closed: false,
+                outcome: CloseOutcome::Weak,
+                status: task.status,
+                verdict: None,
+                evaluation: Some(record),
+                pending_attestation: None,
+                event_id: Some(event_id),
+                note_seq: Some(note.seq),
+            }
+        }
+        EvaluationOutcome::Unverifiable => {
+            // "Couldn't verify" never outranks a standing failed verdict
+            // for the same criteria + evidence context.
+            let standing_failure =
+                find_standing_failure_for_context_tx(tx, &task_id, &ctx_digest).await?;
+            let awaiting_attestation = standing_failure.is_none();
+
+            let record = EvaluationRecord {
+                outcome: EvaluationOutcome::Unverifiable,
+                derived: validated.derived,
+                criteria_digest: crit_digest,
+                context_digest: ctx_digest.clone(),
+                criteria: validated.criteria,
+                passed_criteria: validated.passed.clone(),
+                failed_criteria: Vec::new(),
+                blocked_criteria: validated.blocked.clone(),
+                weak: None,
+                reason: reason.clone(),
+                awaiting_attestation,
+                blocked_by_failure_event_id: standing_failure.clone(),
+            };
+            let payload = serialize_eval_record(&record)?;
+            let event_id = append_event_tx(
+                tx,
+                EVENT_VERIFY_UNVERIFIABLE,
+                "task",
+                &task_id,
+                &actor,
+                &payload,
+                now,
+            )
+            .await?;
+            let note_body = format_unverifiable_note(
+                &actor,
+                &validated.passed,
+                &validated.blocked,
+                awaiting_attestation,
+                standing_failure.as_deref(),
+                &reason,
+            );
+            let note = append_note_tx(tx, &task_id, &actor, &note_body, now).await?;
+            touch_task_updated_tx(tx, &task_id, now).await?;
+
+            let pending = if awaiting_attestation {
+                Some(PendingAttestation {
+                    event_id: event_id.clone(),
+                    recorded_at: format_system_time_rfc3339(now),
+                    context_digest: ctx_digest,
+                    passed_criteria: validated.passed,
+                    blocked_criteria: validated.blocked,
+                })
+            } else {
+                None
+            };
+
+            CloseResult {
+                task_id: task_id.clone(),
+                closed: false,
+                outcome: CloseOutcome::Unverifiable,
+                status: task.status,
+                verdict: None,
+                evaluation: Some(record),
+                pending_attestation: pending,
+                event_id: Some(event_id),
+                note_seq: Some(note.seq),
+            }
+        }
+    };
+
+    Ok(result)
+}
+
 // ---------------------------------------------------------------------------
 // Internal transaction helpers
 // ---------------------------------------------------------------------------
@@ -1044,6 +1069,7 @@ struct LockedTaskForClose {
     description: String,
     acceptance_criteria: String,
     status: String,
+    claimed_by: String,
 }
 
 struct RawVerificationEvent {
@@ -1069,7 +1095,7 @@ async fn lock_task_for_close_tx(
 ) -> Result<LockedTaskForClose, StoreError> {
     let row = tx
         .query_opt(
-            "SELECT title, description, acceptance_criteria, status \
+            "SELECT title, description, acceptance_criteria, status, claimed_by \
              FROM qm.tasks WHERE id = $1 FOR UPDATE",
             &[&task_id],
         )
@@ -1086,10 +1112,11 @@ async fn lock_task_for_close_tx(
         description: row.get(1),
         acceptance_criteria: row.get(2),
         status: row.get(3),
+        claimed_by: row.get(4),
     })
 }
 
-async fn load_task_notes_asc_tx(
+pub(crate) async fn load_task_notes_asc_tx(
     tx: &Transaction<'_>,
     task_id: &str,
 ) -> Result<Vec<TaskNote>, StoreError> {

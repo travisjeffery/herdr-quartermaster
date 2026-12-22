@@ -5,9 +5,15 @@ edition.workspace = true
 
 [dependencies]
 clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 qm-core = { path = "../qm-core" }
+qm-herdr = { path = "../qm-herdr" }
 qm-store = { path = "../qm-store" }
+
+[dev-dependencies]
+tokio-postgres.workspace = true
 
 [[bin]]
 name = "qm-schedule-runner"

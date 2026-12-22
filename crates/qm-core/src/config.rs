@@ -36,6 +36,88 @@ pub struct QmConfig {
     pub worktrees: Option<WorktreesSection>,
     #[serde(default)]
     pub agents: BTreeMap<String, AgentSection>,
+    #[serde(default)]
+    pub roles: BTreeMap<String, RoleSection>,
+    #[serde(default)]
+    pub schedules: BTreeMap<String, ScheduleConfig>,
+}
+
+/// `[roles.<name>]` section of `config.toml`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RoleSection {
+    #[serde(default)]
+    pub worktree: Option<bool>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub brief: Option<String>,
+    #[serde(default)]
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub instructions_file: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// `[schedules.<name>]` section of `config.toml`.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ScheduleConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub cron: Option<String>,
+    #[serde(default)]
+    pub every: Option<String>,
+    #[serde(default)]
+    pub timezone: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub description_file: Option<String>,
+    #[serde(default)]
+    pub repo: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub priority: Option<i32>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub lock: Option<String>,
+    #[serde(default)]
+    pub auto_dispatch: bool,
+}
+
+impl Default for ScheduleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cron: None,
+            every: None,
+            timezone: None,
+            title: None,
+            description: None,
+            description_file: None,
+            repo: None,
+            role: None,
+            agent: None,
+            model: None,
+            priority: None,
+            labels: Vec::new(),
+            lock: None,
+            auto_dispatch: false,
+        }
+    }
 }
 
 /// `[worktrees]` section of `config.toml`.
@@ -255,6 +337,80 @@ impl QmConfig {
             "task has no repo set and config has no default `repo` path".to_string(),
         ))
     }
+
+    /// Reports whether `role_name` runs inside a git worktree (`true`) or an
+    /// isolated worktree-free role directory (`false`).
+    ///
+    /// Built-in non-coding roles (`reviewer`, `investigator`, `rollout`) default
+    /// to `false` unless explicitly overridden with `worktree = true`.
+    pub fn role_uses_worktree(&self, role_name: Option<&str>) -> bool {
+        let Some(role) = role_name.map(str::trim).filter(|s| !s.is_empty()) else {
+            return true;
+        };
+        if let Some(section) = self.roles.get(role) {
+            if let Some(wt) = section.worktree {
+                return wt;
+            }
+        }
+        !matches!(role, "reviewer" | "investigator" | "rollout")
+    }
+
+    /// Resolves the agent kind for a scheduled or role-scoped dispatch.
+    ///
+    /// Precedence: explicit CLI override > schedule `agent` > role `agent` >
+    /// `default_worker_agent()`. Legacy `"auto"` entries in config fall through
+    /// because quota routing is dropped.
+    pub fn resolve_agent_for_role(
+        &self,
+        explicit_agent: Option<&str>,
+        schedule_agent: Option<&str>,
+        role_name: Option<&str>,
+    ) -> Result<String, DomainError> {
+        if let Some(explicit) = explicit_agent.map(str::trim).filter(|s| !s.is_empty()) {
+            return validate_agent_kind(explicit);
+        }
+        if let Some(sched) = schedule_agent
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        {
+            return validate_agent_kind(sched);
+        }
+        if let Some(role) = role_name.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(role_agent) = self
+                .roles
+                .get(role)
+                .and_then(|r| r.agent.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+            {
+                return validate_agent_kind(role_agent);
+            }
+        }
+        validate_agent_kind(&self.default_worker_agent())
+    }
+
+    /// Resolves an optional model override across CLI > schedule > role.
+    pub fn resolve_model_for_role(
+        &self,
+        explicit_model: Option<&str>,
+        schedule_model: Option<&str>,
+        role_name: Option<&str>,
+    ) -> Option<String> {
+        if let Some(m) = explicit_model.map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(m.to_string());
+        }
+        if let Some(m) = schedule_model.map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(m.to_string());
+        }
+        role_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|r| self.roles.get(r))
+            .and_then(|sec| sec.model.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    }
 }
 
 /// Validates an explicit agent kind name (rejects empty values, invalid syntax,
@@ -362,6 +518,59 @@ pub fn agent_name_for_task(task_id: &str) -> String {
         }
     }
     name
+}
+
+/// Maps a task ID and review round onto a distinct Herdr agent name
+/// (`rev-<base>-r<round>`, within `[a-z][a-z0-9_-]{0,31}`) guaranteed never to
+/// collide with the worker's [`agent_name_for_task`].
+pub fn reviewer_agent_name_for_task(task_id: &str, round: i32) -> String {
+    let base = agent_name_for_task(task_id);
+    let r = round.max(1);
+    let suffix = format!("-r{r}");
+    let prefix = "rev-";
+    let max_base = 32usize.saturating_sub(prefix.len() + suffix.len());
+    let mut clipped = base;
+    if clipped.len() > max_base {
+        clipped.truncate(max_base);
+        while clipped.ends_with('-') && clipped.len() > 1 {
+            clipped.pop();
+        }
+    }
+    if clipped.is_empty() {
+        clipped = "task".to_string();
+    }
+    format!("{prefix}{clipped}{suffix}")
+}
+
+/// Splits a schedule markdown body at the first `## Acceptance` (or
+/// `## Acceptance Criteria`) heading so scheduled tasks populate first-class
+/// `acceptance_criteria` for Phase 3 verification.
+pub fn split_schedule_acceptance(markdown: &str) -> (String, String) {
+    let mut desc_lines: Vec<&str> = Vec::new();
+    let mut acc_lines: Vec<&str> = Vec::new();
+    let mut in_acceptance = false;
+
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if !in_acceptance {
+            let lower = trimmed.to_ascii_lowercase();
+            if lower == "## acceptance" || lower == "## acceptance criteria" {
+                in_acceptance = true;
+                continue;
+            }
+            desc_lines.push(line);
+        } else if trimmed.starts_with("## ") {
+            in_acceptance = false;
+            desc_lines.push(line);
+        } else {
+            acc_lines.push(line);
+        }
+    }
+
+    (
+        desc_lines.join("\n").trim().to_string(),
+        acc_lines.join("\n").trim().to_string(),
+    )
 }
 
 /// Collapses any run of non-alphanumeric characters to `-` in lowercase.

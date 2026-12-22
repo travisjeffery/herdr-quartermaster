@@ -7,7 +7,9 @@ use crate::close::{
     build_evaluation_skeleton, validate_attest_caller_context, CriteriaSet, EvaluationSkeleton,
     EvidencePointers, PendingAttestation, TaskEvaluationEntry, QM_WORKER_TASK_ENV,
 };
+use crate::messages::PrimeSiblingInbox;
 use crate::models::{CloseVerdict, TaskClaim, TaskHold, TaskNote, DEP_BLOCKS};
+use crate::review::ReviewLoop;
 
 /// Canonical `qm.events` kind recorded whenever a task is dispatched into Herdr.
 pub const EVENT_TASK_DISPATCHED: &str = "task.dispatched";
@@ -199,6 +201,10 @@ pub struct PrimeData {
     pub latest_evaluation: Option<TaskEvaluationEntry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_attestation: Option<PendingAttestation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_loop: Option<ReviewLoop>,
+    #[serde(default, skip_serializing_if = "PrimeSiblingInbox::is_empty")]
+    pub siblings: PrimeSiblingInbox,
     pub worker: WorkerIdentity,
     pub created_at: String,
     pub updated_at: String,
@@ -221,6 +227,8 @@ impl PrimeData {
             context_digest: self.context_digest.clone(),
             latest_evaluation: self.latest_evaluation.clone(),
             pending_attestation: self.pending_attestation.clone(),
+            review_loop: self.review_loop.clone(),
+            siblings: self.siblings.clone(),
             worker: self.worker.clone(),
             evaluation_skeleton: build_evaluation_skeleton(&self.criteria),
         }
@@ -244,6 +252,10 @@ pub struct VerifyPrimeData {
     pub latest_evaluation: Option<TaskEvaluationEntry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_attestation: Option<PendingAttestation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_loop: Option<ReviewLoop>,
+    #[serde(default, skip_serializing_if = "PrimeSiblingInbox::is_empty")]
+    pub siblings: PrimeSiblingInbox,
     pub worker: WorkerIdentity,
     pub evaluation_skeleton: EvaluationSkeleton,
 }

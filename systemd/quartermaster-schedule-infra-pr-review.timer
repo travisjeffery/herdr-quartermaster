@@ -1,0 +1,12 @@
+[Unit]
+Description=quartermaster: weekday hourly coworker PR review sweep (infra-pr-review)
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* *:00:00 America/New_York
+# Hourly weekday sweep: do not burst on wake outside weekday hours.
+Persistent=false
+AccuracySec=1min
+Unit=quartermaster-schedule@infra-pr-review.service
+
+[Install]
+WantedBy=timers.target
