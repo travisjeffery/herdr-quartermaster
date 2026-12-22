@@ -12,8 +12,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use qm_herdr::{
-    prepare_task_worktree, HerdrBackend, HerdrError, OpenPaneRequest, StartAgentRequest,
-    WorktreePrep, DEFAULT_AGENT_START_TIMEOUT_MS,
+    ensure_agy_trusted_workspace_for_agent, prepare_task_worktree, HerdrBackend, HerdrError,
+    OpenPaneRequest, StartAgentRequest, WorktreePrep, DEFAULT_AGENT_START_TIMEOUT_MS,
 };
 use qm_store::{
     agent_name_for_task, clean_labels, expand_home, is_valid_schedule_name, resolve_repo_path,
@@ -746,6 +746,10 @@ async fn launch_scheduled_task(
             .map(|(_, p)| p.display().to_string());
         (dir.to_string_lossy().to_string(), String::new(), repo_ref)
     };
+
+    // Seed `agy` folder trust for the exact working directory before opening
+    // the pane or starting the agent. Non-`agy` kinds are a no-op.
+    ensure_agy_trusted_workspace_for_agent(&sched.agent_kind, Path::new(&workdir), None)?;
 
     // Render prime snapshot AS the worker (with QUARTERMASTER_TASK=<id> armed).
     let prime_data = writer

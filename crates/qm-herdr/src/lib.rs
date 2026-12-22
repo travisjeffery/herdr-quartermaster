@@ -9,6 +9,7 @@ pub mod client;
 pub mod error;
 pub mod protocol;
 pub mod runner;
+pub mod trust;
 pub mod worktree;
 
 pub use client::{HerdrSocketClient, DEFAULT_AGENT_START_TIMEOUT_MS, DEFAULT_RPC_TIMEOUT};
@@ -23,6 +24,11 @@ pub use runner::{
     OpenPaneRequest, OpenedPane, ReadinessPolicy, RunningAgent, SocketHerdrBackend,
     StartAgentRequest, DEFAULT_READY_INITIAL_BACKOFF, DEFAULT_READY_MAX_BACKOFF,
     DEFAULT_READY_TIMEOUT, QM_DISPATCH_READY_BACKOFF_MS_ENV, QM_DISPATCH_READY_TIMEOUT_MS_ENV,
+};
+pub use trust::{
+    ensure_agy_trusted_workspace, ensure_agy_trusted_workspace_for_agent, is_agy_agent_kind,
+    resolve_agy_settings_path, AgyTrustOutcome, AGY_AGENT_KIND, AGY_SETTINGS_REL_PATH,
+    AGY_TRUSTED_WORKSPACES_KEY, QM_AGY_SETTINGS_PATH_ENV,
 };
 pub use worktree::{
     list_git_worktrees, parse_worktree_porcelain, prepare_task_worktree, worktree_target_path,

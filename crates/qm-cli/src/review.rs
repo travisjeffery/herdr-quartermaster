@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use qm_herdr::{
-    HerdrBackend, HerdrError, OpenPaneRequest, RunningAgent, StartAgentRequest,
-    DEFAULT_AGENT_START_TIMEOUT_MS,
+    ensure_agy_trusted_workspace_for_agent, HerdrBackend, HerdrError, OpenPaneRequest,
+    RunningAgent, StartAgentRequest, DEFAULT_AGENT_START_TIMEOUT_MS,
 };
 use qm_store::{
     agent_name_for_task, is_valid_head_sha, require_head_sha, resolve_repo_path,
@@ -408,6 +408,8 @@ pub async fn execute_review_start(
         work_dispatch.as_ref(),
     )?;
     let workdir_str = workdir.to_string_lossy().to_string();
+
+    ensure_agy_trusted_workspace_for_agent(&kind, &workdir, None)?;
 
     // Re-read prime_data after recording the review round so the brief includes
     // the newly opened review loop/round + fresh evaluation skeleton.

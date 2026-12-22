@@ -2797,3 +2797,485 @@ directory = "{wt}"
         panic!("dispatch_readiness_retry_and_loud_failure_visible_in_cli_catchup failed: {msg}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dispatch_agy_folder_trust_seeding_end_to_end_via_cli() {
+    let Some((host, user)) =
+        scratch_socket_or_skip("dispatch_agy_folder_trust_seeding_end_to_end_via_cli")
+    else {
+        return;
+    };
+    if !ensure_database(&host, &user, DEFAULT_CLI_TEST_DB)
+        .await
+        .expect("ensure cli test database")
+    {
+        eprintln!(
+            "skipping dispatch_agy_folder_trust_seeding_end_to_end_via_cli: cannot connect to {host}"
+        );
+        return;
+    }
+
+    let mut pg_cfg = PgConfig::new();
+    pg_cfg.host(&host);
+    pg_cfg.dbname(DEFAULT_CLI_TEST_DB);
+    pg_cfg.user(&user);
+    let (admin, conn) = pg_cfg.connect(NoTls).await.expect("connect cli admin");
+    let _driver = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    admin
+        .execute("SELECT pg_advisory_lock($1)", &[&CLI_TEST_LOCK_KEY])
+        .await
+        .expect("acquire cli test lock");
+    admin
+        .batch_execute("DROP SCHEMA IF EXISTS qm CASCADE")
+        .await
+        .expect("reset qm schema");
+
+    let tmp = make_temp_dir("dispatch-agy-trust-e2e");
+    let repo_dir = tmp.join("sample-repo");
+    let wt_root = tmp.join("worktrees");
+    let agy_settings_path = tmp.join("fake-home/.gemini/antigravity-cli/settings.json");
+    init_scratch_git_repo(&repo_dir);
+
+    let cfg_path = tmp.join("config.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"
+repo = "{repo}"
+worker_agent = "claude"
+branch_prefix = "tj/"
+base_branch = "main"
+
+[repos]
+sample-repo = "{repo}"
+
+[worktrees]
+directory = "{wt}"
+"#,
+            repo = repo_dir.display(),
+            wt = wt_root.display(),
+        ),
+    )
+    .unwrap();
+
+    #[derive(Default)]
+    struct TrustCheckFakeHerdr {
+        next_ws: usize,
+        agents: BTreeMap<String, Value>,
+        workspaces: Vec<Value>,
+        agy_start_checks: Vec<(String, bool)>,
+    }
+
+    let sock_path = tmp.join("fake-herdr-trust.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind fake herdr socket");
+    let state = Arc::new(Mutex::new(TrustCheckFakeHerdr::default()));
+    let state_srv = Arc::clone(&state);
+    let settings_srv = agy_settings_path.clone();
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let st = Arc::clone(&state_srv);
+            let settings_check = settings_srv.clone();
+            tokio::spawn(async move {
+                let (reader, mut writer) = stream.into_split();
+                let mut buf_reader = BufReader::new(reader);
+                let mut line = String::new();
+                if buf_reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                    return;
+                };
+                let id = req["id"].as_str().unwrap_or("").to_string();
+                let method = req["method"].as_str().unwrap_or("").to_string();
+                let params = req["params"].clone();
+
+                let resp = {
+                    let mut guard = st.lock().unwrap();
+                    match method.as_str() {
+                        "agent.list" => json!({
+                            "id": id,
+                            "result": {
+                                "type": "agent_list",
+                                "agents": guard.agents.values().cloned().collect::<Vec<_>>()
+                            }
+                        }),
+                        "workspace.list" => json!({
+                            "id": id,
+                            "result": {
+                                "type": "workspace_list",
+                                "workspaces": guard.workspaces
+                            }
+                        }),
+                        "workspace.create" => {
+                            guard.next_ws += 1;
+                            let n = guard.next_ws;
+                            let ws_id = format!("w{n}");
+                            let tab_id = format!("{ws_id}:t1");
+                            let pane_id = format!("{ws_id}:p1");
+                            let cwd = params["cwd"].as_str().unwrap_or("").to_string();
+                            let label = params["label"].as_str().unwrap_or("").to_string();
+                            let ws_info = json!({
+                                "workspace_id": ws_id,
+                                "label": label,
+                                "focused": false,
+                                "pane_count": 1,
+                                "tab_count": 1,
+                                "active_tab_id": tab_id,
+                                "worktree": {
+                                    "repo_key": "sample-repo",
+                                    "repo_name": "sample-repo",
+                                    "repo_root": cwd,
+                                    "checkout_path": cwd,
+                                    "is_linked_worktree": true
+                                }
+                            });
+                            guard.workspaces.push(ws_info.clone());
+                            json!({
+                                "id": id,
+                                "result": {
+                                    "workspace": ws_info,
+                                    "tab": { "tab_id": tab_id, "workspace_id": ws_id, "label": label },
+                                    "root_pane": { "pane_id": pane_id, "workspace_id": ws_id, "tab_id": tab_id, "cwd": cwd }
+                                }
+                            })
+                        }
+                        "tab.create" => {
+                            let ws_id = params["workspace_id"].as_str().unwrap_or("w1").to_string();
+                            let tab_id = format!("{ws_id}:t2");
+                            let pane_id = format!("{ws_id}:p2");
+                            let cwd = params["cwd"].as_str().unwrap_or("").to_string();
+                            json!({
+                                "id": id,
+                                "result": {
+                                    "tab": { "tab_id": tab_id, "workspace_id": ws_id, "label": "tab" },
+                                    "root_pane": { "pane_id": pane_id, "workspace_id": ws_id, "tab_id": tab_id, "cwd": cwd }
+                                }
+                            })
+                        }
+                        "agent.start" => {
+                            let name = params["name"].as_str().unwrap_or("").to_string();
+                            let kind = params["kind"].as_str().unwrap_or("").to_string();
+                            let pane_id = params["pane_id"].as_str().unwrap_or("").to_string();
+                            let ws_id = pane_id.split(':').next().unwrap_or("w1").to_string();
+                            let cwd = guard
+                                .workspaces
+                                .iter()
+                                .find(|w| w["workspace_id"] == ws_id)
+                                .and_then(|w| w["worktree"]["checkout_path"].as_str())
+                                .unwrap_or("")
+                                .to_string();
+
+                            // Simulate agy checking trustedWorkspaces at startup time.
+                            if kind == "agy" {
+                                let trusted = fs::read_to_string(&settings_check)
+                                    .ok()
+                                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                                    .and_then(|v| v["trustedWorkspaces"].as_array().cloned())
+                                    .is_some_and(|arr| {
+                                        arr.iter().any(|entry| entry.as_str() == Some(cwd.as_str()))
+                                    });
+                                guard.agy_start_checks.push((cwd.clone(), trusted));
+                                if !trusted {
+                                    json!({
+                                        "id": id,
+                                        "error": {
+                                            "code": "agent_not_ready",
+                                            "message": "blocked on folder-trust prompt"
+                                        }
+                                    })
+                                } else {
+                                    let agent = json!({
+                                        "name": name,
+                                        "agent": kind,
+                                        "agent_status": "idle",
+                                        "pane_id": pane_id,
+                                        "tab_id": format!("{ws_id}:t1"),
+                                        "workspace_id": ws_id,
+                                        "cwd": cwd,
+                                        "interactive_ready": true
+                                    });
+                                    guard.agents.insert(name, agent.clone());
+                                    json!({
+                                        "id": id,
+                                        "result": {
+                                            "agent": agent,
+                                            "argv": params.get("args").cloned().unwrap_or_else(|| json!([]))
+                                        }
+                                    })
+                                }
+                            } else {
+                                let agent = json!({
+                                    "name": name,
+                                    "agent": kind,
+                                    "agent_status": "idle",
+                                    "pane_id": pane_id,
+                                    "tab_id": format!("{ws_id}:t1"),
+                                    "workspace_id": ws_id,
+                                    "cwd": cwd,
+                                    "interactive_ready": true
+                                });
+                                guard.agents.insert(name, agent.clone());
+                                json!({
+                                    "id": id,
+                                    "result": {
+                                        "agent": agent,
+                                        "argv": params.get("args").cloned().unwrap_or_else(|| json!([]))
+                                    }
+                                })
+                            }
+                        }
+                        "agent.get" => {
+                            let target = params["target"].as_str().unwrap_or("");
+                            if let Some(agent) = guard.agents.get(target).cloned() {
+                                json!({ "id": id, "result": { "agent": agent } })
+                            } else {
+                                json!({
+                                    "id": id,
+                                    "error": { "code": "agent_not_found", "message": "not found" }
+                                })
+                            }
+                        }
+                        "agent.prompt" => {
+                            let target = params["target"].as_str().unwrap_or("");
+                            json!({
+                                "id": id,
+                                "result": { "agent": { "name": target, "agent_status": "working" } }
+                            })
+                        }
+                        _ => json!({ "id": id, "result": {} }),
+                    }
+                };
+                let mut out = serde_json::to_vec(&resp).unwrap();
+                out.push(b'\n');
+                let _ = writer.write_all(&out).await;
+                let _ = writer.flush().await;
+            });
+        }
+    });
+
+    let run_cli = |args: &[&str]| {
+        Command::new(bin_path())
+            .args(args)
+            .env("QM_PG_SOCKET", &host)
+            .env("QM_PG_DB", DEFAULT_CLI_TEST_DB)
+            .env("QM_PG_USER", &user)
+            .env("QM_CONFIG", &cfg_path)
+            .env("QM_WORKTREES_DIR", &wt_root)
+            .env("QM_AGY_SETTINGS_PATH", &agy_settings_path)
+            .env("HERDR_SOCKET_PATH", &sock_path)
+            .env("QM_DISPATCH_READY_TIMEOUT_MS", "200")
+            .env("QM_DISPATCH_READY_BACKOFF_MS", "20")
+            .env_remove("HERDR_SESSION")
+            .env_remove("QUARTERMASTER_TASK")
+            .output()
+            .expect("spawn quartermaster-rs")
+    };
+
+    let res: Result<(), String> = (|| {
+        if !run_cli(&["init"]).status.success() {
+            return Err("init failed".to_string());
+        }
+
+        // 1. Non-agy dispatch (`claude`) writes nothing to agy settings.
+        let t_claude: Value = serde_json::from_slice(
+            &run_cli(&[
+                "create",
+                "Claude dispatch task",
+                "--repo",
+                "sample-repo",
+                "--json",
+            ])
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        let t_claude_id = t_claude["id"].as_str().ok_or("missing id")?.to_string();
+        let d_claude = run_cli(&["dispatch", &t_claude_id, "--agent", "claude", "--json"]);
+        if !d_claude.status.success() {
+            return Err(format!(
+                "claude dispatch failed: {}",
+                String::from_utf8_lossy(&d_claude.stderr)
+            ));
+        }
+        if agy_settings_path.exists() {
+            return Err("non-agy dispatch must not create agy settings file".to_string());
+        }
+
+        // 2. First agy dispatch creates real git worktree and seeds settings before agent.start.
+        let t_agy1: Value = serde_json::from_slice(
+            &run_cli(&[
+                "create",
+                "First agy dispatch",
+                "--repo",
+                "sample-repo",
+                "--json",
+            ])
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        let t_agy1_id = t_agy1["id"].as_str().ok_or("missing id")?.to_string();
+        let d_agy1 = run_cli(&["dispatch", &t_agy1_id, "--agent", "agy", "--json"]);
+        if !d_agy1.status.success() {
+            return Err(format!(
+                "first agy dispatch failed: {}",
+                String::from_utf8_lossy(&d_agy1.stderr)
+            ));
+        }
+        let d_agy1_json: Value =
+            serde_json::from_slice(&d_agy1.stdout).map_err(|e| e.to_string())?;
+        let wt1 = d_agy1_json["worktree_path"]
+            .as_str()
+            .ok_or("missing worktree_path")?
+            .to_string();
+        if !Path::new(&wt1).is_dir() {
+            return Err(format!("expected real worktree dir at {wt1}"));
+        }
+        let raw1 = fs::read_to_string(&agy_settings_path).map_err(|e| e.to_string())?;
+        let val1: Value = serde_json::from_str(&raw1).map_err(|e| e.to_string())?;
+        if val1["trustedWorkspaces"] != json!([wt1]) {
+            return Err(format!(
+                "unexpected trustedWorkspaces after first seed: {val1}"
+            ));
+        }
+
+        // 3. Preserve unrelated settings byte-for-byte on append, and no duplicate on worktree reuse.
+        let custom_settings = concat!(
+            "{\n",
+            "  \"zeta\": \"keep\",\n",
+            "  \"alpha\": [1, 2],\n",
+            "  \"trustedWorkspaces\": [\n",
+            "    \"/home/tj/Existing\"\n",
+            "  ]\n",
+            "}"
+        );
+        fs::write(&agy_settings_path, custom_settings).map_err(|e| e.to_string())?;
+
+        let t_agy2: Value = serde_json::from_slice(
+            &run_cli(&[
+                "create",
+                "Reuse agy worktree",
+                "--repo",
+                "sample-repo",
+                "--json",
+            ])
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        let t_agy2_id = t_agy2["id"].as_str().ok_or("missing id")?.to_string();
+        let d_agy2a = run_cli(&["dispatch", &t_agy2_id, "--agent", "agy", "--json"]);
+        if !d_agy2a.status.success() {
+            return Err(format!(
+                "second agy dispatch failed: {}",
+                String::from_utf8_lossy(&d_agy2a.stderr)
+            ));
+        }
+        let d_agy2a_json: Value =
+            serde_json::from_slice(&d_agy2a.stdout).map_err(|e| e.to_string())?;
+        let wt2 = d_agy2a_json["worktree_path"]
+            .as_str()
+            .ok_or("missing wt2")?
+            .to_string();
+        let after_2a = fs::read_to_string(&agy_settings_path).map_err(|e| e.to_string())?;
+        let expected_2a = custom_settings.replacen(
+            "    \"/home/tj/Existing\"\n",
+            &format!("    \"/home/tj/Existing\",\n    \"{wt2}\"\n"),
+            1,
+        );
+        if after_2a != expected_2a {
+            return Err(format!(
+                "settings not preserved byte-for-byte:\ngot:\n{after_2a}\nexpected:\n{expected_2a}"
+            ));
+        }
+
+        // Simulate stopped pane so re-dispatch reuses the existing git worktree.
+        state.lock().unwrap().agents.clear();
+        let d_agy2b = run_cli(&["dispatch", &t_agy2_id, "--agent", "agy", "--json"]);
+        if !d_agy2b.status.success() {
+            return Err(format!(
+                "re-dispatch reusing worktree failed: {}",
+                String::from_utf8_lossy(&d_agy2b.stderr)
+            ));
+        }
+        let d_agy2b_json: Value =
+            serde_json::from_slice(&d_agy2b.stdout).map_err(|e| e.to_string())?;
+        if d_agy2b_json["worktree_reused"] != true {
+            return Err(format!("expected worktree_reused=true: {d_agy2b_json}"));
+        }
+        let after_2b = fs::read_to_string(&agy_settings_path).map_err(|e| e.to_string())?;
+        if after_2b != after_2a {
+            return Err("idempotent re-dispatch altered settings file".to_string());
+        }
+
+        // Confirm every fake agy agent.start saw the worktree already trusted.
+        {
+            let guard = state.lock().unwrap();
+            if guard.agy_start_checks.len() != 3
+                || !guard.agy_start_checks.iter().all(|(_, ok)| *ok)
+            {
+                return Err(format!(
+                    "expected all 3 agy starts to see trusted worktree, got: {:?}",
+                    guard.agy_start_checks
+                ));
+            }
+        }
+
+        // 4. Unparseable existing settings file fails dispatch loudly and leaves file untouched.
+        let broken = "{ unparseable json !!!";
+        fs::write(&agy_settings_path, broken).map_err(|e| e.to_string())?;
+        let t_agy3: Value = serde_json::from_slice(
+            &run_cli(&[
+                "create",
+                "Broken settings agy task",
+                "--repo",
+                "sample-repo",
+                "--json",
+            ])
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        let t_agy3_id = t_agy3["id"].as_str().ok_or("missing id")?.to_string();
+        let d_agy3 = run_cli(&["dispatch", &t_agy3_id, "--agent", "agy"]);
+        if d_agy3.status.success() {
+            return Err(
+                "dispatch with unparseable settings file unexpectedly succeeded".to_string(),
+            );
+        }
+        let stderr3 = String::from_utf8_lossy(&d_agy3.stderr);
+        if !stderr3.contains(&agy_settings_path.display().to_string())
+            || !stderr3.contains("invalid JSON")
+        {
+            return Err(format!(
+                "expected error naming settings file and JSON parse issue, got: {stderr3}"
+            ));
+        }
+        let still_broken = fs::read_to_string(&agy_settings_path).map_err(|e| e.to_string())?;
+        if still_broken != broken {
+            return Err("unparseable settings file was modified".to_string());
+        }
+        let t_agy3_detail: Value =
+            serde_json::from_slice(&run_cli(&["task", &t_agy3_id, "--json"]).stdout)
+                .map_err(|e| e.to_string())?;
+        if t_agy3_detail["status"] != "open" || t_agy3_detail["claim"]["claimed_by"] != "" {
+            return Err(format!(
+                "expected claim rollback on trust-seed failure, got: {t_agy3_detail}"
+            ));
+        }
+
+        Ok(())
+    })();
+
+    server_task.abort();
+    let _ = fs::remove_dir_all(&tmp);
+    let _ = admin
+        .execute("SELECT pg_advisory_unlock($1)", &[&CLI_TEST_LOCK_KEY])
+        .await;
+
+    if let Err(msg) = res {
+        panic!("dispatch_agy_folder_trust_seeding_end_to_end_via_cli failed: {msg}");
+    }
+}

@@ -25,6 +25,10 @@ pub enum HerdrError {
         stderr: String,
     },
     InvalidInput(String),
+    AgyTrust {
+        path: PathBuf,
+        message: String,
+    },
     Io {
         context: String,
         source: std::io::Error,
@@ -68,6 +72,11 @@ impl fmt::Display for HerdrError {
                 }
             }
             Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
+            Self::AgyTrust { path, message } => write!(
+                f,
+                "failed to seed agy folder trust in {}: {message}",
+                path.display()
+            ),
             Self::Io { context, source } => write!(f, "{context}: {source}"),
         }
     }
