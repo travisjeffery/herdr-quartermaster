@@ -1,0 +1,422 @@
+use std::fmt::Write as _;
+
+use qm_store::{
+    CatchupData, ConfigCheck, DigestCheckResult, ScheduleEntry, SchemaStatus, TableCounts,
+    TaskDetail, TaskSummary,
+};
+use serde::Serialize;
+
+#[derive(Debug, Serialize)]
+pub struct DoctorConnection {
+    pub socket: String,
+    pub database: String,
+    pub user: String,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DoctorReport {
+    pub ok: bool,
+    pub connection: DoctorConnection,
+    pub schema: SchemaStatus,
+    pub counts: TableCounts,
+    pub config: ConfigCheck,
+    pub digest_check: DigestCheckResult,
+}
+
+pub fn render_tasks(tasks: &[TaskSummary]) -> String {
+    if tasks.is_empty() {
+        return "No tasks found.\n".to_string();
+    }
+
+    let id_w = tasks
+        .iter()
+        .map(|t| t.id.len())
+        .max()
+        .unwrap_or(2)
+        .max("ID".len());
+    let status_w = tasks
+        .iter()
+        .map(|t| t.status.len())
+        .max()
+        .unwrap_or(6)
+        .max("STATUS".len());
+    let repo_w = tasks
+        .iter()
+        .map(|t| t.repo.as_deref().unwrap_or("-").len())
+        .max()
+        .unwrap_or(4)
+        .max("REPO".len());
+    let assignee_w = tasks
+        .iter()
+        .map(|t| non_empty_or(&t.assignee, "-").len())
+        .max()
+        .unwrap_or(8)
+        .max("ASSIGNEE".len());
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{:<id_w$}  PRI  {:<status_w$}  {:<repo_w$}  {:<assignee_w$}  TITLE",
+        "ID", "STATUS", "REPO", "ASSIGNEE"
+    );
+    for t in tasks {
+        let repo = t.repo.as_deref().unwrap_or("-");
+        let assignee = non_empty_or(&t.assignee, "-");
+        let _ = writeln!(
+            out,
+            "{:<id_w$}  P{:<2}  {:<status_w$}  {:<repo_w$}  {:<assignee_w$}  {}",
+            t.id,
+            t.priority,
+            t.status,
+            repo,
+            assignee,
+            single_line(&t.title)
+        );
+    }
+    let _ = writeln!(out, "\n{} task(s)", tasks.len());
+    out
+}
+
+pub fn render_task_detail(task: &TaskDetail) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "{}  {}", task.id, single_line(&task.title));
+    let _ = writeln!(
+        out,
+        "Status:   {}  (P{}, {}, {})",
+        task.status, task.priority, task.issue_type, task.task_kind
+    );
+    if let Some(repo) = &task.repo {
+        let _ = writeln!(out, "Repo:     {repo}");
+    }
+    if !task.assignee.is_empty() {
+        let _ = writeln!(out, "Assignee: {}", task.assignee);
+    }
+    if let Some(parent) = &task.parent_id {
+        let _ = writeln!(out, "Parent:   {parent}");
+    }
+    if task.pinned {
+        let _ = writeln!(out, "Pinned:   true");
+    }
+    if let Some(defer) = &task.defer_until {
+        let _ = writeln!(out, "Defer:    {defer}");
+    }
+    let _ = writeln!(out, "Created:  {}", task.created_at);
+    let _ = writeln!(out, "Updated:  {}", task.updated_at);
+    if let Some(closed_at) = &task.closed_at {
+        let _ = writeln!(out, "Closed:   {closed_at}");
+    }
+    if !task.close_reason.is_empty() {
+        let _ = writeln!(out, "Reason:   {}", single_line(&task.close_reason));
+    }
+
+    if !task.labels.is_empty() {
+        let _ = writeln!(out, "Labels:   {}", task.labels.join(", "));
+    }
+
+    if !task.description.trim().is_empty() {
+        let _ = writeln!(out, "\nDescription:\n{}", task.description.trim_end());
+    }
+    if !task.acceptance_criteria.trim().is_empty() {
+        let _ = writeln!(
+            out,
+            "\nAcceptance criteria:\n{}",
+            task.acceptance_criteria.trim_end()
+        );
+    }
+    if !task.design.trim().is_empty() {
+        let _ = writeln!(out, "\nDesign:\n{}", task.design.trim_end());
+    }
+
+    let _ = writeln!(out, "\nDependencies ({}):", task.dependencies.len());
+    if task.dependencies.is_empty() {
+        let _ = writeln!(out, "  (none)");
+    } else {
+        for dep in &task.dependencies {
+            let suffix = if dep.is_external {
+                " [external]".to_string()
+            } else if let Some(st) = &dep.depends_on_status {
+                format!(" ({st})")
+            } else {
+                String::new()
+            };
+            let _ = writeln!(out, "  {} -> {}{}", dep.dep_type, dep.depends_on, suffix);
+        }
+    }
+
+    let _ = writeln!(
+        out,
+        "\nNotes (showing {} of {}, newest first):",
+        task.notes.len(),
+        task.total_notes
+    );
+    if task.notes.is_empty() {
+        let _ = writeln!(out, "  (none)");
+    } else {
+        for note in &task.notes {
+            let actor = non_empty_or(&note.actor, "unknown");
+            let _ = writeln!(out, "  #{}  {}  {}", note.seq, note.created_at, actor);
+            for line in note.body.trim_end().lines() {
+                let _ = writeln!(out, "    {line}");
+            }
+        }
+    }
+
+    out
+}
+
+pub fn render_catchup(data: &CatchupData) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Open tasks by status ({} total):",
+        data.total_non_closed
+    );
+    if data.status_counts.is_empty() {
+        let _ = writeln!(out, "  (none)");
+    } else {
+        let preferred = ["needs_me", "in_progress", "blocked", "open", "paused"];
+        for st in preferred {
+            if let Some(count) = data.status_counts.get(st) {
+                let _ = writeln!(out, "  {st:<12} {count}");
+            }
+        }
+        for (st, count) in &data.status_counts {
+            if !preferred.contains(&st.as_str()) {
+                let _ = writeln!(out, "  {st:<12} {count}");
+            }
+        }
+    }
+
+    let _ = writeln!(out, "\nNeeds you ({}):", data.needs_you_count);
+    if data.needs_you.is_empty() {
+        let _ = writeln!(out, "  (none)");
+    } else {
+        for item in &data.needs_you {
+            let kind = item
+                .decision_kind
+                .as_deref()
+                .map(|k| format!(" [{k}]"))
+                .unwrap_or_default();
+            let repo = item
+                .repo
+                .as_deref()
+                .map(|r| format!(" ({r})"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "  {}  P{}{}{}  {}",
+                item.id,
+                item.priority,
+                kind,
+                repo,
+                single_line(&item.title)
+            );
+            if let Some(q) = &item.question {
+                let _ = writeln!(out, "    ask: {}", truncate(&single_line(q), 140));
+            }
+        }
+    }
+
+    if !data.other_open_decisions.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nOther open decisions ({}):",
+            data.other_open_decisions_count
+        );
+        for dec in &data.other_open_decisions {
+            let task = dec.task_id.as_deref().unwrap_or("-");
+            let status = dec
+                .task_status
+                .as_deref()
+                .map(|s| format!(" ({s})"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "  {}  [{}]  task={}{}  {}",
+                dec.id,
+                dec.kind,
+                task,
+                status,
+                truncate(&single_line(&dec.question), 100)
+            );
+        }
+    }
+
+    let _ = writeln!(out, "\nRecently closed ({}):", data.recently_closed.len());
+    if data.recently_closed.is_empty() {
+        let _ = writeln!(out, "  (none)");
+    } else {
+        let id_w = data
+            .recently_closed
+            .iter()
+            .map(|t| t.id.len())
+            .max()
+            .unwrap_or(2);
+        for task in &data.recently_closed {
+            let closed = task.closed_at.as_deref().unwrap_or("-");
+            let _ = writeln!(
+                out,
+                "  {:<27}  {:<id_w$}  {}",
+                closed,
+                task.id,
+                single_line(&task.title)
+            );
+        }
+    }
+
+    out
+}
+
+pub fn render_schedules(entries: &[ScheduleEntry]) -> String {
+    if entries.is_empty() {
+        return "No schedules found.\n".to_string();
+    }
+
+    let name_w = entries
+        .iter()
+        .map(|s| s.name.len())
+        .max()
+        .unwrap_or(4)
+        .max("NAME".len());
+    let outcome_w = entries
+        .iter()
+        .map(|s| s.last_outcome.as_deref().unwrap_or("-").len())
+        .max()
+        .unwrap_or(12)
+        .max("LAST OUTCOME".len());
+    let eval_w = entries
+        .iter()
+        .map(|s| s.last_eval_at.as_deref().unwrap_or("-").len())
+        .max()
+        .unwrap_or(9)
+        .max("LAST EVAL".len());
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{:<name_w$}  CONFIG  {:<outcome_w$}  {:<eval_w$}  LAST TASK",
+        "NAME", "LAST OUTCOME", "LAST EVAL"
+    );
+    for entry in entries {
+        let cfg = if entry.configured { "yes" } else { "no" };
+        let outcome = entry.last_outcome.as_deref().unwrap_or("-");
+        let eval = entry.last_eval_at.as_deref().unwrap_or("-");
+        let task = entry.last_task_id.as_deref().unwrap_or("-");
+        let _ = writeln!(
+            out,
+            "{:<name_w$}  {:<6}  {:<outcome_w$}  {:<eval_w$}  {}",
+            entry.name, cfg, outcome, eval, task
+        );
+    }
+    out
+}
+
+pub fn render_doctor(report: &DoctorReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Connection: ok (socket={}, db={}, user={}, read_only={})",
+        report.connection.socket,
+        report.connection.database,
+        report.connection.user,
+        report.connection.read_only
+    );
+
+    let schema_state = if report.schema.is_supported() {
+        "ok"
+    } else {
+        "FAIL"
+    };
+    let _ = writeln!(
+        out,
+        "Schema:     {schema_state} (max={}, expected={}, applied={} versions)",
+        report.schema.max_version,
+        report.schema.expected_version,
+        report.schema.versions.len()
+    );
+
+    let _ = writeln!(
+        out,
+        "Counts:     tasks={}, notes={}, plans={}, delegations={}",
+        report.counts.tasks, report.counts.notes, report.counts.plans, report.counts.delegations
+    );
+
+    if report.config.ok {
+        let store_desc = match &report.config.store {
+            Some(s) => format!(
+                "backend={}, socket={}",
+                s.backend.as_deref().unwrap_or("-"),
+                s.socket_dir.as_deref().unwrap_or("-")
+            ),
+            None => "no [store] section".to_string(),
+        };
+        let _ = writeln!(
+            out,
+            "Config:     ok ({}, {} repos, profiles=[{}], {})",
+            report.config.path,
+            report.config.repo_keys.len(),
+            report.config.profile_names.join(", "),
+            store_desc
+        );
+    } else {
+        let err = report.config.error.as_deref().unwrap_or("parse failed");
+        let _ = writeln!(out, "Config:     FAIL ({err})");
+    }
+
+    let digest_state = if report.digest_check.ok() {
+        "ok"
+    } else {
+        "FAIL"
+    };
+    let _ = writeln!(
+        out,
+        "Digests:    {digest_state} ({}/{} matched)",
+        report.digest_check.matched, report.digest_check.total
+    );
+    for m in &report.digest_check.mismatches {
+        let task = m.task_id.as_deref().unwrap_or("-");
+        if let Some(err) = &m.error {
+            let _ = writeln!(
+                out,
+                "  mismatch task={task} stored={}: {err}",
+                m.stored_digest
+            );
+        } else if let Some(comp) = &m.computed_digest {
+            let _ = writeln!(
+                out,
+                "  mismatch task={task} stored={} computed={comp}",
+                m.stored_digest
+            );
+        }
+    }
+
+    let _ = writeln!(
+        out,
+        "\nOverall:    {}",
+        if report.ok { "OK" } else { "FAILED" }
+    );
+    out
+}
+
+fn non_empty_or<'a>(val: &'a str, fallback: &'a str) -> &'a str {
+    if val.trim().is_empty() {
+        fallback
+    } else {
+        val
+    }
+}
+
+fn single_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
