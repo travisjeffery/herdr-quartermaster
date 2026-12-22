@@ -14,8 +14,8 @@ operator's config, rules or memories itself.
 `<task>` below is the task you are running under (a scheduled distill task,
 or the one the operator named). The reads below need the PostgreSQL store
 (`quartermaster query`); if it is unavailable, say so in the note and work
-from `quartermaster friction list`, `quartermaster report` and
-`quartermaster show`.
+from `quartermaster events`, `quartermaster catchup`, and
+`quartermaster task <id>`.
 
 ## 1. Read the evidence
 
@@ -65,7 +65,7 @@ lists them and their columns; `--json` for machine output, `--limit` up to
   ```
   quartermaster query "select n.task_id, n.created_at, t.closed_at, n.body_redacted from qm_views.task_notes_v n join qm_views.tasks_v t on t.id = n.task_id where t.closed_at > now() - interval '7 days' and (n.body_redacted ilike 'remember:%' or n.body_redacted ilike 'lesson:%')"
   ```
-- Context as needed: `quartermaster show <task>`, `quartermaster report --since 7d`.
+- Context as needed: `quartermaster task <task>`, `quartermaster verdicts <task>`, `quartermaster catchup`.
 
 ## 2. Judge
 
@@ -91,9 +91,9 @@ Keep a pattern only when it is worth someone's time:
 - It is not housekeeping (acknowledged or archived inbox items) or a one-off
   environment blip that has not come back.
 - It is not already known: check open tasks
-  (`quartermaster task search "<keywords>"`), stored memories
-  (`quartermaster memory list --json`), and the previous distill run's note
-  (`quartermaster task search "distill" --all`).
+  (`quartermaster tasks`), the repository's standing instruction files
+  (`CLAUDE.md` / `AGENTS.md`), and the previous distill run's note
+  (`quartermaster tasks --status all`).
 
 Read the underlying records before you trust a count; cite task IDs and
 times for every pattern you keep.
@@ -102,22 +102,14 @@ times for every pattern you keep.
 
 - A harness, tooling or process fix: one follow-up task per pattern:
   ```
-  quartermaster task create "<imperative title>" -t task -p 3 -d "<what recurs, evidence: task IDs and times>
-
-  ## Acceptance
-  - <checkable outcome>
-  - <checkable outcome>"
+  quartermaster create "<imperative title>" -t task -p 3 -d "<what recurs, evidence: task IDs and times>" --acceptance "- <checkable outcome>\n- <checkable outcome>"
   ```
   Do not dispatch it; it waits to be selected.
-- A lesson worth keeping: propose the exact
-  `quartermaster memory set <key> "<value>"` in the note. Do not run it.
-  Propose one memory per lesson, not one per finding, and keep it whole:
-  no truncated text, file line numbers or one-PR details. Run
-  `quartermaster memory search <words>` first; when a stored memory already
-  says it, drop the proposal, or propose an update to that memory's key if
-  its text is wrong or incomplete. A new key must be unused
-  (`quartermaster memory get <key>` finds nothing) and distinct from every
-  other key in the note, since `memory set` overwrites.
+- A lesson worth keeping: QM's legacy memory pool is dropped; propose the
+  exact standing-file edit (for the target repo's `CLAUDE.md`, `AGENTS.md`, or
+  harness memory file) in the note. Do not edit it directly. Keep it concise
+  and whole (no truncated text, file line numbers, or one-PR details), and drop
+  it if the standing file already covers it.
 - A config change - a read-only command the verifier keeps blocking
   (`[verifier] allow_commands`), a coordinator rule, operator instructions:
   never edit the operator's config, rules or instruction files. Write the
@@ -132,24 +124,24 @@ times for every pattern you keep.
 Leave one note on `<task>`:
 
 ```
-quartermaster task note <task> "DISTILL: <window>; <n> patterns kept, <m> dropped
+quartermaster note <task> "DISTILL: <window>; <n> patterns kept, <m> dropped
 - Tasks created: <id> <title> (evidence)
-- Proposed for the operator: <memory set / config edit, verbatim, with evidence>
+- Proposed for the operator: <standing-file / config edit, verbatim, with evidence>
 - Dropped: <pattern> - <why>"
 ```
 
-If the note proposes anything for the operator (a memory, a config, rule or
+If the note proposes anything for the operator (a standing-file, config, rule or
 instruction edit), do not close `<task>`: ask with a structured question so
-it reaches the desk, then stop:
+it surfaces in `catchup`, then stop:
 
 ```
-quartermaster task note <task> "QUESTION: Apply the distill proposals in the DISTILL: note? Recommendation: <n> - <why>
+quartermaster note <task> "QUESTION: Apply the distill proposals in the DISTILL: note? Recommendation: <n> - <why>
 OPTIONS:
 1. I will make the edits as written
 2. Drop them
 CRITICAL: these edits are the operator's to make
 STOP: editing the operator's config, rules or instructions"
-quartermaster task update <task> --status needs_me
+quartermaster status <task> needs_me
 ```
 
 Otherwise finish the task as its own brief says.

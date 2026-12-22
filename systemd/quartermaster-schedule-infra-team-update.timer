@@ -1,0 +1,12 @@
+[Unit]
+Description=quartermaster: weekly infra team update (infra-team-update)
+
+[Timer]
+OnCalendar=Mon *-*-* 07:00:00 America/New_York
+# A Monday morning run missed while the machine slept or was off runs at next boot.
+Persistent=true
+AccuracySec=1min
+Unit=quartermaster-schedule@infra-team-update.service
+
+[Install]
+WantedBy=timers.target

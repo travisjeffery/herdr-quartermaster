@@ -1,6 +1,50 @@
 # Standing scheduled missions
 
-Standing schedules (`[schedules.<name>]` in `config.toml` + `quartermaster schedule`) let Quartermaster own recurring operational work safely — nightly test-flake sweeps, weekly repository hygiene checks, or periodic dependency audits — without piling up duplicate tasks.
+Standing schedules (`[schedules.<name>]` in `config.toml` + `qm-schedule-runner`
+driven by systemd timers) let Quartermaster own recurring operational work safely —
+nightly post-mortem distillation, daily/weekly reports, or periodic sweeps —
+without a resident ticker daemon and without piling up duplicate tasks.
+
+## Rust oneshot runner and systemd timers (v1)
+
+In the Rust reimplementation, the resident ticker is dropped. Each recurring
+schedule fires from a systemd user timer invoking the oneshot runner once:
+
+- Template oneshot service: `systemd/quartermaster-schedule@.service`
+  (`ExecStart=%h/.local/bin/qm-schedule-runner run %i`, `Type=oneshot`,
+  `KillMode=process`)
+- Per-schedule timers under `systemd/`:
+  - `quartermaster-schedule-daily-distill.timer` (`06:30 America/New_York`, daily)
+  - `quartermaster-schedule-daily-infra-report.timer` (`23:30 America/New_York`, daily)
+  - `quartermaster-schedule-infra-pr-review.timer` (`*:00 America/New_York`, Mon–Fri)
+  - `quartermaster-schedule-infra-team-update.timer` (`07:00 America/New_York`, Mon)
+  - `quartermaster-schedule-resolve-linear.timer` (`09:00 America/New_York`, Mon–Fri)
+
+Inspect, dry-run, or manually trigger one schedule from the CLI:
+
+```sh
+quartermaster schedules                                        # list configured schedules + qm.schedule_runs watermarks
+qm-schedule-runner list --json                                 # machine-readable JSON array
+qm-schedule-runner run daily-distill --dry-run                 # read-only preview (zero DB, git, or Herdr mutations)
+qm-schedule-runner run daily-distill --dry-run --json          # JSON preview
+qm-schedule-runner run daily-distill --no-dispatch             # create task + record run without opening a Herdr pane
+qm-schedule-runner run daily-distill                           # run once (dedup, create, dispatch Herdr pane, record run, exit)
+qm-schedule-runner run daily-distill --force                   # run even when enabled = false (active-task dedup still applies)
+```
+
+Each invocation runs once and exits:
+1. Reads `[schedules.<name>]` from `config.toml` (falling back to
+   `~/.config/quartermaster/schedules/<name>.md`) and splits any `## Acceptance`
+   section into first-class `acceptance_criteria`.
+2. Atomically enforces active-task deduplication (`schedule:<name>`) under a
+   per-schedule PostgreSQL advisory lock so concurrent fires never pile up
+   duplicate tasks.
+3. Records the outcome (`dispatched`, `created`, `skipped_active`, `disabled`,
+   `error`) in `qm.schedule_runs` and `qm.events`.
+4. When `auto_dispatch = true`, claims the task, prepares a git worktree or
+   isolated worktree-free role directory (`worktree = false` / built-in
+   `reviewer`, `investigator`, `rollout`), launches a Herdr pane with
+   `QUARTERMASTER_TASK=<id>` armed, delivers the prime brief, and exits.
 
 ## Quick examples
 
@@ -50,17 +94,14 @@ labels = ["maintenance", "distill"]
 auto_dispatch = false
 ```
 
-Inspect, dry-run, or manually trigger schedules from the CLI:
+Inspect, dry-run, or manually trigger schedules with the oneshot runner:
 
 ```sh
-quartermaster schedule list                           # tabular status, cadence, next due, active task, last outcome
-quartermaster schedule list --json                    # machine-readable JSON array
-quartermaster schedule check --dry-run                # preview due schedules with zero task or state mutations
-quartermaster schedule check --dry-run --json         # JSON preview of due schedules
-quartermaster schedule check                          # evaluate due schedules once
-quartermaster schedule run nightly-flake-sweep        # run if currently due
-quartermaster schedule run nightly-flake-sweep --force --dry-run
-quartermaster schedule run nightly-flake-sweep --force --by human
+quartermaster schedules                               # tabular status + qm.schedule_runs watermarks
+qm-schedule-runner list --json                        # machine-readable JSON array
+qm-schedule-runner run nightly-flake-sweep --dry-run  # read-only preview with zero mutations
+qm-schedule-runner run nightly-flake-sweep --force --dry-run
+qm-schedule-runner run nightly-flake-sweep --force --actor human
 ```
 
 ## Configuration (`[schedules.<name>]`)

@@ -178,6 +178,63 @@ fn write_commands_refuse_live_db_without_override() {
         &["close", "t-123456", "--attest", "/nonexistent/attest.json"][..],
         &["close", "t-123456", "--weak", "too vague"][..],
         &["dispatch", "t-123456"][..],
+        &["review", "start", "t-123456", "--no-dispatch"][..],
+        &[
+            "review",
+            "ask",
+            "t-123456",
+            "why?",
+            "--flagging",
+            "bug",
+            "--no-doorbell",
+        ][..],
+        &[
+            "review",
+            "verdict",
+            "t-123456",
+            "--eval",
+            "/nonexistent/eval.json",
+            "--no-doorbell",
+        ][..],
+        &["msg", "send", "t-123456", "hi", "--no-doorbell"][..],
+        &[
+            "msg",
+            "ask",
+            "t-123456",
+            "q?",
+            "--default",
+            "assume X",
+            "--no-doorbell",
+        ][..],
+        &["msg", "answer", "msg-0123456789ab", "ans", "--no-doorbell"][..],
+        &["msg", "ack", "msg-0123456789ab"][..],
+        &["msg", "broadcast", "t-123456", "correction"][..],
+        &["msg", "withdraw", "msg-0123456789ab"][..],
+        &[
+            "msg",
+            "claim",
+            "src/lib.rs",
+            "--why",
+            "edit",
+            "--task",
+            "t-123456",
+        ][..],
+        &["msg", "release-claim", "src/lib.rs", "--task", "t-123456"][..],
+        &[
+            "msg",
+            "handoff",
+            "t-123456",
+            "wip",
+            "--proven",
+            "unit",
+            "--unproven",
+            "e2e",
+            "--stopped",
+            "lib.rs:10",
+            "--no-doorbell",
+        ][..],
+        &["msg", "pickup", "msg-0123456789ab", "--task", "t-123456"][..],
+        &["msg", "settle"][..],
     ] {
         let out = Command::new(bin_path())
             .args(args)
@@ -302,7 +359,7 @@ port = 5432
         }
         let init_json: Value =
             serde_json::from_slice(&init_out.stdout).map_err(|e| e.to_string())?;
-        if init_json["max_version"] != 1 {
+        if init_json["max_version"] != 2 {
             return Err(format!("unexpected init json: {init_json}"));
         }
 
@@ -332,7 +389,7 @@ port = 5432
         let doc: Value = serde_json::from_slice(&doc_out.stdout).map_err(|e| e.to_string())?;
         if doc["ok"] != true
             || doc["connection"]["read_only"] != true
-            || doc["schema"]["max_version"] != 1
+            || doc["schema"]["max_version"] != 2
             || doc["counts"]["tasks"] != snap["counts"]["tasks"]
             || doc["counts"]["notes"] != snap["counts"]["task_notes"]
         {
@@ -1563,5 +1620,784 @@ args = ["--model", "codex-default"]
 
     if let Err(msg) = res {
         panic!("prime_verify_dispatch_and_focus_end_to_end failed: {msg}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn phase5_review_loop_live_worker_observation_doorbell_and_sibling_messaging_e2e() {
+    let Some((host, user)) = scratch_socket_or_skip(
+        "phase5_review_loop_live_worker_observation_doorbell_and_sibling_messaging_e2e",
+    ) else {
+        return;
+    };
+    if !ensure_database(&host, &user, DEFAULT_CLI_TEST_DB)
+        .await
+        .expect("ensure cli test database")
+    {
+        eprintln!(
+            "skipping phase5_review_loop_live_worker_observation_doorbell_and_sibling_messaging_e2e: cannot connect to {host}"
+        );
+        return;
+    }
+
+    let mut pg_cfg = PgConfig::new();
+    pg_cfg.host(&host);
+    pg_cfg.dbname(DEFAULT_CLI_TEST_DB);
+    pg_cfg.user(&user);
+    let (admin, conn) = pg_cfg.connect(NoTls).await.expect("connect cli admin");
+    let _driver = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    admin
+        .execute("SELECT pg_advisory_lock($1)", &[&CLI_TEST_LOCK_KEY])
+        .await
+        .expect("acquire cli test lock");
+    admin
+        .batch_execute("DROP SCHEMA IF EXISTS qm CASCADE")
+        .await
+        .expect("reset qm schema");
+
+    let tmp = make_temp_dir("phase5-e2e");
+    let repo_dir = tmp.join("sample-repo");
+    let wt_root = tmp.join("worktrees");
+    let state_dir = tmp.join("state");
+    fs::create_dir_all(&repo_dir).unwrap();
+    fs::create_dir_all(&wt_root).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test User"][..],
+    ] {
+        let st = Command::new("git")
+            .current_dir(&repo_dir)
+            .args(args)
+            .status()
+            .expect("git init");
+        assert!(st.success());
+    }
+    fs::write(repo_dir.join("README.md"), "phase5 test repo\n").unwrap();
+    let st = Command::new("git")
+        .current_dir(&repo_dir)
+        .args(["add", "README.md"])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let st = Command::new("git")
+        .current_dir(&repo_dir)
+        .args(["commit", "-m", "init"])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let sock_path = tmp.join("fake-herdr.sock");
+    let cfg_path = tmp.join("config.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"
+repo = "{repo}"
+worker_agent = "claude"
+base_branch = "main"
+branch_prefix = "tj/"
+herdr_socket = "{sock}"
+
+[repos]
+sample-repo = "{repo}"
+
+[worktrees]
+directory = "{wt}"
+"#,
+            repo = repo_dir.display(),
+            sock = sock_path.display(),
+            wt = wt_root.display(),
+        ),
+    )
+    .unwrap();
+
+    #[derive(Default)]
+    struct FakeServerState {
+        requests: Vec<(String, Value)>,
+        agents: BTreeMap<String, Value>,
+        workspaces: Vec<Value>,
+        next_ws: usize,
+    }
+    let state = Arc::new(Mutex::new(FakeServerState::default()));
+    let listener = UnixListener::bind(&sock_path).expect("bind fake herdr socket");
+    let srv_state = Arc::clone(&state);
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let st_ref = Arc::clone(&srv_state);
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap_or_else(|_| json!({}));
+                let id = req["id"].as_str().unwrap_or("quartermaster").to_string();
+                let method = req["method"].as_str().unwrap_or("").to_string();
+                let params = req["params"].clone();
+
+                let result = {
+                    let mut guard = st_ref.lock().unwrap();
+                    guard.requests.push((method.clone(), params.clone()));
+                    match method.as_str() {
+                        "agent.list" => json!({
+                            "agents": guard.agents.values().cloned().collect::<Vec<_>>()
+                        }),
+                        "workspace.list" => json!({ "workspaces": guard.workspaces }),
+                        "workspace.create" => {
+                            guard.next_ws += 1;
+                            let n = guard.next_ws;
+                            let ws_id = format!("w{n}");
+                            let tab_id = format!("w{n}:t1");
+                            let pane_id = format!("w{n}:p1");
+                            let cwd = params["cwd"].as_str().unwrap_or("").to_string();
+                            let label = params["label"].as_str().unwrap_or("").to_string();
+                            let ws_val = json!({
+                                "workspace_id": ws_id,
+                                "label": label,
+                                "focused": false,
+                                "pane_count": 1,
+                                "tab_count": 1,
+                                "active_tab_id": tab_id,
+                                "worktree": {
+                                    "repo_key": "sample-repo",
+                                    "repo_name": "sample-repo",
+                                    "repo_root": cwd,
+                                    "checkout_path": cwd,
+                                    "is_linked_worktree": true,
+                                }
+                            });
+                            guard.workspaces.push(ws_val.clone());
+                            json!({
+                                "workspace": ws_val,
+                                "tab": { "tab_id": tab_id, "workspace_id": ws_id, "label": label },
+                                "root_pane": { "pane_id": pane_id, "workspace_id": ws_id, "tab_id": tab_id, "cwd": cwd }
+                            })
+                        }
+                        "tab.create" => {
+                            let ws_id = params["workspace_id"].as_str().unwrap_or("w1").to_string();
+                            let tab_id = format!("{ws_id}:t2");
+                            let pane_id = format!("{ws_id}:p2");
+                            let cwd = params["cwd"].as_str().unwrap_or("").to_string();
+                            let label = params["label"].as_str().unwrap_or("").to_string();
+                            json!({
+                                "tab": { "tab_id": tab_id, "workspace_id": ws_id, "label": label },
+                                "root_pane": { "pane_id": pane_id, "workspace_id": ws_id, "tab_id": tab_id, "cwd": cwd }
+                            })
+                        }
+                        "tab.rename" | "agent.focus" | "pane.focus" | "workspace.focus" => {
+                            json!({})
+                        }
+                        "agent.start" => {
+                            let name = params["name"].as_str().unwrap_or("").to_string();
+                            let kind = params["kind"].as_str().unwrap_or("").to_string();
+                            let pane_id = params["pane_id"].as_str().unwrap_or("").to_string();
+                            let ws_id = pane_id.split(':').next().unwrap_or("w1").to_string();
+                            let cwd = guard
+                                .workspaces
+                                .iter()
+                                .find(|ws| ws["workspace_id"] == ws_id)
+                                .and_then(|ws| ws["worktree"]["checkout_path"].as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let agent_val = json!({
+                                "name": name,
+                                "agent": kind,
+                                "agent_status": "idle",
+                                "pane_id": pane_id,
+                                "tab_id": format!("{ws_id}:t1"),
+                                "workspace_id": ws_id,
+                                "cwd": cwd,
+                                "focused": false,
+                                "state_change_seq": 1
+                            });
+                            guard.agents.insert(name, agent_val.clone());
+                            json!({
+                                "agent": agent_val,
+                                "argv": params.get("args").cloned().unwrap_or_else(|| json!([]))
+                            })
+                        }
+                        "agent.prompt" => {
+                            let target = params["target"].as_str().unwrap_or("");
+                            let agent_val = guard.agents.get(target).cloned().unwrap_or_else(
+                                || json!({ "name": target, "agent_status": "working" }),
+                            );
+                            json!({ "agent": agent_val })
+                        }
+                        _ => json!({}),
+                    }
+                };
+                let resp = json!({ "id": id, "result": result });
+                let mut bytes = serde_json::to_vec(&resp).unwrap();
+                bytes.push(b'\n');
+                let _ = w.write_all(&bytes).await;
+                let _ = w.flush().await;
+            });
+        }
+    });
+
+    let run_cli = |args: &[&str], worker_env: Option<&str>| {
+        let mut cmd = Command::new(bin_path());
+        cmd.args(args)
+            .env("QM_PG_SOCKET", &host)
+            .env("QM_PG_DB", DEFAULT_CLI_TEST_DB)
+            .env("QM_PG_USER", &user)
+            .env("QM_CONFIG", &cfg_path)
+            .env("QM_WORKTREES_DIR", &wt_root)
+            .env("QM_STATE_DIR", &state_dir)
+            .env("HERDR_SOCKET_PATH", &sock_path)
+            .env_remove("HERDR_SESSION");
+        match worker_env {
+            Some(v) => {
+                cmd.env("QUARTERMASTER_TASK", v);
+            }
+            None => {
+                cmd.env_remove("QUARTERMASTER_TASK");
+            }
+        }
+        cmd.output().expect("spawn quartermaster-rs")
+    };
+
+    let res: Result<(), String> = (|| {
+        // 1. Init v2 schema.
+        let init_out = run_cli(&["init", "--json"], None);
+        if !init_out.status.success() {
+            return Err(format!(
+                "init failed: {}",
+                String::from_utf8_lossy(&init_out.stderr)
+            ));
+        }
+
+        // 2. Create plan + child task, dispatch child worker into fake Herdr.
+        let plan_json: Value = serde_json::from_slice(
+            &run_cli(
+                &["create", "Phase 5 Plan", "--repo", "sample-repo", "--json"],
+                None,
+            )
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        let plan_id = plan_json["id"]
+            .as_str()
+            .ok_or("missing plan_id")?
+            .to_string();
+
+        let task_json: Value = serde_json::from_slice(
+            &run_cli(
+                &[
+                    "create",
+                    "Implement review circuit",
+                    "--parent",
+                    &plan_id,
+                    "--acceptance",
+                    "- Tests pass\n- Prod endpoint reachable",
+                    "--json",
+                ],
+                None,
+            )
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        let task_id = task_json["id"]
+            .as_str()
+            .ok_or("missing task_id")?
+            .to_string();
+
+        let disp_out = run_cli(&["dispatch", &task_id, "--agent", "claude", "--json"], None);
+        if !disp_out.status.success() {
+            return Err(format!(
+                "dispatch failed: {}",
+                String::from_utf8_lossy(&disp_out.stderr)
+            ));
+        }
+
+        // 3. Requesting review WHILE the worker is live observes and reports cleanly (NO intervention!).
+        let obs_out = run_cli(&["review", "start", &task_id, "--json"], None);
+        if !obs_out.status.success() {
+            return Err(format!(
+                "review start while worker live should exit 0, got stderr: {}",
+                String::from_utf8_lossy(&obs_out.stderr)
+            ));
+        }
+        let obs: Value = serde_json::from_slice(&obs_out.stdout).map_err(|e| e.to_string())?;
+        if obs["outcome"] != "worker_running" || obs["live_worker"]["name"] != task_id {
+            return Err(format!("expected worker_running observation, got: {obs}"));
+        }
+        let td_after_obs: Value =
+            serde_json::from_slice(&run_cli(&["task", &task_id, "--json"], None).stdout)
+                .map_err(|e| e.to_string())?;
+        if td_after_obs["claim"]["claimed_by"] != "claude" {
+            return Err(format!("live worker claim was altered: {td_after_obs}"));
+        }
+
+        // 4. Test one-line Herdr doorbell on `msg send`: payload MUST NOT appear in agent.prompt!
+        let secret_payload = "PAYLOAD_BODY_SHOULD_STAY_ONLY_IN_STORE_99123";
+        let send_out = run_cli(
+            &[
+                "msg",
+                "send",
+                &task_id,
+                secret_payload,
+                "--from-task",
+                &plan_id,
+                "--actor",
+                "coord",
+                "--json",
+            ],
+            None,
+        );
+        if !send_out.status.success() {
+            return Err(format!(
+                "msg send failed: {}",
+                String::from_utf8_lossy(&send_out.stderr)
+            ));
+        }
+        let send_json: Value =
+            serde_json::from_slice(&send_out.stdout).map_err(|e| e.to_string())?;
+        let tell_id = send_json["message"]["id"]
+            .as_str()
+            .ok_or("missing tell_id")?
+            .to_string();
+        if send_json["doorbell"]["rung"] != true {
+            return Err(format!(
+                "expected doorbell rung on live idle pane: {send_json}"
+            ));
+        }
+        {
+            let guard = state.lock().unwrap();
+            let last_prompt = guard
+                .requests
+                .iter()
+                .rev()
+                .find(|(m, _)| m == "agent.prompt")
+                .ok_or("missing doorbell agent.prompt")?;
+            let text = last_prompt.1["text"].as_str().unwrap_or("");
+            if text.contains('\n')
+                || text.contains(secret_payload)
+                || !text.contains(&tell_id)
+                || !text.contains("quartermaster-rs msg show")
+            {
+                return Err(format!("bad doorbell pointer: {text:?}"));
+            }
+        }
+
+        // Blocked pane MUST skip doorbell cleanly without failing the store write.
+        {
+            let mut guard = state.lock().unwrap();
+            if let Some(a) = guard.agents.get_mut(&task_id) {
+                a["agent_status"] = json!("blocked");
+            }
+        }
+        let blocked_send: Value = serde_json::from_slice(
+            &run_cli(
+                &[
+                    "msg",
+                    "send",
+                    &task_id,
+                    "while blocked",
+                    "--actor",
+                    "coord",
+                    "--json",
+                ],
+                None,
+            )
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        if blocked_send["doorbell"]["rung"] != false {
+            return Err(format!("blocked pane must not be prompted: {blocked_send}"));
+        }
+
+        // 5. Worker exits (removed from fake Herdr live agents, while claim stays in DB).
+        //    `review start` now dispatches a FRESH reviewing session (`rev-<id>-r1`).
+        state.lock().unwrap().agents.remove(&task_id);
+        let rev_start_out = run_cli(
+            &["review", "start", &task_id, "--agent", "codex", "--json"],
+            None,
+        );
+        if !rev_start_out.status.success() {
+            return Err(format!(
+                "review start failed: {}",
+                String::from_utf8_lossy(&rev_start_out.stderr)
+            ));
+        }
+        let rev_start: Value =
+            serde_json::from_slice(&rev_start_out.stdout).map_err(|e| e.to_string())?;
+        if rev_start["outcome"] != "dispatched" {
+            return Err(format!("expected dispatched review, got: {rev_start}"));
+        }
+        let rev_agent = rev_start["agent_name"]
+            .as_str()
+            .ok_or("missing reviewer agent_name")?
+            .to_string();
+        if rev_agent == task_id || !rev_agent.starts_with("rev-") {
+            return Err(format!(
+                "reviewer session must have distinct rev-* name, got {rev_agent}"
+            ));
+        }
+        let rev_actor = rev_start["reviewer_actor"]
+            .as_str()
+            .ok_or("missing reviewer_actor")?
+            .to_string();
+        {
+            let guard = state.lock().unwrap();
+            let rev_open = guard
+                .requests
+                .iter()
+                .rev()
+                .find(|(m, _)| m == "tab.create" || m == "workspace.create")
+                .ok_or("missing reviewer pane open")?;
+            if rev_open.1["env"]["QUARTERMASTER_TASK"] != task_id
+                || rev_open.1["env"]["QUARTERMASTER_ACTOR"] != rev_actor
+            {
+                return Err(format!(
+                    "reviewer pane env missing fence/actor: {}",
+                    rev_open.1
+                ));
+            }
+            let rev_prompt = guard
+                .requests
+                .iter()
+                .rev()
+                .find(|(m, _)| m == "agent.prompt")
+                .ok_or("missing reviewer brief prompt")?;
+            let prompt_text = rev_prompt.1["text"].as_str().unwrap_or("");
+            if !prompt_text.contains("Evaluation skeleton")
+                || !prompt_text.contains("review ask")
+                || !prompt_text.contains("operator-only")
+            {
+                return Err(format!(
+                    "reviewer brief missing key instructions:\n{prompt_text}"
+                ));
+            }
+        }
+
+        // 6. Reviewer asks one question before flagging -> worker answers -> doorbell rings reviewer pane!
+        let ask_out = run_cli(
+            &[
+                "review",
+                "ask",
+                &task_id,
+                "Was timeout set to 5s deliberately?",
+                "--flagging",
+                "timeout 5s is tight",
+                "--actor",
+                &rev_actor,
+                "--json",
+            ],
+            Some(&task_id),
+        );
+        if !ask_out.status.success() {
+            return Err(format!(
+                "review ask failed: {}",
+                String::from_utf8_lossy(&ask_out.stderr)
+            ));
+        }
+        let ask_json: Value = serde_json::from_slice(&ask_out.stdout).map_err(|e| e.to_string())?;
+        let rq_id = ask_json["ask"]["message"]["id"]
+            .as_str()
+            .ok_or("missing review question id")?
+            .to_string();
+
+        let ans_out = run_cli(
+            &[
+                "msg",
+                "answer",
+                &rq_id,
+                "Yes, upstream gateway enforces a 5s SLA.",
+                "--actor",
+                "claude",
+                "--json",
+            ],
+            Some(&task_id),
+        );
+        if !ans_out.status.success() {
+            return Err(format!(
+                "msg answer failed: {}",
+                String::from_utf8_lossy(&ans_out.stderr)
+            ));
+        }
+        let ans_json: Value = serde_json::from_slice(&ans_out.stdout).map_err(|e| e.to_string())?;
+        if ans_json["doorbell"]["rung"] != true || ans_json["doorbell"]["target"] != rev_agent {
+            return Err(format!(
+                "expected answering review question to ring live reviewer pane {rev_agent}: {ans_json}"
+            ));
+        }
+
+        // 7. Self-review verdict by worker actor "claude" MUST be refused!
+        let eval_unv = tmp.join("eval-unv.json");
+        fs::write(
+            &eval_unv,
+            serde_json::to_string_pretty(&json!({
+                "criteria": [
+                    {
+                        "criterion": "Tests pass",
+                        "status": "passed",
+                        "evidence": "cargo test green",
+                        "source": "cargo test"
+                    },
+                    {
+                        "criterion": "Prod endpoint reachable",
+                        "status": "blocked",
+                        "blocked_by": "no prod access in reviewer"
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let self_rev = run_cli(
+            &[
+                "review",
+                "verdict",
+                &task_id,
+                "--eval",
+                eval_unv.to_str().unwrap(),
+                "--actor",
+                "claude",
+                "--json",
+            ],
+            Some(&task_id),
+        );
+        if self_rev.status.success() {
+            return Err("self-review verdict by worker actor should have failed".to_string());
+        }
+        if !String::from_utf8_lossy(&self_rev.stderr).contains("self-review refused") {
+            return Err(format!(
+                "expected self-review refused error, got: {}",
+                String::from_utf8_lossy(&self_rev.stderr)
+            ));
+        }
+
+        // 8. Fresh reviewer submits unverifiable verdict -> exits non-zero (not closed),
+        //    routes to OPERATOR (`catchup` awaiting_attestation), NEVER to worker, NEVER auto-attested!
+        let unv_out = run_cli(
+            &[
+                "review",
+                "verdict",
+                &task_id,
+                "--eval",
+                eval_unv.to_str().unwrap(),
+                "--actor",
+                &rev_actor,
+                "--summary",
+                "tests verified; prod check needs operator",
+                "--json",
+            ],
+            Some(&task_id),
+        );
+        if unv_out.status.success() {
+            return Err(
+                "unverifiable verdict must not close task (expected non-zero exit)".to_string(),
+            );
+        }
+        let unv_json: Value = serde_json::from_slice(&unv_out.stdout).map_err(|e| e.to_string())?;
+        if unv_json["verdict"]["routed_to_operator"] != true
+            || unv_json["verdict"]["close"]["closed"] != false
+            || unv_json["verdict"]["question"]["id"] != rq_id
+        {
+            return Err(format!(
+                "unexpected unverifiable verdict output: {unv_json}"
+            ));
+        }
+
+        let cu_json: Value = serde_json::from_slice(&run_cli(&["catchup", "--json"], None).stdout)
+            .map_err(|e| e.to_string())?;
+        if !cu_json["awaiting_attestation"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|x| x["task_id"] == task_id))
+        {
+            return Err(format!("catchup missing awaiting_attestation: {cu_json}"));
+        }
+
+        // Attestation refused from worker env, succeeds from operator env!
+        let attest_file = tmp.join("attest.json");
+        fs::write(
+            &attest_file,
+            serde_json::to_string_pretty(&json!({
+                "criteria": [
+                    {
+                        "criterion": "Prod endpoint reachable",
+                        "evidence": "HTTP 200 observed",
+                        "source": "operator curl"
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let worker_att = run_cli(
+            &[
+                "close",
+                &task_id,
+                "--attest",
+                attest_file.to_str().unwrap(),
+                "--actor",
+                &rev_actor,
+            ],
+            Some(&task_id),
+        );
+        if worker_att.status.success() {
+            return Err("worker env must not be allowed to attest close".to_string());
+        }
+
+        let op_att = run_cli(
+            &[
+                "close",
+                &task_id,
+                "--attest",
+                attest_file.to_str().unwrap(),
+                "--actor",
+                "tj",
+                "--reason",
+                "operator verified prod",
+                "--json",
+            ],
+            None,
+        );
+        if !op_att.status.success() {
+            return Err(format!(
+                "operator close --attest failed: {}",
+                String::from_utf8_lossy(&op_att.stderr)
+            ));
+        }
+
+        let rstat_out = run_cli(&["review", "status", &task_id], None);
+        if !rstat_out.status.success() {
+            return Err("review status failed".to_string());
+        }
+        let rstat_text = String::from_utf8_lossy(&rstat_out.stdout);
+        if !rstat_text.contains("attested_closed") || !rstat_text.contains(&rq_id) {
+            return Err(format!(
+                "review status missing attested_closed or question:\n{rstat_text}"
+            ));
+        }
+
+        // 9. Broadcast + file claim + handoff CLI verbs + prime delivery check!
+        let sib_json: Value = serde_json::from_slice(
+            &run_cli(
+                &[
+                    "create",
+                    "Sibling worker task",
+                    "--parent",
+                    &plan_id,
+                    "--json",
+                ],
+                None,
+            )
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        let sib_id = sib_json["id"].as_str().ok_or("missing sib_id")?.to_string();
+
+        assert!(run_cli(
+            &[
+                "msg",
+                "broadcast",
+                &plan_id,
+                "Pin TLS 1.3 everywhere",
+                "--actor",
+                "tj"
+            ],
+            None
+        )
+        .status
+        .success());
+        assert!(run_cli(
+            &[
+                "msg",
+                "claim",
+                "crates/net/src/tls.rs",
+                "--why",
+                "updating cipher suite",
+                "--task",
+                &plan_id,
+                "--actor",
+                "tj"
+            ],
+            None
+        )
+        .status
+        .success());
+        let ho_json: Value = serde_json::from_slice(
+            &run_cli(
+                &[
+                    "msg",
+                    "handoff",
+                    &plan_id,
+                    "Half-migrated TLS config",
+                    "--proven",
+                    "unit tests green",
+                    "--unproven",
+                    "live handshake untested",
+                    "--stopped",
+                    "tls.rs:88",
+                    "--no-doorbell",
+                    "--json",
+                ],
+                None,
+            )
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        let ho_id = ho_json["message"]["id"]
+            .as_str()
+            .ok_or("missing handoff id")?
+            .to_string();
+
+        let prime_sib =
+            String::from_utf8_lossy(&run_cli(&["prime", &sib_id], None).stdout).to_string();
+        for needle in [
+            "Pin TLS 1.3 everywhere",
+            "crates/net/src/tls.rs",
+            "Half-migrated TLS config",
+            &ho_id,
+        ] {
+            if !prime_sib.contains(needle) {
+                return Err(format!("sibling prime missing {needle:?}:\n{prime_sib}"));
+            }
+        }
+
+        assert!(run_cli(&["msg", "pickup", &ho_id, "--task", &sib_id], None)
+            .status
+            .success());
+        assert!(run_cli(&["msg", "show", &ho_id], None).status.success());
+        assert!(run_cli(&["msg", "list", "--all"], None).status.success());
+        assert!(run_cli(&["msg", "settle"], None).status.success());
+        assert!(run_cli(
+            &[
+                "msg",
+                "release-claim",
+                "crates/net/src/tls.rs",
+                "--task",
+                &plan_id
+            ],
+            None
+        )
+        .status
+        .success());
+
+        Ok(())
+    })();
+
+    server_task.abort();
+    let _ = fs::remove_dir_all(&tmp);
+    let _ = admin
+        .execute("SELECT pg_advisory_unlock($1)", &[&CLI_TEST_LOCK_KEY])
+        .await;
+
+    if let Err(msg) = res {
+        panic!("phase5_review_loop_live_worker_observation_doorbell_and_sibling_messaging_e2e failed: {msg}");
     }
 }

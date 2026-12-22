@@ -179,7 +179,7 @@ async fn store_read_over_imported_v1_matches_legacy_snapshot() {
     let snap = load_store_snapshot();
 
     let schema = store.schema_status().await.expect("schema_status");
-    assert_eq!(schema.versions, vec![1]);
+    assert_eq!(schema.versions, vec![1, 2]);
     assert_eq!(schema.max_version, CURRENT_SCHEMA_VERSION);
     assert!(schema.is_supported());
 

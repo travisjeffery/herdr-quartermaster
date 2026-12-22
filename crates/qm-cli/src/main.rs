@@ -5,7 +5,9 @@
 //! an explicit [`WriteStore`] gated by the strangler-period live-write guard.
 
 mod dispatch;
+mod messages;
 mod render;
+mod review;
 
 use std::fs;
 use std::io::{self, Read};
@@ -15,27 +17,41 @@ use std::time::SystemTime;
 
 use clap::{Parser, Subcommand};
 use dispatch::{execute_dispatch, execute_focus, CliError, DispatchRequest, GitWorktreePreparer};
+use messages::{
+    execute_answer_message, execute_ask_question, execute_broadcast, execute_claim_file,
+    execute_handoff, execute_pickup_handoff, execute_propose_interface, execute_release_file_claim,
+    execute_send_tell,
+};
 use qm_herdr::SocketHerdrBackend;
 use qm_store::{
     build_evaluation_skeleton, check_config, check_live_write_guard, default_config_path,
-    default_schedules_dir, is_valid_task_status, load_config_from_path, parse_attestation_json,
-    parse_duration_seconds, parse_evaluation_json, parse_timestamp_or_duration,
-    resolve_worktree_root, validate_writable_status, AttestCloseInput, ClaimTaskInput,
-    ConnectConfig, CreateTaskInput, DispatchMode, DomainError, EvaluateCloseInput,
-    LeaseAcquireInput, LeaseReleaseInput, LeaseRenewInput, OperatorCloseInput, QmConfig,
-    SetHoldInput, Store, StoreError, TaskListFilter, UnclaimTaskInput, WeakCriteriaCloseInput,
-    WeakCriteriaInput, WorkerIdentity, WriteStore, DEFAULT_PG_DB, DEFAULT_PRIME_NOTES_LIMIT,
-    MAX_CLOSE_INPUT_BYTES, QM_CONFIG_ENV, QM_WORKER_TASK_ENV,
+    default_schedules_dir, default_state_dir, is_valid_task_status, load_config_from_path,
+    parse_attestation_json, parse_duration_seconds, parse_evaluation_json,
+    parse_timestamp_or_duration, resolve_worktree_root, validate_writable_status,
+    AnswerMessageInput, AskQuestionInput, AttestCloseInput, BroadcastInput, ClaimTaskInput,
+    ConnectConfig, CreateTaskInput, DispatchMode, DomainError, EvaluateCloseInput, FileClaimInput,
+    HandoffInput, InterfaceProposalInput, LeaseAcquireInput, LeaseReleaseInput, LeaseRenewInput,
+    OperatorCloseInput, PickupHandoffInput, QmConfig, ReleaseFileClaimInput, ReviewAskInput,
+    ReviewVerdictInput, SendTellInput, SetHoldInput, Store, StoreError, TaskListFilter,
+    UnclaimTaskInput, WeakCriteriaCloseInput, WeakCriteriaInput, WorkerIdentity, WriteStore,
+    DEFAULT_PG_DB, DEFAULT_PRIME_NOTES_LIMIT, DEFAULT_REVIEWER_ROLE, MAX_CLOSE_INPUT_BYTES,
+    QM_CONFIG_ENV, QM_WORKER_TASK_ENV,
 };
 use render::{
     build_workflow_prime, render_added_note, render_catchup, render_claimed, render_close_result,
     render_created_task, render_dep_change, render_dispatch_output, render_doctor, render_events,
-    render_focus_output, render_hold_clear, render_hold_set, render_hold_show, render_holds,
-    render_import, render_init, render_label_change, render_lease_line, render_lease_result,
-    render_leases, render_prime, render_schedules, render_status_change, render_task_detail,
-    render_tasks, render_unclaimed, render_verification_state, render_verify_prime,
-    render_workflow_prime, DepChangeOutput, DoctorConnection, DoctorReport, HoldClearOutput,
-    LabelChangeOutput, TaskClaimOutput, TaskStatusOutput,
+    render_file_claim_result, render_focus_output, render_hold_clear, render_hold_set,
+    render_hold_show, render_holds, render_import, render_init, render_label_change,
+    render_lease_line, render_lease_result, render_leases, render_message_detail,
+    render_message_output, render_messages_list, render_prime, render_review_ask_output,
+    render_review_loop_detail, render_review_loop_summaries, render_review_start_output,
+    render_review_verdict_output, render_schedules, render_settle_report, render_status_change,
+    render_task_detail, render_tasks, render_unclaimed, render_verification_state,
+    render_verify_prime, render_workflow_prime, DepChangeOutput, DoctorConnection, DoctorReport,
+    HoldClearOutput, LabelChangeOutput, TaskClaimOutput, TaskStatusOutput,
+};
+use review::{
+    execute_review_ask, execute_review_start, execute_review_verdict, ReviewStartRequest,
 };
 use serde::Serialize;
 
@@ -298,6 +314,349 @@ enum Command {
     Focus {
         /// Task identifier
         id: String,
+    },
+    /// Independent review loop on Phase 3 close/evaluation and Phase 4 Herdr hand-off
+    Review {
+        #[command(subcommand)]
+        action: ReviewCommand,
+    },
+    /// Store-and-forward sibling messaging lite (migration 0002; prime delivery + optional one-line Herdr doorbell)
+    Msg {
+        #[command(subcommand)]
+        action: MsgCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ReviewCommand {
+    /// Observe worker state and start a fresh reviewing session (never clears or forces a live worker)
+    #[command(visible_alias = "request")]
+    Start {
+        /// Task identifier to review
+        id: String,
+        /// 40-char head commit SHA (defaults to worktree HEAD or context digest prefix)
+        #[arg(long)]
+        head: Option<String>,
+        /// Optional PR URL associated with this review round
+        #[arg(long, default_value = "")]
+        pr_url: String,
+        /// Reviewer role label recorded on the loop (default: reviewer)
+        #[arg(long, default_value = DEFAULT_REVIEWER_ROLE)]
+        role: String,
+        /// Explicit reviewer actor identity (must differ from task worker/dispatch actor)
+        #[arg(long = "reviewer-actor")]
+        reviewer_actor: Option<String>,
+        /// Agent kind for dispatching the fresh reviewing session
+        #[arg(long = "agent", visible_alias = "kind")]
+        agent: Option<String>,
+        /// Optional model override for the reviewing session
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional positive max rounds cap (0 = uncapped)
+        #[arg(long)]
+        max_rounds: Option<i32>,
+        /// Operator reset for an escalated review loop
+        #[arg(long)]
+        reset: bool,
+        /// Record the pending review round without dispatching a Herdr pane
+        #[arg(long)]
+        no_dispatch: bool,
+        /// Focus the fresh reviewer pane in Herdr
+        #[arg(long)]
+        focus: bool,
+        /// Maximum number of recent notes included in the reviewer brief
+        #[arg(long, default_value_t = DEFAULT_PRIME_NOTES_LIMIT)]
+        notes_limit: i64,
+        /// Actor requesting the review
+        #[arg(long)]
+        actor: Option<String>,
+    },
+    /// Ask the task worker one bounded question before flagging inside an active review round
+    Ask {
+        /// Target task identifier under review
+        id: String,
+        /// Question for the worker
+        #[arg(required = true, num_args = 1..)]
+        question: Vec<String>,
+        /// Concrete finding you are about to flag if unanswered
+        #[arg(long, allow_hyphen_values = true)]
+        flagging: String,
+        /// Action taken on silence/timeout (default: "I'll flag it as written")
+        #[arg(long, allow_hyphen_values = true)]
+        default: Option<String>,
+        /// Wait duration before default stands (1m to 2h, default: 30m)
+        #[arg(long)]
+        within: Option<String>,
+        /// Reviewer actor identity (must differ from task worker/dispatch actor)
+        #[arg(long)]
+        actor: Option<String>,
+        /// Skip the optional one-line Herdr doorbell
+        #[arg(long)]
+        no_doorbell: bool,
+    },
+    /// Submit a reviewer's Phase 3 evaluation JSON (`close --eval` shape) through the review loop
+    Verdict {
+        /// Task identifier
+        id: String,
+        /// Structured per-criterion evaluation JSON file (or `-` for stdin)
+        #[arg(long = "eval", visible_alias = "evaluation", value_name = "FILE|-")]
+        eval: String,
+        /// Optional 40-char head SHA check against the pending review round
+        #[arg(long)]
+        head: Option<String>,
+        /// Concise review summary recorded on the round
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
+        summary: String,
+        /// Non-blocking follow-up item (repeatable)
+        #[arg(long = "later", allow_hyphen_values = true)]
+        later: Vec<String>,
+        /// Flag explicit acceptance criteria as weak alongside --eval
+        #[arg(long = "weak", value_name = "WHY", allow_hyphen_values = true)]
+        weak: Option<String>,
+        /// Suggested replacement/additional criterion (requires --weak)
+        #[arg(long = "suggest", value_name = "CRITERION", allow_hyphen_values = true)]
+        suggest: Vec<String>,
+        /// Optional close/verdict reason
+        #[arg(short = 'r', long, allow_hyphen_values = true)]
+        reason: Option<String>,
+        /// Reviewer actor identity (must differ from task worker/dispatch actor)
+        #[arg(long)]
+        actor: Option<String>,
+        /// Skip the optional one-line Herdr doorbell on changes_requested feedback
+        #[arg(long)]
+        no_doorbell: bool,
+    },
+    /// Inspect one task's review loop or list active review loops (read-only)
+    Status {
+        /// Optional task identifier; omit to list active review loops
+        id: Option<String>,
+        /// Include closed tasks when listing all review loops
+        #[arg(long)]
+        all: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MsgCommand {
+    /// Send a store-and-forward direct message (`tell`) to a task
+    #[command(visible_alias = "tell")]
+    Send {
+        /// Recipient task identifier
+        to: String,
+        /// Message text
+        #[arg(required = true, num_args = 1..)]
+        text: Vec<String>,
+        /// Sender task ID (defaults to $QUARTERMASTER_TASK if set)
+        #[arg(long)]
+        from_task: Option<String>,
+        /// Sender actor identity
+        #[arg(long)]
+        actor: Option<String>,
+        /// Skip the optional one-line Herdr doorbell
+        #[arg(long)]
+        no_doorbell: bool,
+    },
+    /// Ask another task a question with a mandatory default and lazy deadline
+    Ask {
+        /// Recipient task identifier
+        to: String,
+        /// Question text
+        #[arg(required = true, num_args = 1..)]
+        question: Vec<String>,
+        /// Mandatory default action taken if unanswered by deadline
+        #[arg(long, allow_hyphen_values = true)]
+        default: String,
+        /// Deadline duration (1m to 24h, default: 30m)
+        #[arg(long)]
+        within: Option<String>,
+        /// Asking task ID (defaults to $QUARTERMASTER_TASK if set)
+        #[arg(long)]
+        from_task: Option<String>,
+        /// Asking actor identity
+        #[arg(long)]
+        actor: Option<String>,
+        /// Skip the optional one-line Herdr doorbell
+        #[arg(long)]
+        no_doorbell: bool,
+    },
+    /// Record a lightweight interface proposal with mandatory default (turn-latency store record)
+    Propose {
+        /// Recipient task identifier
+        to: String,
+        /// Proposed interface or contract
+        #[arg(required = true, num_args = 1..)]
+        proposal: Vec<String>,
+        /// File/symbol/boundary location (`--at`)
+        #[arg(long, allow_hyphen_values = true)]
+        at: String,
+        /// Mandatory default action taken if unanswered by deadline
+        #[arg(long, allow_hyphen_values = true)]
+        default: String,
+        /// Deadline duration (1m to 24h, default: 30m)
+        #[arg(long)]
+        within: Option<String>,
+        /// Proposing task ID (defaults to $QUARTERMASTER_TASK if set)
+        #[arg(long)]
+        from_task: Option<String>,
+        /// Proposing actor identity
+        #[arg(long)]
+        actor: Option<String>,
+        /// Skip the optional one-line Herdr doorbell
+        #[arg(long)]
+        no_doorbell: bool,
+    },
+    /// Answer an open (or lazily defaulted, recorded as late) question or proposal
+    Answer {
+        /// Message ID (msg-<12 hex>)
+        id: String,
+        /// Answer text
+        #[arg(required = true, num_args = 1..)]
+        answer: Vec<String>,
+        /// Answering actor identity
+        #[arg(long)]
+        actor: Option<String>,
+        /// Skip the optional one-line Herdr doorbell to the asker/reviewer
+        #[arg(long)]
+        no_doorbell: bool,
+    },
+    /// Acknowledge a direct tell message so it leaves the pending prime inbox
+    Ack {
+        /// Message ID (msg-<12 hex>)
+        id: String,
+        /// Actor acknowledging the message
+        #[arg(long)]
+        actor: Option<String>,
+    },
+    /// Broadcast a durable correction to a plan task and all its descendants at prime
+    Broadcast {
+        /// Plan/parent task identifier
+        plan: String,
+        /// Broadcast message text
+        #[arg(required = true, num_args = 1..)]
+        text: Vec<String>,
+        /// Broadcast lifetime (1m to 30d, default: 7d)
+        #[arg(long)]
+        ttl: Option<String>,
+        /// Sender task ID (optional)
+        #[arg(long)]
+        from_task: Option<String>,
+        /// Sender actor identity
+        #[arg(long)]
+        actor: Option<String>,
+        /// Also ring the plan task's pane if live (off by default for broadcasts)
+        #[arg(long)]
+        doorbell: bool,
+    },
+    /// Withdraw an open broadcast, tell, or handoff
+    Withdraw {
+        /// Message ID (msg-<12 hex>)
+        id: String,
+        /// Actor withdrawing the message
+        #[arg(long)]
+        actor: Option<String>,
+    },
+    /// Claim a file path riding `qm.leases` (`file:<hash>`) with monotonic fencing
+    Claim {
+        /// File path to claim
+        path: String,
+        /// Short reason for claiming the file
+        #[arg(long, allow_hyphen_values = true)]
+        why: String,
+        /// Claiming task ID (default: $QUARTERMASTER_TASK)
+        #[arg(long)]
+        task: Option<String>,
+        /// Lease TTL (1m to 24h, default: 2h)
+        #[arg(long)]
+        ttl: Option<String>,
+        /// Actor claiming the file
+        #[arg(long)]
+        actor: Option<String>,
+    },
+    /// Release a file claim by path or message ID (releases the underlying store lease)
+    ReleaseClaim {
+        /// File path or message ID (msg-<12 hex>)
+        target: String,
+        /// Holder task ID (default: $QUARTERMASTER_TASK)
+        #[arg(long)]
+        task: Option<String>,
+        /// Actor releasing the file claim
+        #[arg(long)]
+        actor: Option<String>,
+    },
+    /// Record a partial-work handoff with mandatory proven/unproven/stopped caveats
+    Handoff {
+        /// Recipient task or parent/plan task identifier
+        to: String,
+        /// Summary of partial work
+        #[arg(required = true, num_args = 1..)]
+        summary: Vec<String>,
+        /// What has been verified (sender claim)
+        #[arg(long, allow_hyphen_values = true)]
+        proven: String,
+        /// What has NOT been verified
+        #[arg(long, allow_hyphen_values = true)]
+        unproven: String,
+        /// Exact place work stopped
+        #[arg(long, allow_hyphen_values = true)]
+        stopped: String,
+        /// Optional branch name
+        #[arg(long)]
+        branch: Option<String>,
+        /// Optional HEAD commit SHA
+        #[arg(long)]
+        head: Option<String>,
+        /// Optional worktree path
+        #[arg(long)]
+        worktree: Option<String>,
+        /// Duration before handoff surfaces as overdue unclaimed (1m to 7d, default: 24h)
+        #[arg(long)]
+        within: Option<String>,
+        /// Sending task ID (defaults to $QUARTERMASTER_TASK if set)
+        #[arg(long)]
+        from_task: Option<String>,
+        /// Sending actor identity
+        #[arg(long)]
+        actor: Option<String>,
+        /// Skip the optional one-line Herdr doorbell
+        #[arg(long)]
+        no_doorbell: bool,
+    },
+    /// Claim ownership of a pending or overdue partial-work handoff
+    Pickup {
+        /// Handoff message ID (msg-<12 hex>)
+        id: String,
+        /// Task ID taking ownership (default: $QUARTERMASTER_TASK)
+        #[arg(long)]
+        task: Option<String>,
+        /// Actor taking ownership
+        #[arg(long)]
+        actor: Option<String>,
+    },
+    /// Show one message by ID with lazy deadline projection (read-only; doorbell target)
+    Show {
+        /// Message ID (msg-<12 hex>)
+        id: String,
+    },
+    /// List sibling messages (pending by default, read-only with lazy deadline projection)
+    List {
+        /// Optional task filter (matches recipient or sender task)
+        #[arg(long)]
+        task: Option<String>,
+        /// Optional kind filter (tell, question, review_question, broadcast, file_claim, handoff, interface_proposal)
+        #[arg(long)]
+        kind: Option<String>,
+        /// Include already settled/answered/withdrawn messages
+        #[arg(long)]
+        all: bool,
+        /// Maximum number of messages to return
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
+    },
+    /// Materialize lazily overdue message deadlines into `qm.messages` on demand
+    Settle {
+        /// Optional task ID filter (omit to settle all overdue messages)
+        #[arg(long)]
+        task: Option<String>,
     },
 }
 
@@ -1329,6 +1688,559 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 }
             }
         }
+
+        Command::Review { action } => match action {
+            ReviewCommand::Start {
+                id,
+                head,
+                pr_url,
+                role,
+                reviewer_actor,
+                agent,
+                model,
+                max_rounds,
+                reset,
+                no_dispatch,
+                focus,
+                notes_limit,
+                actor,
+            } => {
+                check_live_write_guard(&ConnectConfig::from_env())?;
+                let cfg = load_optional_config()?;
+                let state_dir = default_state_dir()?;
+                let writer = connect_writer_for_cli().await?;
+                let herdr = SocketHerdrBackend::from_env(cfg.herdr_socket.as_deref());
+                let out = execute_review_start(
+                    &writer,
+                    &cfg,
+                    &state_dir,
+                    &herdr,
+                    &ReviewStartRequest {
+                        task_id: id,
+                        head_sha: head,
+                        pr_url,
+                        reviewer_role: role,
+                        reviewer_actor,
+                        agent_kind: agent,
+                        model,
+                        max_rounds,
+                        reset,
+                        no_dispatch,
+                        focus,
+                        notes_limit,
+                        requested_by: resolve_actor(actor.as_deref()),
+                    },
+                )
+                .await?;
+                if as_json {
+                    print_json(&out)?;
+                } else {
+                    print!("{}", render_review_start_output(&out));
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            ReviewCommand::Ask {
+                id,
+                question,
+                flagging,
+                default,
+                within,
+                actor,
+                no_doorbell,
+            } => {
+                check_live_write_guard(&ConnectConfig::from_env())?;
+                let within_seconds = match within {
+                    Some(raw) => Some(
+                        parse_duration_seconds(&raw)
+                            .map_err(|e| DomainError::InvalidInput(format!("--within: {e}")))?,
+                    ),
+                    None => None,
+                };
+                let cfg = load_optional_config()?;
+                let writer = connect_writer_for_cli().await?;
+                let herdr = SocketHerdrBackend::from_env(cfg.herdr_socket.as_deref());
+                let out = execute_review_ask(
+                    &writer,
+                    &herdr,
+                    &ReviewAskInput {
+                        task_id: id,
+                        reviewer_actor: resolve_actor(actor.as_deref()),
+                        question: question.join(" "),
+                        flagging,
+                        default_action: default,
+                        within_seconds,
+                        now: None,
+                    },
+                    !no_doorbell,
+                )
+                .await?;
+                if as_json {
+                    print_json(&out)?;
+                } else {
+                    print!("{}", render_review_ask_output(&out));
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            ReviewCommand::Verdict {
+                id,
+                eval,
+                head,
+                summary,
+                later,
+                weak,
+                suggest,
+                reason,
+                actor,
+                no_doorbell,
+            } => {
+                if !suggest.is_empty() && weak.is_none() {
+                    return Err(DomainError::InvalidInput(
+                        "--suggest requires --weak <why>".to_string(),
+                    )
+                    .into());
+                }
+                check_live_write_guard(&ConnectConfig::from_env())?;
+                let raw = read_close_input(&eval)?;
+                let evaluation = parse_evaluation_json(&raw)?;
+                let weak_override = weak.map(|why| WeakCriteriaInput { why, suggest });
+                let cfg = load_optional_config()?;
+                let writer = connect_writer_for_cli().await?;
+                let herdr = SocketHerdrBackend::from_env(cfg.herdr_socket.as_deref());
+                let out = execute_review_verdict(
+                    &writer,
+                    &herdr,
+                    &ReviewVerdictInput {
+                        task_id: id,
+                        actor: resolve_actor(actor.as_deref()),
+                        head_sha: head,
+                        summary,
+                        later_items: later,
+                        reason: reason.unwrap_or_default(),
+                        evaluation,
+                        weak_override,
+                        now: None,
+                    },
+                    !no_doorbell,
+                )
+                .await?;
+                if as_json {
+                    print_json(&out)?;
+                } else {
+                    print!("{}", render_review_verdict_output(&out));
+                }
+                if out.verdict.close.closed {
+                    Ok(ExitCode::SUCCESS)
+                } else {
+                    Ok(ExitCode::FAILURE)
+                }
+            }
+            ReviewCommand::Status { id, all } => {
+                let store = Store::connect_env().await?;
+                if let Some(task_id) = id {
+                    let lp = store.review_loop(&task_id).await?;
+                    if as_json {
+                        print_json(&lp)?;
+                    } else {
+                        print!("{}", render_review_loop_detail(&task_id, lp.as_ref()));
+                    }
+                } else {
+                    let loops = store.list_review_loops(all).await?;
+                    if as_json {
+                        print_json(&loops)?;
+                    } else {
+                        print!("{}", render_review_loop_summaries(&loops));
+                    }
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+
+        Command::Msg { action } => match action {
+            MsgCommand::Send {
+                to,
+                text,
+                from_task,
+                actor,
+                no_doorbell,
+            } => {
+                check_live_write_guard(&ConnectConfig::from_env())?;
+                let cfg = load_optional_config()?;
+                let writer = connect_writer_for_cli().await?;
+                let herdr = SocketHerdrBackend::from_env(cfg.herdr_socket.as_deref());
+                let out = execute_send_tell(
+                    &writer,
+                    &herdr,
+                    &SendTellInput {
+                        to_task_id: to,
+                        from_task_id: resolve_optional_from_task(from_task.as_deref()),
+                        from_actor: resolve_actor(actor.as_deref()),
+                        body: text.join(" "),
+                        now: None,
+                    },
+                    !no_doorbell,
+                )
+                .await?;
+                if as_json {
+                    print_json(&out)?;
+                } else {
+                    print!("{}", render_message_output(&out));
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            MsgCommand::Ask {
+                to,
+                question,
+                default,
+                within,
+                from_task,
+                actor,
+                no_doorbell,
+            } => {
+                check_live_write_guard(&ConnectConfig::from_env())?;
+                let within_seconds = match within {
+                    Some(raw) => Some(
+                        parse_duration_seconds(&raw)
+                            .map_err(|e| DomainError::InvalidInput(format!("--within: {e}")))?,
+                    ),
+                    None => None,
+                };
+                let cfg = load_optional_config()?;
+                let writer = connect_writer_for_cli().await?;
+                let herdr = SocketHerdrBackend::from_env(cfg.herdr_socket.as_deref());
+                let out = execute_ask_question(
+                    &writer,
+                    &herdr,
+                    &AskQuestionInput {
+                        to_task_id: to,
+                        from_task_id: resolve_optional_from_task(from_task.as_deref()),
+                        from_actor: resolve_actor(actor.as_deref()),
+                        question: question.join(" "),
+                        default_action: default,
+                        within_seconds,
+                        now: None,
+                    },
+                    !no_doorbell,
+                )
+                .await?;
+                if as_json {
+                    print_json(&out)?;
+                } else {
+                    print!("{}", render_message_output(&out));
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            MsgCommand::Propose {
+                to,
+                proposal,
+                at,
+                default,
+                within,
+                from_task,
+                actor,
+                no_doorbell,
+            } => {
+                check_live_write_guard(&ConnectConfig::from_env())?;
+                let within_seconds = match within {
+                    Some(raw) => Some(
+                        parse_duration_seconds(&raw)
+                            .map_err(|e| DomainError::InvalidInput(format!("--within: {e}")))?,
+                    ),
+                    None => None,
+                };
+                let cfg = load_optional_config()?;
+                let writer = connect_writer_for_cli().await?;
+                let herdr = SocketHerdrBackend::from_env(cfg.herdr_socket.as_deref());
+                let out = execute_propose_interface(
+                    &writer,
+                    &herdr,
+                    &InterfaceProposalInput {
+                        to_task_id: to,
+                        from_task_id: resolve_optional_from_task(from_task.as_deref()),
+                        from_actor: resolve_actor(actor.as_deref()),
+                        proposal: proposal.join(" "),
+                        location: at,
+                        default_action: default,
+                        within_seconds,
+                        now: None,
+                    },
+                    !no_doorbell,
+                )
+                .await?;
+                if as_json {
+                    print_json(&out)?;
+                } else {
+                    print!("{}", render_message_output(&out));
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            MsgCommand::Answer {
+                id,
+                answer,
+                actor,
+                no_doorbell,
+            } => {
+                check_live_write_guard(&ConnectConfig::from_env())?;
+                let cfg = load_optional_config()?;
+                let writer = connect_writer_for_cli().await?;
+                let herdr = SocketHerdrBackend::from_env(cfg.herdr_socket.as_deref());
+                let out = execute_answer_message(
+                    &writer,
+                    &herdr,
+                    &AnswerMessageInput {
+                        message_id: id,
+                        actor: resolve_actor(actor.as_deref()),
+                        answer: answer.join(" "),
+                        now: None,
+                    },
+                    !no_doorbell,
+                )
+                .await?;
+                if as_json {
+                    print_json(&out)?;
+                } else {
+                    print!("{}", render_message_output(&out));
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            MsgCommand::Ack { id, actor } => {
+                check_live_write_guard(&ConnectConfig::from_env())?;
+                let writer = connect_writer_for_cli().await?;
+                let msg = writer
+                    .ack_message(&id, &resolve_actor(actor.as_deref()), None)
+                    .await?;
+                if as_json {
+                    print_json(&msg)?;
+                } else {
+                    print!("{}", render_message_detail(&msg));
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            MsgCommand::Broadcast {
+                plan,
+                text,
+                ttl,
+                from_task,
+                actor,
+                doorbell,
+            } => {
+                check_live_write_guard(&ConnectConfig::from_env())?;
+                let ttl_seconds = match ttl {
+                    Some(raw) => Some(
+                        parse_duration_seconds(&raw)
+                            .map_err(|e| DomainError::InvalidInput(format!("--ttl: {e}")))?,
+                    ),
+                    None => None,
+                };
+                let cfg = load_optional_config()?;
+                let writer = connect_writer_for_cli().await?;
+                let herdr = SocketHerdrBackend::from_env(cfg.herdr_socket.as_deref());
+                let out = execute_broadcast(
+                    &writer,
+                    &herdr,
+                    &BroadcastInput {
+                        plan_task_id: plan,
+                        from_task_id: resolve_optional_from_task(from_task.as_deref()),
+                        from_actor: resolve_actor(actor.as_deref()),
+                        body: text.join(" "),
+                        ttl_seconds,
+                        now: None,
+                    },
+                    doorbell,
+                )
+                .await?;
+                if as_json {
+                    print_json(&out)?;
+                } else {
+                    print!("{}", render_message_output(&out));
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            MsgCommand::Withdraw { id, actor } => {
+                check_live_write_guard(&ConnectConfig::from_env())?;
+                let writer = connect_writer_for_cli().await?;
+                let msg = writer
+                    .withdraw_message(&id, &resolve_actor(actor.as_deref()), None)
+                    .await?;
+                if as_json {
+                    print_json(&msg)?;
+                } else {
+                    print!("{}", render_message_detail(&msg));
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            MsgCommand::Claim {
+                path,
+                why,
+                task,
+                ttl,
+                actor,
+            } => {
+                check_live_write_guard(&ConnectConfig::from_env())?;
+                let holder_task = resolve_lease_task(task.as_deref())?;
+                let ttl_seconds = match ttl {
+                    Some(raw) => Some(
+                        parse_duration_seconds(&raw)
+                            .map_err(|e| DomainError::InvalidInput(format!("--ttl: {e}")))?,
+                    ),
+                    None => None,
+                };
+                let writer = connect_writer_for_cli().await?;
+                let res = execute_claim_file(
+                    &writer,
+                    &FileClaimInput {
+                        task_id: holder_task,
+                        path,
+                        why,
+                        ttl_seconds,
+                        actor: resolve_actor(actor.as_deref()),
+                        now: None,
+                    },
+                )
+                .await?;
+                if as_json {
+                    print_json(&res)?;
+                } else {
+                    print!("{}", render_file_claim_result(&res, false));
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            MsgCommand::ReleaseClaim {
+                target,
+                task,
+                actor,
+            } => {
+                check_live_write_guard(&ConnectConfig::from_env())?;
+                let holder_task = resolve_lease_task(task.as_deref())?;
+                let writer = connect_writer_for_cli().await?;
+                let res = execute_release_file_claim(
+                    &writer,
+                    &ReleaseFileClaimInput {
+                        target,
+                        task_id: holder_task,
+                        actor: resolve_actor(actor.as_deref()),
+                        now: None,
+                    },
+                )
+                .await?;
+                if as_json {
+                    print_json(&res)?;
+                } else {
+                    print!("{}", render_file_claim_result(&res, true));
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            MsgCommand::Handoff {
+                to,
+                summary,
+                proven,
+                unproven,
+                stopped,
+                branch,
+                head,
+                worktree,
+                within,
+                from_task,
+                actor,
+                no_doorbell,
+            } => {
+                check_live_write_guard(&ConnectConfig::from_env())?;
+                let within_seconds = match within {
+                    Some(raw) => Some(
+                        parse_duration_seconds(&raw)
+                            .map_err(|e| DomainError::InvalidInput(format!("--within: {e}")))?,
+                    ),
+                    None => None,
+                };
+                let cfg = load_optional_config()?;
+                let writer = connect_writer_for_cli().await?;
+                let herdr = SocketHerdrBackend::from_env(cfg.herdr_socket.as_deref());
+                let out = execute_handoff(
+                    &writer,
+                    &herdr,
+                    &HandoffInput {
+                        to_task_id: to,
+                        from_task_id: resolve_optional_from_task(from_task.as_deref()),
+                        from_actor: resolve_actor(actor.as_deref()),
+                        summary: summary.join(" "),
+                        proven,
+                        unproven,
+                        stopped_at: stopped,
+                        branch,
+                        head_sha: head,
+                        worktree_path: worktree,
+                        within_seconds,
+                        now: None,
+                    },
+                    !no_doorbell,
+                )
+                .await?;
+                if as_json {
+                    print_json(&out)?;
+                } else {
+                    print!("{}", render_message_output(&out));
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            MsgCommand::Pickup { id, task, actor } => {
+                check_live_write_guard(&ConnectConfig::from_env())?;
+                let claiming_task = resolve_lease_task(task.as_deref())?;
+                let writer = connect_writer_for_cli().await?;
+                let msg = execute_pickup_handoff(
+                    &writer,
+                    &PickupHandoffInput {
+                        message_id: id,
+                        task_id: claiming_task,
+                        actor: resolve_actor(actor.as_deref()),
+                        now: None,
+                    },
+                )
+                .await?;
+                if as_json {
+                    print_json(&msg)?;
+                } else {
+                    print!("{}", render_message_detail(&msg));
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            MsgCommand::Show { id } => {
+                let store = Store::connect_env().await?;
+                let msg = store.get_message(&id).await?;
+                if as_json {
+                    print_json(&msg)?;
+                } else {
+                    print!("{}", render_message_detail(&msg));
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            MsgCommand::List {
+                task,
+                kind,
+                all,
+                limit,
+            } => {
+                let store = Store::connect_env().await?;
+                let msgs = store
+                    .list_messages(task.as_deref(), kind.as_deref(), all, limit)
+                    .await?;
+                if as_json {
+                    print_json(&msgs)?;
+                } else {
+                    print!("{}", render_messages_list(&msgs));
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            MsgCommand::Settle { task } => {
+                check_live_write_guard(&ConnectConfig::from_env())?;
+                let writer = connect_writer_for_cli().await?;
+                let report = writer.settle_messages(task.as_deref(), None).await?;
+                if as_json {
+                    print_json(&report)?;
+                } else {
+                    print!("{}", render_settle_report(&report));
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+        },
     }
 }
 
@@ -1416,6 +2328,16 @@ fn resolve_actor(explicit: Option<&str>) -> String {
         }
     }
     "unknown".to_string()
+}
+
+fn resolve_optional_from_task(explicit: Option<&str>) -> Option<String> {
+    if let Some(t) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(t.to_string());
+    }
+    std::env::var(QM_WORKER_TASK_ENV)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 fn resolve_lease_task(explicit: Option<&str>) -> Result<String, StoreError> {

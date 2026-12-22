@@ -10,8 +10,10 @@ pub mod config;
 pub mod envelope;
 pub mod error;
 pub mod ids;
+pub mod messages;
 pub mod models;
 pub mod prime;
+pub mod review;
 pub mod time;
 
 pub use close::{
@@ -31,18 +33,40 @@ pub use close::{
     VERDICT_KIND_VERIFIED, VERIFY_NOTE_PREFIX,
 };
 pub use config::{
-    agent_name_for_task, branch_for_task, is_branch_for_task, sanitize_slug,
-    sanitize_worktree_branch, set_model_arg, short_title, validate_agent_kind, AgentSection,
-    ConfigCheck, ProfileEntry, ProfileGroup, QmConfig, StoreSection, WorktreesSection,
-    DEFAULT_BASE_BRANCH, DEFAULT_WORKER_AGENT,
+    agent_name_for_task, branch_for_task, is_branch_for_task, reviewer_agent_name_for_task,
+    sanitize_slug, sanitize_worktree_branch, set_model_arg, short_title, split_schedule_acceptance,
+    validate_agent_kind, AgentSection, ConfigCheck, ProfileEntry, ProfileGroup, QmConfig,
+    RoleSection, ScheduleConfig, StoreSection, WorktreesSection, DEFAULT_BASE_BRANCH,
+    DEFAULT_WORKER_AGENT,
 };
 pub use envelope::{canonical_sha256, sha256_hex, VersionedEnvelope, ENVELOPE_VERSION};
 pub use error::DomainError;
 pub use ids::{
-    advisory_lock_id, clean_labels, clean_posix_path, generate_task_id, is_valid_idempotency_key,
-    is_valid_lease_id, is_valid_lease_resource, is_valid_verdict_id, mint_protocol_id,
+    advisory_lock_id, clean_labels, clean_posix_path, file_claim_resource, generate_task_id,
+    is_valid_head_sha, is_valid_idempotency_key, is_valid_lease_id, is_valid_lease_resource,
+    is_valid_message_id, is_valid_schedule_name, is_valid_verdict_id, mint_protocol_id,
     require_task_id, short_id_with_rng, valid_task_id, EXTERNAL_DEP_PREFIX, TASK_ID_ATTEMPTS,
     TASK_ID_PREFIX, TASK_SHORT_ID_LEN,
+};
+pub use messages::{
+    file_claim_lease_fields, format_broadcast_note, format_doorbell_pointer, is_valid_message_kind,
+    normalize_file_claim_path, project_effective_state, require_message_id, validate_message_text,
+    validate_within_bounds, ActiveFileClaim, AnswerMessageInput, AskQuestionInput, BroadcastInput,
+    DoorbellOutcome, FileClaimInput, FileClaimResult, HandoffInput, InterfaceProposalInput,
+    Message, PickupHandoffInput, PrimeSiblingInbox, ReleaseFileClaimInput, SendTellInput,
+    SettleMessagesReport, SiblingActivityItem, BROADCAST_DEFAULT_TTL_SECS, BROADCAST_MAX_TTL_SECS,
+    BROADCAST_MIN_TTL_SECS, BROADCAST_NOTE_PREFIX, DEFAULT_PRIME_SIBLING_LIMIT,
+    EVENT_MESSAGE_ACKNOWLEDGED, EVENT_MESSAGE_ANSWERED, EVENT_MESSAGE_DEFAULTED,
+    EVENT_MESSAGE_EXPIRED, EVENT_MESSAGE_PICKED_UP, EVENT_MESSAGE_SENT, EVENT_MESSAGE_WITHDRAWN,
+    FILE_CLAIM_DEFAULT_TTL_SECS, FILE_CLAIM_MAX_PATH_CHARS, HANDOFF_DEFAULT_WITHIN_SECS,
+    HANDOFF_MAX_WITHIN_SECS, MESSAGE_MAX_ANSWER_CHARS, MESSAGE_MAX_BODY_CHARS,
+    MESSAGE_MAX_DEFAULT_CHARS, MSG_KIND_BROADCAST, MSG_KIND_FILE_CLAIM, MSG_KIND_HANDOFF,
+    MSG_KIND_INTERFACE_PROPOSAL, MSG_KIND_QUESTION, MSG_KIND_REVIEW_QUESTION, MSG_KIND_TELL,
+    MSG_STATE_ACKNOWLEDGED, MSG_STATE_ANSWERED, MSG_STATE_DEFAULTED, MSG_STATE_EXPIRED,
+    MSG_STATE_GRANTED, MSG_STATE_OPEN, MSG_STATE_PICKED_UP, MSG_STATE_WITHDRAWN,
+    QUESTION_DEFAULT_WITHIN_SECS, QUESTION_MAX_WITHIN_SECS, QUESTION_MIN_WITHIN_SECS,
+    REVIEW_QUESTION_DEFAULT_ACTION, REVIEW_QUESTION_DEFAULT_WITHIN_SECS,
+    REVIEW_QUESTION_MAX_WITHIN_SECS, VALID_MSG_KINDS,
 };
 pub use models::{
     is_valid_dep_type, is_valid_task_kind, is_valid_task_status, validate_claim_ttl,
@@ -63,6 +87,21 @@ pub use prime::{
     PrimeData, PrimeDependency, RecordDispatchInput, TaskRelationSummary, VerifyPrimeData,
     WorkerIdentity, DEFAULT_PRIME_CHILDREN_LIMIT, DEFAULT_PRIME_NOTES_LIMIT, DISPATCH_NOTE_PREFIX,
     EVENT_TASK_DISPATCHED,
+};
+pub use review::{
+    format_review_question_note, format_review_request_note, format_review_verdict_note,
+    format_round_progress, require_head_sha, review_round_key, validate_distinct_reviewer_actor,
+    AwaitingAttestationTask, RequestReviewInput, RequestReviewOutcome, RequestReviewResult,
+    ReviewAskInput, ReviewAskResult, ReviewFinding, ReviewLoop, ReviewLoopSummary, ReviewRound,
+    ReviewVerdictInput, ReviewVerdictNote, ReviewVerdictResult, DEFAULT_REVIEWER_ROLE,
+    ESCALATION_AWAITING_ATTESTATION, EVENT_REVIEW_ESCALATED, EVENT_REVIEW_REQUESTED,
+    EVENT_REVIEW_VERDICT, REVIEW_ESCALATED_NOTE_PREFIX, REVIEW_QUESTION_NOTE_PREFIX,
+    REVIEW_REQUEST_NOTE_PREFIX, REVIEW_STATE_CAN_MERGE, REVIEW_STATE_CHANGES_REQUESTED,
+    REVIEW_STATE_ESCALATED, REVIEW_STATE_PENDING, REVIEW_VERDICT_CANNOT_MERGE,
+    REVIEW_VERDICT_CAN_MERGE, REVIEW_VERDICT_NOTE_PREFIX, ROUTE_RESULT_ATTESTED_CLOSED,
+    ROUTE_RESULT_AWAITING_ATTESTATION, ROUTE_RESULT_CHANGES_REQUESTED,
+    ROUTE_RESULT_ESCALATED_MAX_ROUNDS, ROUTE_RESULT_STANDING_FAILURE, ROUTE_RESULT_VERIFIED_CLOSED,
+    ROUTE_RESULT_WEAK_CRITERIA,
 };
 pub use time::{
     format_system_time_rfc3339, parse_duration_seconds, parse_rfc3339_utc,

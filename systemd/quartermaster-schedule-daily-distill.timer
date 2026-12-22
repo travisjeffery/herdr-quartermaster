@@ -1,0 +1,12 @@
+[Unit]
+Description=quartermaster: daily post-mortem distillation (daily-distill)
+
+[Timer]
+OnCalendar=*-*-* 06:30:00 America/New_York
+# A daily run missed while the machine slept or was off runs at next boot.
+Persistent=true
+AccuracySec=1min
+Unit=quartermaster-schedule@daily-distill.service
+
+[Install]
+WantedBy=timers.target

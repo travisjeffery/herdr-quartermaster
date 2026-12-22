@@ -8,6 +8,7 @@ use crate::error::{ConfigError, StoreError};
 
 pub const QM_CONFIG_ENV: &str = "QM_CONFIG";
 pub const QM_SCHEDULES_DIR_ENV: &str = "QM_SCHEDULES_DIR";
+pub const QM_STATE_DIR_ENV: &str = "QM_STATE_DIR";
 pub const QM_WORKTREES_DIR_ENV: &str = "QM_WORKTREES_DIR";
 pub const HERDR_CONFIG_PATH_ENV: &str = "HERDR_CONFIG_PATH";
 
@@ -52,6 +53,25 @@ pub fn default_schedules_dir() -> Result<PathBuf, ConfigError> {
     }
     let home = std::env::var_os("HOME").ok_or(ConfigError::HomeUnavailable)?;
     Ok(PathBuf::from(home).join(".config/quartermaster/schedules"))
+}
+
+/// Resolves `$QM_STATE_DIR` when set and non-empty, otherwise
+/// `$XDG_STATE_HOME/quartermaster` or `~/.local/state/quartermaster`.
+pub fn default_state_dir() -> Result<PathBuf, ConfigError> {
+    if let Ok(path) = std::env::var(QM_STATE_DIR_ENV) {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            return expand_home(trimmed);
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed).join("quartermaster"));
+        }
+    }
+    let home = std::env::var_os("HOME").ok_or(ConfigError::HomeUnavailable)?;
+    Ok(PathBuf::from(home).join(".local/state/quartermaster"))
 }
 
 /// Expands a leading `~` or `~/` path segment against `$HOME`.
@@ -149,6 +169,33 @@ pub fn resolve_worktree_root(cfg: &QmConfig) -> Result<PathBuf, ConfigError> {
     }
     let home = std::env::var_os("HOME").ok_or(ConfigError::HomeUnavailable)?;
     Ok(PathBuf::from(home).join(".herdr/worktrees"))
+}
+
+/// Resolves standing instructions for a configured `[roles.<role>]` entry,
+/// preferring `instructions_file` (when set) or falling back to inline `instructions`.
+pub fn resolve_role_instructions(
+    cfg: &QmConfig,
+    role: &str,
+) -> Result<Option<String>, ConfigError> {
+    let Some(section) = cfg.roles.get(role.trim()) else {
+        return Ok(None);
+    };
+    if let Some(ref file_raw) = section.instructions_file {
+        let trimmed = file_raw.trim();
+        if !trimmed.is_empty() {
+            let path = expand_home(trimmed)?;
+            let raw =
+                fs::read_to_string(&path).map_err(|source| ConfigError::Io { path, source })?;
+            let text = raw.trim().to_string();
+            return Ok((!text.is_empty()).then_some(text));
+        }
+    }
+    Ok(section
+        .instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string))
 }
 
 /// Parses the config at `override_path` (or [`default_config_path`]) and returns

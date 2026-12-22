@@ -13,11 +13,18 @@ pub struct EmbeddedMigration {
     pub sql: &'static str,
 }
 
-pub const MIGRATIONS: &[EmbeddedMigration] = &[EmbeddedMigration {
-    version: 1,
-    name: "0001_initial",
-    sql: include_str!("../migrations/0001_initial.sql"),
-}];
+pub const MIGRATIONS: &[EmbeddedMigration] = &[
+    EmbeddedMigration {
+        version: 1,
+        name: "0001_initial",
+        sql: include_str!("../migrations/0001_initial.sql"),
+    },
+    EmbeddedMigration {
+        version: 2,
+        name: "0002_messages",
+        sql: include_str!("../migrations/0002_messages.sql"),
+    },
+];
 
 /// Applies any unapplied Rust-owned migrations to the target database, verifying
 /// SHA-256 checksums for migrations already recorded in `qm.schema_migrations`.

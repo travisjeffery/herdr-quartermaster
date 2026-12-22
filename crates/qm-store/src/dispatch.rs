@@ -13,6 +13,8 @@ use tokio_postgres::{IsolationLevel, Transaction};
 
 use crate::close::load_task_detail_verification_tx;
 use crate::error::{AlreadyClaimedInfo, StoreError};
+use crate::messages::{load_prime_sibling_inbox_tx, settle_overdue_messages_tx};
+use crate::review::load_review_loop_tx;
 use crate::store::{fetch_task_detail, Store};
 use crate::write::{append_event_tx, WriteStore};
 
@@ -55,7 +57,18 @@ impl Store {
         task_id: &str,
     ) -> Result<Option<DispatchRecord>, StoreError> {
         let mut client = self.get_conn().await?;
-        fetch_latest_dispatch(&mut client, task_id).await
+        fetch_latest_dispatch(&mut client, task_id, None).await
+    }
+
+    /// Resolves the latest recorded `task.dispatched` event of a specific mode
+    /// (`Work` or `Verify`) for `task_id`.
+    pub async fn latest_dispatch_by_mode(
+        &self,
+        task_id: &str,
+        mode: DispatchMode,
+    ) -> Result<Option<DispatchRecord>, StoreError> {
+        let mut client = self.get_conn().await?;
+        fetch_latest_dispatch(&mut client, task_id, Some(mode)).await
     }
 }
 
@@ -77,7 +90,18 @@ impl WriteStore {
         task_id: &str,
     ) -> Result<Option<DispatchRecord>, StoreError> {
         let mut client = self.get_conn().await?;
-        fetch_latest_dispatch(&mut client, task_id).await
+        fetch_latest_dispatch(&mut client, task_id, None).await
+    }
+
+    /// Resolves the latest recorded `task.dispatched` event of a specific mode
+    /// (`Work` or `Verify`) for `task_id`.
+    pub async fn latest_dispatch_by_mode(
+        &self,
+        task_id: &str,
+        mode: DispatchMode,
+    ) -> Result<Option<DispatchRecord>, StoreError> {
+        let mut client = self.get_conn().await?;
+        fetch_latest_dispatch(&mut client, task_id, Some(mode)).await
     }
 
     /// Checks whether `task_id` is eligible for dispatch (not closed, not
@@ -355,6 +379,8 @@ impl WriteStore {
             now,
         )
         .await?;
+
+        let _ = settle_overdue_messages_tx(&tx, Some(&[task_id.as_str()]), now).await?;
 
         tx.execute(
             "UPDATE qm.tasks SET updated_at = $2 WHERE id = $1",
@@ -760,6 +786,11 @@ pub(crate) async fn fetch_task_prime_data(
     .await?;
 
     let latest_dispatch = load_latest_dispatch_tx(&tx, &task_id).await?;
+    let now = SystemTime::now();
+    let review_loop = load_review_loop_tx(&tx, &task_id, now).await?;
+    let siblings =
+        load_prime_sibling_inbox_tx(&tx, &task_id, parent_id.as_deref(), repo.as_deref(), now)
+            .await?;
 
     tx.commit().await.map_err(|source| StoreError::Query {
         context: "commit task_prime_data transaction",
@@ -814,6 +845,8 @@ pub(crate) async fn fetch_task_prime_data(
         close_verdict,
         latest_evaluation,
         pending_attestation,
+        review_loop,
+        siblings,
         worker,
         created_at: format_system_time_rfc3339(created_at),
         updated_at: format_system_time_rfc3339(updated_at),
@@ -823,6 +856,7 @@ pub(crate) async fn fetch_task_prime_data(
 async fn fetch_latest_dispatch(
     client: &mut deadpool_postgres::Object,
     task_id: &str,
+    mode: Option<DispatchMode>,
 ) -> Result<Option<DispatchRecord>, StoreError> {
     let task_id = require_task_id(task_id, "task id")?;
     let tx = client
@@ -848,12 +882,54 @@ async fn fetch_latest_dispatch(
         return Err(StoreError::TaskNotFound(task_id));
     }
 
-    let dispatch = load_latest_dispatch_tx(&tx, &task_id).await?;
+    let dispatch = match mode {
+        Some(m) => load_latest_dispatch_by_mode_tx(&tx, &task_id, m).await?,
+        None => load_latest_dispatch_tx(&tx, &task_id).await?,
+    };
     tx.commit().await.map_err(|source| StoreError::Query {
         context: "commit latest_dispatch transaction",
         source,
     })?;
     Ok(dispatch)
+}
+
+pub(crate) async fn load_latest_dispatch_by_mode_tx(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    mode: DispatchMode,
+) -> Result<Option<DispatchRecord>, StoreError> {
+    let mode_str = mode.as_str();
+    let row = tx
+        .query_opt(
+            "SELECT event_id, actor, payload::text, created_at \
+             FROM qm.events \
+             WHERE entity_type = 'task' \
+               AND entity_id = $1 \
+               AND kind = $2 \
+               AND COALESCE(payload->>'mode', 'work') = $3 \
+             ORDER BY seq DESC \
+             LIMIT 1",
+            &[&task_id, &EVENT_TASK_DISPATCHED, &mode_str],
+        )
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "read latest task.dispatched event by mode",
+            source,
+        })?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let event_id: String = row.get(0);
+    let actor: String = row.get(1);
+    let raw_payload: String = row.get(2);
+    let created_at: SystemTime = row.get(3);
+    Ok(Some(decode_dispatch_record(
+        task_id,
+        event_id,
+        actor,
+        &raw_payload,
+        created_at,
+    )?))
 }
 
 pub(crate) async fn load_latest_dispatch_tx(
