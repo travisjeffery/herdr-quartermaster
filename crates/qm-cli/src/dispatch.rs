@@ -1,10 +1,10 @@
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use qm_herdr::{
-    prepare_task_worktree, start_and_deliver_prompt, HerdrBackend, HerdrError, LaunchFailureStage,
-    OpenPaneRequest, ReadinessPolicy, StartAgentRequest, WorktreePrep,
-    DEFAULT_AGENT_START_TIMEOUT_MS,
+    ensure_agy_trusted_workspace_for_agent, prepare_task_worktree, start_and_deliver_prompt,
+    HerdrBackend, HerdrError, LaunchFailureStage, OpenPaneRequest, ReadinessPolicy,
+    StartAgentRequest, WorktreePrep, DEFAULT_AGENT_START_TIMEOUT_MS,
 };
 use qm_store::{
     agent_name_for_task, resolve_repo_path, short_title, validate_agent_kind, validate_claim_ttl,
@@ -152,6 +152,15 @@ pub struct FocusOutput {
     pub dispatch: Option<DispatchRecord>,
 }
 
+/// Optional overrides for [`execute_dispatch_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct DispatchOptions {
+    pub readiness: ReadinessPolicy,
+    /// Optional explicit path to the `agy` settings file (used in tests so
+    /// automated runs never touch the operator's real settings file).
+    pub agy_settings_path: Option<PathBuf>,
+}
+
 /// Orchestrates `dispatch <id>`:
 ///
 /// 1. Validates agent kind, TTL, and store eligibility (refuses closed, held,
@@ -161,12 +170,15 @@ pub struct FocusOutput {
 /// 3. Resolves the task repo from config and validates it exists on disk.
 /// 4. Atomically claims the task using Phase 2 fenced claim semantics.
 /// 5. Prepares (or reuses) a git worktree under `<worktree_root>/<repo>/`.
-/// 6. Renders the `prime` (or `prime --verify`) brief with `QUARTERMASTER_TASK=<id>`.
-/// 7. Opens/reuses a Herdr workspace + pane with `QUARTERMASTER_TASK=<id>` in
+/// 6. For `agy` workers, seeds the worktree's exact absolute path into
+///    `trustedWorkspaces` in `~/.gemini/antigravity-cli/settings.json` before
+///    opening the pane or starting the agent.
+/// 7. Renders the `prime` (or `prime --verify`) brief with `QUARTERMASTER_TASK=<id>`.
+/// 8. Opens/reuses a Herdr workspace + pane with `QUARTERMASTER_TASK=<id>` in
 ///    its environment, starts the agent, waits for pane interactive readiness
 ///    with bounded backoff/timeout across transient `agent_not_ready`, and
 ///    delivers the brief via `agent.prompt`.
-/// 8. Records `task.dispatched` + a `DISPATCH:` note in the store.
+/// 9. Records `task.dispatched` + a `DISPATCH:` note in the store.
 ///
 /// If launch fails before opening a pane, any newly acquired claim is rolled
 /// back with its exact fencing token. If readiness or prime delivery fails
@@ -182,19 +194,23 @@ pub async fn execute_dispatch(
     worktrees: &dyn WorktreePreparer,
     req: &DispatchRequest,
 ) -> Result<DispatchOutput, CliError> {
-    execute_dispatch_with_policy(
+    execute_dispatch_with_options(
         writer,
         cfg,
         worktree_root,
         herdr,
         worktrees,
         req,
-        ReadinessPolicy::from_env(),
+        DispatchOptions {
+            readiness: ReadinessPolicy::from_env(),
+            agy_settings_path: None,
+        },
     )
     .await
 }
 
 /// Variant of [`execute_dispatch`] accepting an explicit [`ReadinessPolicy`].
+#[cfg(test)]
 pub async fn execute_dispatch_with_policy(
     writer: &WriteStore,
     cfg: &QmConfig,
@@ -203,6 +219,31 @@ pub async fn execute_dispatch_with_policy(
     worktrees: &dyn WorktreePreparer,
     req: &DispatchRequest,
     readiness: ReadinessPolicy,
+) -> Result<DispatchOutput, CliError> {
+    execute_dispatch_with_options(
+        writer,
+        cfg,
+        worktree_root,
+        herdr,
+        worktrees,
+        req,
+        DispatchOptions {
+            readiness,
+            agy_settings_path: None,
+        },
+    )
+    .await
+}
+
+/// Variant of [`execute_dispatch`] accepting explicit [`DispatchOptions`].
+pub async fn execute_dispatch_with_options(
+    writer: &WriteStore,
+    cfg: &QmConfig,
+    worktree_root: &Path,
+    herdr: &dyn HerdrBackend,
+    worktrees: &dyn WorktreePreparer,
+    req: &DispatchRequest,
+    options: DispatchOptions,
 ) -> Result<DispatchOutput, CliError> {
     if req.notes_limit < 0 {
         return Err(
@@ -335,7 +376,8 @@ pub async fn execute_dispatch_with_policy(
             focus: req.focus,
             fencing: claim_res.fencing,
             notes_limit: req.notes_limit,
-            readiness,
+            readiness: options.readiness,
+            agy_settings_path: options.agy_settings_path.as_deref(),
         },
     )
     .await;
@@ -393,6 +435,7 @@ struct LaunchContext<'a> {
     fencing: i64,
     notes_limit: i64,
     readiness: ReadinessPolicy,
+    agy_settings_path: Option<&'a Path>,
 }
 
 async fn launch_claimed_task(
@@ -415,6 +458,12 @@ async fn launch_claimed_task(
         )
         .map_err(|e| LaunchError::BeforePane(e.into()))?;
     let worktree_path = wt.path.to_string_lossy().to_string();
+
+    // Seed `agy` folder trust for the exact worktree path before opening the
+    // pane or starting the agent. Non-`agy` kinds skip this without touching
+    // the `agy` settings file.
+    ensure_agy_trusted_workspace_for_agent(ctx.agent_kind, &wt.path, ctx.agy_settings_path)
+        .map_err(|e| LaunchError::BeforePane(e.into()))?;
 
     // Render the prime output AS the worker (with QUARTERMASTER_TASK=<id>) so
     // the delivered brief plainly surfaces the Phase 3 worker attestation fence.
@@ -691,6 +740,7 @@ mod tests {
         readiness_checks: usize,
         fail_prompt_not_ready_remaining: usize,
         fail_prompt_not_ready_forever: bool,
+        require_agy_trusted_in: Option<PathBuf>,
         next_ws: usize,
     }
 
@@ -793,6 +843,26 @@ mod tests {
                 } else {
                     let ws_id = req.pane_id.split(':').next().unwrap_or("w1").to_string();
                     let cwd = st.open_requests.last().map(|r| r.worktree_path.clone());
+                    if req.kind == "agy" {
+                        if let Some(settings_path) = st.require_agy_trusted_in.clone() {
+                            let expected = cwd.clone().unwrap_or_default();
+                            let raw = fs::read_to_string(&settings_path).unwrap_or_else(|e| {
+                                panic!(
+                                    "expected agy settings at {} before agent.start: {e}",
+                                    settings_path.display()
+                                )
+                            });
+                            let val: serde_json::Value =
+                                serde_json::from_str(&raw).expect("valid agy settings json");
+                            let trusted = val["trustedWorkspaces"]
+                                .as_array()
+                                .expect("trustedWorkspaces array");
+                            assert!(
+                                trusted.iter().any(|v| v.as_str() == Some(expected.as_str())),
+                                "worktree {expected} must be trusted before agent.start, found {trusted:?}"
+                            );
+                        }
+                    }
                     st.running.insert(
                         req.agent_name.clone(),
                         RunningAgent {
@@ -1772,5 +1842,302 @@ mod tests {
         assert!(rendered.contains("Needs you (1):"));
         assert!(rendered.contains("t-fail01"));
         assert!(rendered.contains("dispatch failed: prime was never delivered"));
+    }
+
+    #[tokio::test]
+    async fn dispatch_seeds_agy_folder_trust_idempotently_skips_non_agy_and_fails_on_corrupt_file()
+    {
+        let Some((store, writer, admin, _driver)) = setup_unit_store(
+            "dispatch_seeds_agy_folder_trust_idempotently_skips_non_agy_and_fails_on_corrupt_file",
+        )
+        .await
+        else {
+            return;
+        };
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "qm-dispatch-agy-trust-{}-{nanos}",
+            std::process::id()
+        ));
+        let fake_repo = tmp.join("demo");
+        let wt_root = tmp.join("worktrees");
+        fs::create_dir_all(&fake_repo).unwrap();
+        fs::create_dir_all(&wt_root).unwrap();
+
+        let mut cfg = QmConfig {
+            worker_agent: Some("claude".to_string()),
+            branch_prefix: Some("tj/".to_string()),
+            ..Default::default()
+        };
+        cfg.repos
+            .insert("demo".to_string(), fake_repo.to_string_lossy().to_string());
+
+        let fast_policy = ReadinessPolicy {
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(25),
+            timeout: Duration::from_secs(2),
+        };
+
+        let settings_path = tmp.join("agy-home/.gemini/antigravity-cli/settings.json");
+        let herdr = FakeHerdr::default();
+        herdr.state.lock().unwrap().require_agy_trusted_in = Some(settings_path.clone());
+        let worktrees = FakeWorktrees {
+            root: wt_root.clone(),
+            calls: Mutex::new(Vec::new()),
+        };
+
+        // 1. Non-agy dispatches (claude, codex, pi) write nothing and do not create settings file/dir.
+        for kind in ["claude", "codex", "pi"] {
+            let task = writer
+                .create_task(&CreateTaskInput {
+                    title: format!("Non-agy task {kind}"),
+                    repo: Some("demo".to_string()),
+                    actor: "tj".to_string(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let out = execute_dispatch_with_options(
+                &writer,
+                &cfg,
+                &wt_root,
+                &herdr,
+                &worktrees,
+                &DispatchRequest {
+                    task_id: task.id.clone(),
+                    agent_kind: Some(kind.to_string()),
+                    model: None,
+                    mode: DispatchMode::Work,
+                    focus: false,
+                    actor: None,
+                    ttl_seconds: None,
+                    notes_limit: 20,
+                },
+                DispatchOptions {
+                    readiness: fast_policy,
+                    agy_settings_path: Some(settings_path.clone()),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(out.agent_kind, kind);
+            assert!(
+                !settings_path.exists() && !settings_path.parent().unwrap().exists(),
+                "non-agy kind {kind} must not touch agy settings path"
+            );
+        }
+
+        // 2. First-seed for `agy` creates missing settings file with exact absolute worktree path
+        //    BEFORE `agent.start` runs (asserted inside FakeHerdr::start_agent).
+        let agy_task_1 = writer
+            .create_task(&CreateTaskInput {
+                title: "First agy seed".to_string(),
+                repo: Some("demo".to_string()),
+                actor: "tj".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let out_1 = execute_dispatch_with_options(
+            &writer,
+            &cfg,
+            &wt_root,
+            &herdr,
+            &worktrees,
+            &DispatchRequest {
+                task_id: agy_task_1.id.clone(),
+                agent_kind: Some("agy".to_string()),
+                model: None,
+                mode: DispatchMode::Work,
+                focus: false,
+                actor: None,
+                ttl_seconds: None,
+                notes_limit: 20,
+            },
+            DispatchOptions {
+                readiness: fast_policy,
+                agy_settings_path: Some(settings_path.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_1.agent_kind, "agy");
+        assert!(!out_1.worktree_reused);
+        let parsed_1: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(
+            parsed_1["trustedWorkspaces"],
+            serde_json::json!([out_1.worktree_path])
+        );
+
+        // 3. Existing settings with unrelated content & pre-existing trustedWorkspaces entries:
+        //    adds only the new worktree entry preserving everything else byte-for-byte,
+        //    and re-dispatching the same task/worktree adds no duplicate.
+        let seeded_settings = concat!(
+            "{\n",
+            "  \"zSetting\": \"keep-order\",\n",
+            "  \"aCompact\": [1, 2, 3],\n",
+            "  \"trustedWorkspaces\": [\n",
+            "    \"/home/tj/Work\",\n",
+            "    \"/data/worktrees/other/existing\"\n",
+            "  ],\n",
+            "  \"statusLine\": { \"enabled\": true }\n",
+            "}"
+        );
+        fs::write(&settings_path, seeded_settings).unwrap();
+
+        let agy_task_2 = writer
+            .create_task(&CreateTaskInput {
+                title: "Preserve and reuse worktree".to_string(),
+                repo: Some("demo".to_string()),
+                actor: "tj".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let out_2a = execute_dispatch_with_options(
+            &writer,
+            &cfg,
+            &wt_root,
+            &herdr,
+            &worktrees,
+            &DispatchRequest {
+                task_id: agy_task_2.id.clone(),
+                agent_kind: Some("agy".to_string()),
+                model: None,
+                mode: DispatchMode::Work,
+                focus: false,
+                actor: None,
+                ttl_seconds: None,
+                notes_limit: 20,
+            },
+            DispatchOptions {
+                readiness: fast_policy,
+                agy_settings_path: Some(settings_path.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!out_2a.worktree_reused);
+
+        let after_2a = fs::read_to_string(&settings_path).unwrap();
+        let expected_2a = seeded_settings.replacen(
+            "    \"/data/worktrees/other/existing\"\n",
+            &format!(
+                "    \"/data/worktrees/other/existing\",\n    \"{}\"\n",
+                out_2a.worktree_path
+            ),
+            1,
+        );
+        assert_eq!(
+            after_2a, expected_2a,
+            "pre-existing trustedWorkspaces entries and unrelated settings must be preserved byte-for-byte"
+        );
+
+        // Simulate worker pane stopping so re-dispatch reuses the same worktree.
+        herdr.state.lock().unwrap().running.clear();
+        let mtime_before_reuse = fs::metadata(&settings_path).unwrap().modified().unwrap();
+        let out_2b = execute_dispatch_with_options(
+            &writer,
+            &cfg,
+            &wt_root,
+            &herdr,
+            &worktrees,
+            &DispatchRequest {
+                task_id: agy_task_2.id.clone(),
+                agent_kind: Some("agy".to_string()),
+                model: None,
+                mode: DispatchMode::Work,
+                focus: false,
+                actor: None,
+                ttl_seconds: None,
+                notes_limit: 20,
+            },
+            DispatchOptions {
+                readiness: fast_policy,
+                agy_settings_path: Some(settings_path.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(out_2b.worktree_reused);
+        assert_eq!(out_2b.worktree_path, out_2a.worktree_path);
+        assert_eq!(fs::read_to_string(&settings_path).unwrap(), after_2a);
+        assert_eq!(
+            fs::metadata(&settings_path).unwrap().modified().unwrap(),
+            mtime_before_reuse,
+            "idempotent re-dispatch must not rewrite settings file"
+        );
+
+        // 4. Unparseable existing settings file fails dispatch clearly, names the file and problem,
+        //    rolls back the newly acquired claim, opens no pane, and leaves the file unmodified.
+        let corrupt = "{ \"trustedWorkspaces\": [ broken";
+        fs::write(&settings_path, corrupt).unwrap();
+        let opens_before_err = herdr.state.lock().unwrap().open_requests.len();
+
+        let agy_task_3 = writer
+            .create_task(&CreateTaskInput {
+                title: "Corrupt settings error path".to_string(),
+                repo: Some("demo".to_string()),
+                actor: "tj".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let err = execute_dispatch_with_options(
+            &writer,
+            &cfg,
+            &wt_root,
+            &herdr,
+            &worktrees,
+            &DispatchRequest {
+                task_id: agy_task_3.id.clone(),
+                agent_kind: Some("agy".to_string()),
+                model: None,
+                mode: DispatchMode::Work,
+                focus: false,
+                actor: None,
+                ttl_seconds: None,
+                notes_limit: 20,
+            },
+            DispatchOptions {
+                readiness: fast_policy,
+                agy_settings_path: Some(settings_path.clone()),
+            },
+        )
+        .await
+        .expect_err("corrupt settings file must fail agy dispatch");
+
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains(&settings_path.display().to_string()),
+            "error must name settings file path, got: {err_msg}"
+        );
+        assert!(
+            err_msg.contains("invalid JSON"),
+            "error must describe JSON parse failure, got: {err_msg}"
+        );
+        assert_eq!(
+            fs::read_to_string(&settings_path).unwrap(),
+            corrupt,
+            "unparseable settings file must remain unmodified"
+        );
+        assert_eq!(
+            herdr.state.lock().unwrap().open_requests.len(),
+            opens_before_err,
+            "must not open a Herdr pane when trust seeding fails"
+        );
+        let detail_3 = store.task_detail(&agy_task_3.id, 10).await.unwrap();
+        assert_eq!(detail_3.status, "open");
+        assert!(detail_3.claim.claimed_by.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = admin
+            .execute("SELECT pg_advisory_unlock($1)", &[&DISPATCH_UNIT_LOCK_KEY])
+            .await;
     }
 }
