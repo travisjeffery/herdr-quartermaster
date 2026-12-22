@@ -35,7 +35,7 @@ before code is written. No implementation has been dispatched.
   | board (terminal UI) | ~8,200 | group (b)/(c) |
   | accept + verify (close verification chain) | ~7,400 | core — `accept.go` alone is 4,126 |
   | review loop | ~4,400 | core |
-  | mcp (MCP server) | ~4,900 | group (b) |
+  | mcp (MCP server) | ~4,900 | group (c) — decided drop 2026-12-21 |
   | quota + router | ~3,700 | group (b) |
   | ticker | ~2,500 | TJ has already replaced its job with systemd timers in principle |
   | schedules | ~1,600 | core |
@@ -151,9 +151,11 @@ core reads, not a driver layer).
   Checked 2026-12-21: it is registered in **no** live harness config
   (Claude, Codex and pi configs register other MCP servers, not this
   one), nothing in the Go code launches it, and its own doc calls it
-  opt-in. Every tool duplicates a CLI verb. Recommend: **drop**;
-  revive a thin version only if pane workers chafe at shelling out.
-  TJ to confirm.
+  opt-in. Every tool duplicates a CLI verb. **Decided by TJ
+  2026-12-21: drop** — moved to group (c). It was never in the core
+  estimate (group (b) was excluded from the total), so the total
+  does not change. Revive a thin version only if pane workers chafe
+  at shelling out.
 - **Memory retrieval (~1,400 + proposals flow).** QM's own lesson
   store: 1,664 key-to-lesson rows in `qm_core.memories`, written by
   workers (`memory set`), by operators, and proposed by the
@@ -171,6 +173,18 @@ core reads, not a driver layer).
   every row, and the table can ride along in the store untouched);
   the ranking code is small and can be ported later if Herdr-era
   workers actually miss it. TJ to confirm.
+  Token cost, measured 2026-12-21 against the live store: a lesson
+  is a median 478 chars (~120 tokens, key + body; p90 746); the
+  whole 1,664-lesson pool is ~850k chars (~212k tokens). A prime
+  today offers at most 5, with at most 2 bodies under a 1,200-char
+  cap — ~250 tokens typical, ~425 worst case, plus ~120 tokens per
+  lesson a worker actually fetches (31 offered lessons fetched
+  across 29 tasks in 14 days). Even auto-injecting the top 5 in
+  full would run ~600 tokens a task — ~0.2% of the ~320k median
+  orientation cost. Cost is not the argument either way; the
+  December failure mode was the ~22% fetch rate, not the price.
+  Ranking is deterministic term/IDF scoring in code — no embeddings,
+  no model call.
 - **Autoresearch / council / rollout chains.** Niche, tied to
   specific past workflows. Recommend: drop; revive individually if
   missed.
@@ -360,9 +374,11 @@ not eat the saving.
 The 2026-12-21 decisions removed ~75,000 lines of group (b)
 (pi-rpc ~20,300, desk web UI + tap ~49,000, ticker ~2,500, quota
 routing) from the question entirely: they are (c), not backlog.
-What remains in (b) - MCP and memory retrieval (both with
-recommendations recorded above, awaiting TJ's confirmation) and
-autoresearch/council/rollout - is ~7,000 lines and explicitly
+MCP (~4,900) left (b) on 2026-12-21 by TJ's decision, joining
+the (c) list below; it was never in the total, so the total is
+unchanged. What remains in (b) - memory retrieval (recommendation
+recorded above, awaiting TJ's confirmation) and
+autoresearch/council/rollout - is ~2,100 lines and explicitly
 not in the total. Full parity with the Go system would still be
 100+ agent-days and is not recommended — parity is how the
 rewrite inherits the overhead it exists to remove.
@@ -408,7 +424,9 @@ wrote it.
 
 **Decided 2026-12-21:** pi-rpc - drop. Ticker - drop (timers + a
 possible reap pass instead). Desk web UI + tap - drop. Quota
-routing - drop (readings stay). Sibling messaging - keep, in the
+routing - drop (readings stay). MCP server - drop (decided
+2026-12-21; never registered in a live harness config, and it was
+not in the estimate, so the total is unchanged). Sibling messaging - keep, in the
 store-and-forward form above. **Command compatibility - no weight
 at all** (TJ, 2026-12-21: "do as you would without burden" - the
 CLI is designed fresh, there is no keep-list, and the old CLI's
@@ -425,10 +443,10 @@ keep** (in scope, sized ~5 agent-days; see the estimate).
    listed as questions, not drops, only because they had real uses;
    everything else in (c) is a drop by the logic of the switch
    itself.
-2. **The remaining (b) items**: MCP (recommend drop) and memory
-   retrieval (recommend defer; export the data, port later only if
-   missed) - recommendations recorded in group (b) above, awaiting
-   TJ's confirmation.
+2. **The remaining (b) item**: memory retrieval (recommend
+   defer; export the data, port later only if missed) -
+   recommendation and the measured token costs recorded in group
+   (b) above, awaiting TJ's confirmation.
 
 ## Left over from the abandoned timer pass (TJ's call)
 
