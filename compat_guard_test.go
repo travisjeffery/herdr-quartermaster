@@ -59,6 +59,7 @@ var compatGuardFiles = []string{
 	"internal/store/postgres/migrations/",                  // immutable history: 0001 to 0014 say what they created, 0015 renames it
 	"internal/store/postgres/task_names_migration_test.go", // seeds a store at 14 to prove 0015
 	"testdata/protocol/",                                   // persisted state fixtures
+	"crates/qm-compat/",                                    // the Rust compatibility surface: the bead-to-task key mapping is its data, as in internal/compatjson
 	"docs/images/",                                         // screenshots, redrawn by scripts/demo/screenshots.sh
 }
 
@@ -85,6 +86,7 @@ var compatGuardAllowed = []*regexp.Regexp{
 	regexp.MustCompile(`\\n(?:beads_dir|allowed_beads)\b`), // the same config keys after an escaped newline
 	// Plan ops and the event reason.
 	regexp.MustCompile(`\bbead\.(?:close|hold|resume)\b|\bbead-closed\b`),
+	regexp.MustCompile(`\bplan_step_op_bead_(?:close|hold|resume)\b`), // the same plan ops as fixture case names in the digest generator test
 	// State-directory, legacy database and fixture file names.
 	regexp.MustCompile(`(?:^|[^\w)\]])\.beads\b|\bbeads-cache\b|\bbeads-key\b|\bqm-beads\b|\bbeads?\.(?:json|jsonl|db|role)\b`),
 	// The capitalized old word itself, in the table that maps a key to its
