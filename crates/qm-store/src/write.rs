@@ -2217,7 +2217,7 @@ mod tests {
     }
 
     #[test]
-    fn lease_request_digest_uses_pre_b2_bead_key_canonical_json() {
+    fn lease_request_digest_uses_pre_b2_legacy_key_canonical_json() {
         // Matches Go's qmpRequestDigest(leaseAcquireRequest{V:1, Resource:"ci:release", Task:"task-a", TTLSeconds:1800})
         let d1 = lease_acquire_request_digest("ci:release", "task-a", 1800, "").unwrap();
         let want = qm_compat::sha256_hex(
@@ -2234,7 +2234,7 @@ mod tests {
     }
 
     #[test]
-    fn lease_holder_deserializes_legacy_bead_and_new_task_keys() {
+    fn lease_holder_deserializes_legacy_and_new_task_keys() {
         let legacy: ResourceLease = serde_json::from_str(
             r#"{"v":1,"id":"lse-b953cff02aa0","resource":"ci:r1a-scratch","holder":{"bead":"backend-pplrz.50.1"},"fencing":1,"state":"released","acquired_at":"2026-12-05T09:29:27Z","expires_at":"2026-12-05T09:34:27Z","by":{"kind":"worker","bead":"backend-pplrz.50.1","attestation":{"level":"agent","via":"cli","relayed":false}}}"#,
         )
