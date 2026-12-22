@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use crate::close::{PendingAttestation, TaskEvaluationEntry};
 use crate::error::DomainError;
+use crate::prime::{ActiveDispatch, DispatchRecord};
 
 /// Current Rust-owned schema version (`qm.schema_migrations`).
 pub const CURRENT_SCHEMA_VERSION: i32 = 1;
@@ -257,6 +258,8 @@ pub struct TaskDetail {
     pub latest_evaluation: Option<TaskEvaluationEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_attestation: Option<PendingAttestation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_dispatch: Option<DispatchRecord>,
     pub created_at: String,
     pub updated_at: String,
     pub labels: Vec<String>,
@@ -413,6 +416,8 @@ pub struct CatchupData {
     pub needs_you: Vec<NeedsYouTask>,
     pub other_open_decisions_count: usize,
     pub other_open_decisions: Vec<OpenDecision>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_dispatches: Vec<ActiveDispatch>,
     pub recently_closed: Vec<TaskSummary>,
 }
 

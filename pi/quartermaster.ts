@@ -35,7 +35,7 @@
 //      the control socket is recorded as "quartermaster".
 //   4. Reports any extension dialog to herdr as blocked, so the ticker shows
 //      the thread as waiting on the user.
-//   5. After a compaction, puts `quartermaster task prime` back in context
+//   5. After a compaction, puts `quartermaster prime` back in context
 //      for a task worker or coordinator (a task or an actor in the
 //      environment, under either spelling), as a PreCompact hook does;
 //      never for the desk session
@@ -794,7 +794,7 @@ export default function (pi) {
     // claiming tasks and searching memories on every prompt.
     if (quartermasterLayer() === "desk") return;
     if (shouldSkipTaskPrimeOnCompact(process.env)) return;
-    const r = spawnSync(quartermasterBinary(), ["task", "prime"], { encoding: "utf8", timeout: 30000 });
+    const r = spawnSync(quartermasterBinary(), ["prime"], { encoding: "utf8", timeout: 30000 });
     if (r.status !== 0 || !r.stdout) return;
     // Stored for the next turn; it doesn't start one.
     pi.sendMessage({ customType: "quartermaster.task-prime", content: r.stdout, display: false });

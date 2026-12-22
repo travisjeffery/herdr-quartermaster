@@ -323,7 +323,7 @@ test("bash guard blocks manifest tampering and blocks gh pr create / git push un
   }
 });
 
-test("session_compact skips task prime for QUARTERMASTER_ROLE=autoresearch and the desk session, and uses quartermaster task prime for other roles", async () => {
+test("session_compact skips prime for QUARTERMASTER_ROLE=autoresearch and the desk session, and uses quartermaster prime for other roles", async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "qm-ar-compact-"));
   const binDir = path.join(root, "bin");
   mkdirSync(binDir, { recursive: true });
@@ -372,7 +372,7 @@ test("session_compact skips task prime for QUARTERMASTER_ROLE=autoresearch and t
       },
     );
 
-    // Non-autoresearch role injects quartermaster task prime even without BEADS_ACTOR.
+    // Non-autoresearch role injects quartermaster prime even without BEADS_ACTOR.
     await withEnv(
       {
         PATH: `${binDir}:${origPath}`,
@@ -414,7 +414,7 @@ test("session_compact skips task prime for QUARTERMASTER_ROLE=autoresearch and t
 
     // Legacy bd must never be invoked by session_compact.
     assert.equal(existsSync(bdLog), false, "session_compact must not invoke legacy bd");
-    assert.equal(readFileSync(qmLog, "utf8").trim(), "task prime\ntask prime");
+    assert.equal(readFileSync(qmLog, "utf8").trim(), "prime\nprime");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

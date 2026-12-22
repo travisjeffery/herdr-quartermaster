@@ -11,16 +11,18 @@ pub mod envelope;
 pub mod error;
 pub mod ids;
 pub mod models;
+pub mod prime;
 pub mod time;
 
 pub use close::{
-    criteria_digest, enumerate_criteria, evaluate_criteria, evaluation_context_digest,
-    extract_evidence_pointers, format_attested_note, format_failed_note, format_unverifiable_note,
-    format_verified_note, format_weak_note, parse_attestation_json, parse_evaluation_json,
-    validate_attest_caller_context, validate_attestation, validate_weak_criteria, AttestCloseInput,
-    AttestationInput, AttestedCriterion, AttestedCriterionInput, BlockedCriterion, CloseOutcome,
-    CloseResult, CriteriaSet, CriterionEvaluation, CriterionStatus, EvaluateCloseInput,
-    EvaluationInput, EvaluationOutcome, EvaluationRecord, EvidencePointers, FailedCriterion,
+    build_evaluation_skeleton, criteria_digest, enumerate_criteria, evaluate_criteria,
+    evaluation_context_digest, extract_evidence_pointers, format_attested_note, format_failed_note,
+    format_unverifiable_note, format_verified_note, format_weak_note, parse_attestation_json,
+    parse_evaluation_json, validate_attest_caller_context, validate_attestation,
+    validate_weak_criteria, AttestCloseInput, AttestationInput, AttestedCriterion,
+    AttestedCriterionInput, BlockedCriterion, CloseOutcome, CloseResult, CriteriaSet,
+    CriterionEvaluation, CriterionSkeleton, CriterionStatus, EvaluateCloseInput, EvaluationInput,
+    EvaluationOutcome, EvaluationRecord, EvaluationSkeleton, EvidencePointers, FailedCriterion,
     OperatorCloseInput, PassedCriterion, PendingAttestation, TaskEvaluationEntry,
     TaskVerificationState, ValidatedEvaluation, WeakCriteriaCloseInput, WeakCriteriaInput,
     DERIVED_GOAL_CRITERION, EVENT_TASK_CLOSED, EVENT_VERIFY_FAILED, EVENT_VERIFY_UNVERIFIABLE,
@@ -28,7 +30,12 @@ pub use close::{
     VERDICT_KIND_ATTESTED, VERDICT_KIND_LEGACY_IMPORT, VERDICT_KIND_OPERATOR,
     VERDICT_KIND_VERIFIED, VERIFY_NOTE_PREFIX,
 };
-pub use config::{ConfigCheck, ProfileEntry, ProfileGroup, QmConfig, StoreSection};
+pub use config::{
+    agent_name_for_task, branch_for_task, is_branch_for_task, sanitize_slug,
+    sanitize_worktree_branch, set_model_arg, short_title, validate_agent_kind, AgentSection,
+    ConfigCheck, ProfileEntry, ProfileGroup, QmConfig, StoreSection, WorktreesSection,
+    DEFAULT_BASE_BRANCH, DEFAULT_WORKER_AGENT,
+};
 pub use envelope::{canonical_sha256, sha256_hex, VersionedEnvelope, ENVELOPE_VERSION};
 pub use error::DomainError;
 pub use ids::{
@@ -50,6 +57,12 @@ pub use models::{
     LEASE_STATE_HELD, LEASE_STATE_RELEASED, LEASE_TTL_DEFAULT_SECS, LEASE_TTL_MAX_SECS,
     LEASE_TTL_MIN_SECS, TASK_KIND_COUNCIL_HELPER, TASK_KIND_DEFAULT, TASK_KIND_REVIEW_HELPER,
     VALID_DEP_TYPES, VALID_TASK_KINDS, VALID_TASK_STATUSES,
+};
+pub use prime::{
+    format_dispatch_note, sort_prime_dependencies, ActiveDispatch, DispatchMode, DispatchRecord,
+    PrimeData, PrimeDependency, RecordDispatchInput, TaskRelationSummary, VerifyPrimeData,
+    WorkerIdentity, DEFAULT_PRIME_CHILDREN_LIMIT, DEFAULT_PRIME_NOTES_LIMIT, DISPATCH_NOTE_PREFIX,
+    EVENT_TASK_DISPATCHED,
 };
 pub use time::{
     format_system_time_rfc3339, parse_duration_seconds, parse_rfc3339_utc,

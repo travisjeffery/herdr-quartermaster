@@ -99,6 +99,48 @@ pub struct EvaluationInput {
     pub weak: Option<WeakCriteriaInput>,
 }
 
+/// Blank per-criterion entry emitted by `prime --verify` for a verifying
+/// session to fill in and pass directly to `close --eval`.
+///
+/// Field names match [`CriterionEvaluation`] 1:1 so filling `status`
+/// (`"passed"`, `"failed"`, or `"blocked"`) plus `evidence`/`source` (or
+/// `blocked_by`) yields a valid [`EvaluationInput`] JSON payload.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CriterionSkeleton {
+    pub criterion: String,
+    pub status: String,
+    pub evidence: String,
+    pub source: String,
+    pub blocked_by: String,
+}
+
+/// Machine-readable evaluation skeleton emitted by `prime --verify`.
+///
+/// Contains every enumerated criterion from [`enumerate_criteria`] exactly once,
+/// with blank `status`, `evidence`, `source`, and `blocked_by` fields for the
+/// verifier to populate before submitting to `close --eval`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EvaluationSkeleton {
+    pub criteria: Vec<CriterionSkeleton>,
+}
+
+/// Builds the 1:1 evaluation skeleton for a task's enumerated criteria set.
+pub fn build_evaluation_skeleton(criteria: &CriteriaSet) -> EvaluationSkeleton {
+    EvaluationSkeleton {
+        criteria: criteria
+            .criteria
+            .iter()
+            .map(|c| CriterionSkeleton {
+                criterion: c.clone(),
+                status: String::new(),
+                evidence: String::new(),
+                source: String::new(),
+                blocked_by: String::new(),
+            })
+            .collect(),
+    }
+}
+
 /// One criterion that passed on observed evidence.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PassedCriterion {
@@ -1347,5 +1389,36 @@ mod tests {
         assert!(validate_attest_caller_context("t-111111", Some("  ")).is_ok());
         assert!(validate_attest_caller_context("t-111111", Some("t-111111")).is_err());
         assert!(validate_attest_caller_context("t-111111", Some("t-222222")).is_err());
+    }
+
+    #[test]
+    fn evaluation_skeleton_round_trips_into_close_eval() {
+        let set = enumerate_criteria("- Tests pass\n- Binary builds\n- Tests pass\n");
+        let mut skeleton = build_evaluation_skeleton(&set);
+        assert_eq!(skeleton.criteria.len(), 2);
+        assert_eq!(skeleton.criteria[0].criterion, "Tests pass");
+        assert_eq!(skeleton.criteria[1].criterion, "Binary builds");
+        for item in &skeleton.criteria {
+            assert!(item.status.is_empty());
+            assert!(item.evidence.is_empty());
+            assert!(item.source.is_empty());
+            assert!(item.blocked_by.is_empty());
+        }
+
+        // Unfilled skeleton must fail closed in parse_evaluation_json.
+        let unfilled_json = serde_json::to_string(&skeleton).unwrap();
+        assert!(parse_evaluation_json(&unfilled_json).is_err());
+
+        // Filling status/evidence/source maps 1:1 onto EvaluationInput.
+        for item in &mut skeleton.criteria {
+            item.status = "passed".to_string();
+            item.evidence = "verified ok".to_string();
+            item.source = "cargo test".to_string();
+        }
+        let filled_json = serde_json::to_string(&skeleton).unwrap();
+        let parsed = parse_evaluation_json(&filled_json).unwrap();
+        let validated = evaluate_criteria(&set, &parsed).unwrap();
+        assert_eq!(validated.outcome, EvaluationOutcome::Passed);
+        assert_eq!(validated.passed.len(), 2);
     }
 }
