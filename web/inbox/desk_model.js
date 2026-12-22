@@ -308,6 +308,10 @@
     }
     const queue = buildQueue(snap, later, done);
     const queued = new Set(queue.map((a) => text(a.task)));
+    const alerts = list(snap?.degraded_sources)
+      .filter((d) => d && typeof d === 'object' && matches(q, d.source, d.state, d.last_error))
+      .map((d) => ({ type: 'health', key: `health:${text(d.source)}`, source: text(d.source), degraded: d, group: 'alerts' }));
+    if (alerts.length) section('alerts', 'System alerts', alerts, 'degraded or stale sources');
     const decisions = queue
       .filter((a) => matches(q, a.task, a.title, a.kind, a.question))
       .map((a) => ({ type: 'decision', key: `d:${actionID(a)}`, task: text(a.task), action: a, later: later.has(actionID(a)) }));
@@ -373,6 +377,7 @@
       unread: f.unread,
       parked: Number(snap?.catchup?.parked_count) || 0,
       breakers: list(snap?.breakers).length,
+      alerts: list(snap?.degraded_sources).length,
     };
   };
 

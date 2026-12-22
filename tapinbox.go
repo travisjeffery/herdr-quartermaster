@@ -445,28 +445,29 @@ type inboxSnapshot struct {
 	// (plans, desk events, a blocked worker's prompt), so what is missing
 	// from the snapshot is not known to be gone. The ticker's decision
 	// reconcile withdraws nothing from such a snapshot.
-	decisionsPartial bool                   `json:"-"`
-	Version          int                    `json:"version"`
-	GeneratedAt      time.Time              `json:"generated_at"`
-	Viewer           inboxViewer            `json:"viewer"`
-	Counts           inboxCounts            `json:"counts"`
-	Warnings         []string               `json:"warnings,omitempty"`
-	Prompts          []inboxPrompt          `json:"prompts"`
-	Questions        []inboxQuestion        `json:"questions"`
-	ParkedQuestions  []inboxQuestion        `json:"parked_questions,omitempty"`
-	Plans            []inboxPlan            `json:"plans"`
-	ReadyToMerge     []inboxReadyPR         `json:"ready_to_merge"`
-	Delegations      []inboxDelegation      `json:"delegations,omitempty"`
-	HandoffResults   []inboxHandoffResult   `json:"handoff_results,omitempty"`
-	InProgress       []inboxInProgressItem  `json:"in_progress,omitempty"`
-	StaleTriage      []inboxStaleTriageItem `json:"stale_triage,omitempty"`
-	Fleet            []inboxFleetThread     `json:"fleet,omitempty"`
-	FleetCounts      inboxFleetCounts       `json:"fleet_counts,omitempty"`
-	Desk             *inboxDeskSummary      `json:"desk,omitempty"`
-	Profiles         []contextProfile       `json:"profiles,omitempty"`
-	Breakers         []string               `json:"breakers,omitempty"`
-	TaskIndex        *inboxTaskLinkIndex    `json:"task_index,omitempty"`
-	Catchup          *Catchup               `json:"catchup,omitempty"`
+	decisionsPartial bool                    `json:"-"`
+	Version          int                     `json:"version"`
+	GeneratedAt      time.Time               `json:"generated_at"`
+	Viewer           inboxViewer             `json:"viewer"`
+	Counts           inboxCounts             `json:"counts"`
+	Warnings         []string                `json:"warnings,omitempty"`
+	Prompts          []inboxPrompt           `json:"prompts"`
+	Questions        []inboxQuestion         `json:"questions"`
+	ParkedQuestions  []inboxQuestion         `json:"parked_questions,omitempty"`
+	Plans            []inboxPlan             `json:"plans"`
+	ReadyToMerge     []inboxReadyPR          `json:"ready_to_merge"`
+	Delegations      []inboxDelegation       `json:"delegations,omitempty"`
+	HandoffResults   []inboxHandoffResult    `json:"handoff_results,omitempty"`
+	InProgress       []inboxInProgressItem   `json:"in_progress,omitempty"`
+	StaleTriage      []inboxStaleTriageItem  `json:"stale_triage,omitempty"`
+	Fleet            []inboxFleetThread      `json:"fleet,omitempty"`
+	FleetCounts      inboxFleetCounts        `json:"fleet_counts,omitempty"`
+	Desk             *inboxDeskSummary       `json:"desk,omitempty"`
+	Profiles         []contextProfile        `json:"profiles,omitempty"`
+	Breakers         []string                `json:"breakers,omitempty"`
+	DegradedSources  []contextDegradedSource `json:"degraded_sources,omitempty"`
+	TaskIndex        *inboxTaskLinkIndex     `json:"task_index,omitempty"`
+	Catchup          *Catchup                `json:"catchup,omitempty"`
 
 	ParkedSummary string       `json:"-"`
 	CSPNonce      string       `json:"-"`
@@ -1238,6 +1239,16 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 	progress := computeChildProgressForParents(live, staleSource, closedTasks)
 	profiles, _ := buildContextProfiles(s.fullCfg, nil, true)
 	snap.Profiles, snap.Breakers = profiles.Profiles, profiles.Breakers
+	if degraded := degradedSourcesForContext(s.fullCfg, st, now); len(degraded) > 0 {
+		snap.DegradedSources = degraded
+		for _, d := range degraded {
+			msg := fmt.Sprintf("%s %s", d.Source, d.State)
+			if d.LastError != "" {
+				msg += ": " + d.LastError
+			}
+			snap.Warnings = append(snap.Warnings, msg)
+		}
+	}
 
 	runtimeFn := inspectWorkerRuntime
 	if s.inbox != nil && s.inbox.workerRuntime != nil {

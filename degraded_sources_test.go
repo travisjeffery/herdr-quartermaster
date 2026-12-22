@@ -1044,3 +1044,31 @@ func TestWatchDegradationClearsOnRetireWithLocalWatchAndAfterStoreError(t *testi
 		}
 	})
 }
+
+func TestPartialProviderQuotaStalenessSurfacesInDegradedSources(t *testing.T) {
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	now := time.Date(2026, 12, 22, 1, 0, 0, 0, time.UTC)
+	if err := recordSourceOK(SourceQuota, now.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	freshPct := 85.0
+	snap := quotaSnapshot{
+		GeneratedAt: now.Add(-time.Minute),
+		Antigravity: &quotaSnapshotProvider{HeadroomPct: &freshPct, Fresh: true, At: now.Add(-time.Minute)},
+		Claude:      &quotaSnapshotProvider{Fresh: false, At: now.Add(-(quotaMaxAge + time.Hour))},
+	}
+	b, err := json.MarshalIndent(snap, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAtomic(piQuotaSnapshotPath(), b); err != nil {
+		t.Fatal(err)
+	}
+	degraded := degradedSourcesForContext(defaultConfig(), TickerState{}, now)
+	if len(degraded) != 1 || degraded[0].Source != SourceQuota || degraded[0].State != SourceStateStale {
+		t.Fatalf("expected partial-provider stale quota in degradedSourcesForContext, got %+v", degraded)
+	}
+	if !strings.Contains(degraded[0].LastError, "claude") {
+		t.Fatalf("expected claude named in LastError, got %q", degraded[0].LastError)
+	}
+}

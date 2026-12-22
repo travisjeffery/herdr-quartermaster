@@ -1,16 +1,21 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"testing"
 	"time"
 )
 
@@ -316,12 +321,15 @@ func writeQuotaSnapshotCore(now time.Time) (probeErr error, writeErr error) {
 			return nil, err
 		}
 	}
-	if len(res.fresh) > 0 {
+	if len(res.fresh) > 0 && len(res.stale) == 0 {
 		okAt := res.newestFreshAt
 		if okAt.IsZero() || okAt.After(now) {
 			okAt = now
 		}
 		_ = recordSourceOK(SourceQuota, okAt)
+	} else if len(res.fresh) > 0 && len(res.stale) > 0 {
+		reason := fmt.Sprintf("quota readings stale (%s; older than %s)", strings.Join(res.stale, ", "), quotaMaxAge)
+		_ = recordSourceStale(SourceQuota, reason, res.newestStaleAt, now, false)
 	}
 	return nil, nil
 }
@@ -336,25 +344,35 @@ func antigravityQuota() *quotaReading {
 func antigravityQuotaChecked() (*quotaReading, error) {
 	home, _ := os.UserHomeDir()
 	path := filepath.Join(home, ".local", "state", "herdr", "plugins", "herdr-agent-quota", "agy-statusline.observation.json")
-	fi, err := os.Stat(path)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, nil
+	var fileReading *quotaReading
+	var fileErr error
+	if fi, err := os.Stat(path); err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			fileErr = fmt.Errorf("antigravity quota: %w", err)
 		}
-		return nil, fmt.Errorf("antigravity quota: %w", err)
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, nil
+	} else if data, err := os.ReadFile(path); err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			fileErr = fmt.Errorf("antigravity quota: %w", err)
 		}
-		return nil, fmt.Errorf("antigravity quota: %w", err)
+	} else if r := parseAgyStatusline(data, fi.ModTime()); r == nil {
+		fileErr = errors.New("antigravity quota: malformed observation JSON")
+	} else {
+		fileReading = r
 	}
-	r := parseAgyStatusline(data, fi.ModTime())
-	if r == nil {
-		return nil, errors.New("antigravity quota: malformed observation JSON")
+	omarchyReading, omarchyErr := omarchyUsageReading("agy")
+	best := newerQuotaReading(fileReading, omarchyReading)
+	if best == nil || time.Since(best.At) > quotaMaxAge {
+		if cli := probeAgyCLIQuota(time.Now()); cli != nil {
+			best = newerQuotaReading(best, cli)
+		}
 	}
-	return r, nil
+	if best != nil {
+		return best, nil
+	}
+	if fileErr != nil {
+		return nil, fileErr
+	}
+	return nil, omarchyErr
 }
 
 func parseAgyStatusline(data []byte, at time.Time) *quotaReading {
@@ -404,25 +422,29 @@ func claudeQuota() *quotaReading {
 func claudeQuotaChecked() (*quotaReading, error) {
 	home, _ := os.UserHomeDir()
 	path := filepath.Join(home, ".local", "state", "herdr", "plugins", "herdr-agent-quota", "claude-statusline.observation.json")
-	fi, err := os.Stat(path)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, nil
+	var fileReading *quotaReading
+	var fileErr error
+	if fi, err := os.Stat(path); err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			fileErr = fmt.Errorf("claude quota: %w", err)
 		}
-		return nil, fmt.Errorf("claude quota: %w", err)
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, nil
+	} else if data, err := os.ReadFile(path); err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			fileErr = fmt.Errorf("claude quota: %w", err)
 		}
-		return nil, fmt.Errorf("claude quota: %w", err)
+	} else if r := parseClaudeStatusline(data, fi.ModTime()); r == nil {
+		fileErr = errors.New("claude quota: malformed observation JSON")
+	} else {
+		fileReading = r
 	}
-	r := parseClaudeStatusline(data, fi.ModTime())
-	if r == nil {
-		return nil, errors.New("claude quota: malformed observation JSON")
+	omarchyReading, omarchyErr := omarchyUsageReading("claude")
+	if best := newerQuotaReading(fileReading, omarchyReading); best != nil {
+		return best, nil
 	}
-	return r, nil
+	if fileErr != nil {
+		return nil, fileErr
+	}
+	return nil, omarchyErr
 }
 
 func parseClaudeStatusline(data []byte, at time.Time) *quotaReading {
@@ -462,50 +484,42 @@ func codexQuotaChecked(now time.Time) (*quotaReading, error) {
 			latest, mod = f, fi.ModTime()
 		}
 	}
-	if latest == "" {
-		return nil, nil
-	}
-	data, err := os.ReadFile(latest)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, nil
+	var rolloutReading *quotaReading
+	var rolloutErr error
+	if latest != "" {
+		data, err := os.ReadFile(latest)
+		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				rolloutErr = fmt.Errorf("openai quota: %w", err)
+			}
+		} else if r := parseCodexRollout(data); r != nil {
+			if r.At.IsZero() && !mod.IsZero() {
+				r.At = mod
+			}
+			rolloutReading = r
 		}
-		return nil, fmt.Errorf("openai quota: %w", err)
 	}
-	r := parseCodexRollout(data)
-	if r == nil {
-		return nil, nil
+	omarchyReading, omarchyErr := omarchyUsageReading("codex")
+	best := newerQuotaReading(rolloutReading, omarchyReading)
+	if best == nil || now.Sub(best.At) > quotaMaxAge {
+		if cli := probeCodexCLIQuota(now); cli != nil {
+			best = newerQuotaReading(best, cli)
+		}
 	}
-	if r.At.IsZero() && !mod.IsZero() {
-		r.At = mod
+	if best != nil {
+		return best, nil
 	}
-	return r, nil
+	if rolloutErr != nil {
+		return nil, rolloutErr
+	}
+	return nil, omarchyErr
 }
 
-// codexQuota reads the rate limits Codex records with each turn in its latest
-// session rollout.
+// codexQuota reads the rate limits Codex records in Omarchy usage, session
+// rollout files, or the Codex CLI fallback.
 func codexQuota(now time.Time) *quotaReading {
-	dir := os.Getenv("CODEX_HOME")
-	if dir == "" {
-		home, _ := os.UserHomeDir()
-		dir = filepath.Join(home, ".codex")
-	}
-	files, _ := filepath.Glob(filepath.Join(dir, "sessions", "*", "*", "*", "rollout-*.jsonl"))
-	var latest string
-	var mod time.Time
-	for _, f := range files {
-		if fi, err := os.Stat(f); err == nil && fi.ModTime().After(mod) {
-			latest, mod = f, fi.ModTime()
-		}
-	}
-	if latest == "" || now.Sub(mod) > quotaMaxAge {
-		return nil
-	}
-	data, err := os.ReadFile(latest)
-	if err != nil {
-		return nil
-	}
-	return parseCodexRollout(data)
+	r, _ := codexQuotaChecked(now)
+	return r
 }
 
 func parseCodexRollout(data []byte) *quotaReading {
@@ -546,4 +560,279 @@ func parseCodexRollout(data []byte) *quotaReading {
 		return r
 	}
 	return nil
+}
+
+func newerQuotaReading(a, b *quotaReading) *quotaReading {
+	switch {
+	case a == nil:
+		return b
+	case b == nil:
+		return a
+	case b.At.After(a.At):
+		return b
+	default:
+		return a
+	}
+}
+
+func omarchyUsageReading(provider string) (*quotaReading, error) {
+	home, _ := os.UserHomeDir()
+	path := filepath.Join(home, ".local", "state", "omarchy", "agents", "usage", provider+".json")
+	fi, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("%s usage: %w", provider, err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("%s usage: %w", provider, err)
+	}
+	return parseOmarchyUsage(data, fi.ModTime()), nil
+}
+
+func parseOmarchyUsage(data []byte, fallbackAt time.Time) *quotaReading {
+	var doc struct {
+		LimitsFetchedAt int64 `json:"limitsFetchedAt"`
+		LimitsStale     bool  `json:"limitsStale"`
+		Limits          []struct {
+			Label    string   `json:"label"`
+			Title    string   `json:"title"`
+			Percent  *float64 `json:"percent"`
+			ResetsAt string   `json:"resetsAt"`
+		} `json:"limits"`
+	}
+	if json.Unmarshal(data, &doc) != nil || doc.LimitsStale || len(doc.Limits) == 0 {
+		return nil
+	}
+	at := fallbackAt
+	if doc.LimitsFetchedAt > 0 {
+		at = time.UnixMilli(doc.LimitsFetchedAt)
+	}
+	r := &quotaReading{At: at}
+	for _, lim := range doc.Limits {
+		if lim.Percent == nil || strings.TrimSpace(lim.ResetsAt) == "" {
+			continue
+		}
+		resetAt, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(lim.ResetsAt))
+		if err != nil {
+			continue
+		}
+		used := *lim.Percent * 100
+		kind, length := omarchyLimitKindAndLength(lim.Label, lim.Title)
+		if qw, ok := quotaWindowFrom(kind, length, &used, resetAt.Unix()); ok {
+			r.Windows = append(r.Windows, qw)
+		}
+	}
+	if len(r.Windows) == 0 {
+		return nil
+	}
+	return r
+}
+
+func omarchyLimitKindAndLength(label, title string) (string, time.Duration) {
+	s := strings.ToLower(strings.TrimSpace(label + " " + title))
+	switch {
+	case strings.Contains(s, "5-hour") || strings.Contains(s, "5h") || strings.Contains(s, "five_hour") || strings.Contains(s, "session"):
+		return "five_hour", 5 * time.Hour
+	case strings.Contains(s, "daily") || strings.Contains(s, "24h"):
+		return "daily", 24 * time.Hour
+	case strings.Contains(s, "weekly") || strings.Contains(s, "7-day") || strings.Contains(s, "7d"):
+		t := strings.ToLower(strings.TrimSpace(title))
+		if t != "" && t != "weekly" {
+			return "seven_day_" + strings.ReplaceAll(strings.TrimSuffix(t, " weekly"), " ", "_"), 7 * 24 * time.Hour
+		}
+		return "weekly", 7 * 24 * time.Hour
+	default:
+		return strings.TrimSpace(title), 0
+	}
+}
+
+const quotaCLIProbeTTL = 5 * time.Minute
+
+var (
+	quotaCLIProbeMu sync.Mutex
+	agyCLIProbeAt   time.Time
+	agyCLIProbeRes  *quotaReading
+	codexCLIProbeAt time.Time
+	codexCLIProbe   *quotaReading
+)
+
+func probeAgyCLIQuota(now time.Time) *quotaReading {
+	if testing.Testing() {
+		return nil
+	}
+	quotaCLIProbeMu.Lock()
+	if !agyCLIProbeAt.IsZero() && now.Sub(agyCLIProbeAt) < quotaCLIProbeTTL {
+		res := agyCLIProbeRes
+		quotaCLIProbeMu.Unlock()
+		return res
+	}
+	quotaCLIProbeMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "agy", "usage", "--json").Output()
+	var parsed *quotaReading
+	if err == nil {
+		parsed = parseAgyUsageJSON(out, now)
+	}
+	quotaCLIProbeMu.Lock()
+	agyCLIProbeAt = now
+	agyCLIProbeRes = parsed
+	quotaCLIProbeMu.Unlock()
+	return parsed
+}
+
+func parseAgyUsageJSON(data []byte, now time.Time) *quotaReading {
+	var doc struct {
+		Command struct {
+			Data struct {
+				Groups []struct {
+					Name    string `json:"name"`
+					Buckets []struct {
+						ID                string   `json:"id"`
+						Window            string   `json:"window"`
+						RemainingFraction *float64 `json:"remaining_fraction"`
+						ResetTime         string   `json:"reset_time"`
+					} `json:"buckets"`
+				} `json:"groups"`
+			} `json:"data"`
+		} `json:"command"`
+	}
+	if json.Unmarshal(data, &doc) != nil {
+		return nil
+	}
+	r := &quotaReading{At: now}
+	for _, g := range doc.Command.Data.Groups {
+		if len(doc.Command.Data.Groups) > 1 && !strings.Contains(strings.ToLower(g.Name), "gemini") {
+			continue
+		}
+		for _, b := range g.Buckets {
+			if b.RemainingFraction == nil || strings.TrimSpace(b.ResetTime) == "" {
+				continue
+			}
+			resetAt, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(b.ResetTime))
+			if err != nil {
+				continue
+			}
+			used := (1 - *b.RemainingFraction) * 100
+			kind := b.Window
+			if kind == "5h" {
+				kind = "five_hour"
+			}
+			if qw, ok := quotaWindowFrom(kind, quotaWindowLength(kind), &used, resetAt.Unix()); ok {
+				r.Windows = append(r.Windows, qw)
+			}
+		}
+	}
+	if len(r.Windows) == 0 {
+		return nil
+	}
+	return r
+}
+
+func probeCodexCLIQuota(now time.Time) *quotaReading {
+	if testing.Testing() {
+		return nil
+	}
+	quotaCLIProbeMu.Lock()
+	if !codexCLIProbeAt.IsZero() && now.Sub(codexCLIProbeAt) < quotaCLIProbeTTL {
+		res := codexCLIProbe
+		quotaCLIProbeMu.Unlock()
+		return res
+	}
+	quotaCLIProbeMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "codex", "app-server", "--stdio")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		quotaCLIProbeMu.Lock()
+		codexCLIProbeAt = now
+		codexCLIProbe = nil
+		quotaCLIProbeMu.Unlock()
+		return nil
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		quotaCLIProbeMu.Lock()
+		codexCLIProbeAt = now
+		codexCLIProbe = nil
+		quotaCLIProbeMu.Unlock()
+		return nil
+	}
+	if err := cmd.Start(); err != nil {
+		quotaCLIProbeMu.Lock()
+		codexCLIProbeAt = now
+		codexCLIProbe = nil
+		quotaCLIProbeMu.Unlock()
+		return nil
+	}
+	_, _ = stdin.Write([]byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"quartermaster","version":"1.0"}}}` + "\n" +
+		`{"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read","params":{}}` + "\n"))
+	var line []byte
+	sc := bufio.NewScanner(stdout)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for sc.Scan() {
+		b := sc.Bytes()
+		if bytes.Contains(b, []byte(`"id":2`)) {
+			line = append([]byte(nil), b...)
+			break
+		}
+	}
+	_ = stdin.Close()
+	if cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+	_ = cmd.Wait()
+
+	var parsed *quotaReading
+	if len(line) > 0 {
+		parsed = parseCodexRateLimitsRPC(line, now)
+	}
+	quotaCLIProbeMu.Lock()
+	codexCLIProbeAt = now
+	codexCLIProbe = parsed
+	quotaCLIProbeMu.Unlock()
+	return parsed
+}
+
+func parseCodexRateLimitsRPC(data []byte, now time.Time) *quotaReading {
+	type rpcWin struct {
+		UsedPercent        *float64 `json:"usedPercent"`
+		WindowDurationMins int64    `json:"windowDurationMins"`
+		ResetsAt           int64    `json:"resetsAt"`
+	}
+	var resp struct {
+		Result *struct {
+			RateLimits *struct {
+				Primary   *rpcWin `json:"primary"`
+				Secondary *rpcWin `json:"secondary"`
+			} `json:"rateLimits"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(data, &resp) != nil || resp.Result == nil || resp.Result.RateLimits == nil {
+		return nil
+	}
+	r := &quotaReading{At: now}
+	for i, w := range []*rpcWin{resp.Result.RateLimits.Primary, resp.Result.RateLimits.Secondary} {
+		if w == nil {
+			continue
+		}
+		length := time.Duration(w.WindowDurationMins) * time.Minute
+		kind := quotaWindowKind(length, []string{"primary", "secondary"}[i])
+		if qw, ok := quotaWindowFrom(kind, length, w.UsedPercent, w.ResetsAt); ok {
+			r.Windows = append(r.Windows, qw)
+		}
+	}
+	if len(r.Windows) == 0 {
+		return nil
+	}
+	return r
 }

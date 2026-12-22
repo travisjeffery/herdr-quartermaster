@@ -708,6 +708,10 @@ export default function (pi) {
                 thinkingLevel = "xhigh";
               }
             }
+            if (typeof ctx?.ui?.setStatus === "function" && !String(decision.why || "").startsWith("sticky:")) {
+              const sg = Array.isArray(decision.stale_gates) ? decision.stale_gates : [];
+              ctx.ui.setStatus("quartermaster.router", sg.length > 0 ? "quota stale: " + sg.join(", ") : undefined);
+            }
             return { model, thinkingLevel, state: decision.state };
           },
         });

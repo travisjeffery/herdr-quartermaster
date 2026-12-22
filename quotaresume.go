@@ -908,6 +908,18 @@ type chainVerdict struct {
 	ResetAt     time.Time
 	ResumeAt    time.Time // reset plus jitter
 	Pinned      bool
+	StalePools  []string
+}
+
+func quotaProviderFresh(env quotaEnv, q *quotaSnapshotProvider, now time.Time) bool {
+	if q == nil || !q.Fresh || q.HeadroomPct == nil || q.At.IsZero() {
+		return false
+	}
+	maxAge := quotaMaxAge
+	if env.router.QuotaMaxAgeSecs > 0 {
+		maxAge = time.Duration(env.router.QuotaMaxAgeSecs) * time.Second
+	}
+	return now.Sub(q.At) <= maxAge && q.At.Sub(now) <= 5*time.Minute
 }
 
 // evaluateChain merges the session's router cooldowns, a cooldown synthesized
@@ -931,13 +943,30 @@ func evaluateChain(env quotaEnv, task string, d *modelDeath, role string, attemp
 		blocked[pool] = cd.Until
 	}
 	// The death itself.
+	staleSeen := map[string]bool{}
+	markStale := func(pool string) {
+		if pool != "" && !staleSeen[pool] {
+			staleSeen[pool] = true
+			v.StalePools = append(v.StalePools, pool)
+		}
+	}
 	deathUntil := parseModelResetAt(d.Turn.Error, d.Turn.At, now)
 	if deathUntil.IsZero() {
-		if q := env.quota[quotaNameForPool(failedPool)]; d.Kind == modelErrorQuota && q != nil && q.Fresh && q.HeadroomPct != nil && *q.HeadroomPct <= 0 && q.TightResetsAt != nil {
-			deathUntil = *q.TightResetsAt
+		if q := env.quota[quotaNameForPool(failedPool)]; d.Kind == modelErrorQuota && q != nil {
+			if !quotaProviderFresh(env, q, now) {
+				markStale(failedPool)
+			}
+			if q.HeadroomPct != nil && *q.HeadroomPct <= 0 && q.TightResetsAt != nil && q.TightResetsAt.After(now) {
+				deathUntil = *q.TightResetsAt
+			} else {
+				deathUntil = d.Turn.At.Add(modelBackoff(d.Kind, attempts))
+			}
 		} else {
 			deathUntil = d.Turn.At.Add(modelBackoff(d.Kind, attempts))
 		}
+	}
+	if deathUntil.IsZero() {
+		deathUntil = d.Turn.At.Add(modelBackoff(d.Kind, attempts))
 	}
 	if deathUntil.After(blocked[failedPool]) {
 		blocked[failedPool] = deathUntil
@@ -945,14 +974,20 @@ func evaluateChain(env quotaEnv, task string, d *modelDeath, role string, attemp
 	for _, ref := range chain {
 		pool := modelPoolOf(ref)
 		until := blocked[pool]
-		if q := env.quota[quotaNameForPool(pool)]; q != nil && q.Fresh && q.HeadroomPct != nil {
-			switch {
-			case *q.HeadroomPct <= 0 && q.TightResetsAt != nil && q.TightResetsAt.After(now):
-				if q.TightResetsAt.After(until) {
-					until = *q.TightResetsAt
+		if q := env.quota[quotaNameForPool(pool)]; q != nil {
+			fresh := quotaProviderFresh(env, q, now)
+			if !fresh {
+				markStale(pool)
+			}
+			if q.HeadroomPct != nil {
+				switch {
+				case *q.HeadroomPct <= 0 && q.TightResetsAt != nil && q.TightResetsAt.After(now):
+					if q.TightResetsAt.After(until) {
+						until = *q.TightResetsAt
+					}
+				case fresh && pool != failedPool && *q.HeadroomPct >= env.router.RecoverPct && q.At.After(d.Turn.At):
+					until = time.Time{} // a newer reading says it recovered
 				}
-			case pool != failedPool && *q.HeadroomPct >= env.router.RecoverPct && q.At.After(d.Turn.At):
-				until = time.Time{} // a newer reading says it recovered
 			}
 		}
 		if until.IsZero() || !until.After(now) {
@@ -1192,6 +1227,10 @@ func planQuotaResume(cfg QuotaResumeConfig, th Thread, prev *QuotaResumeSnapshot
 	}
 	v := evaluateChain(env, th.Task.ID, d, role, next.Attempts, now)
 	next.Pinned = v.Pinned
+	staleNote := ""
+	if len(v.StalePools) > 0 {
+		staleNote = " (stale quota: " + strings.Join(v.StalePools, ", ") + ")"
+	}
 	if v.Available != "" {
 		next.WaitingPool = modelPoolOf(v.Available)
 		if !capacity {
@@ -1203,7 +1242,7 @@ func planQuotaResume(cfg QuotaResumeConfig, th Thread, prev *QuotaResumeSnapshot
 		plan := quotaPlan{Next: next, Suppress: true,
 			Prompt:        quotaResumePrompt(d, role, th.Agent.Cwd, next.Attempts, ""),
 			JournalAction: "resume",
-			JournalText:   fmt.Sprintf("model recovery %d/%d: %s %s, chain can land on %s", next.Attempts, cfg.MaxResumes, poolWords(modelPoolOf(d.Turn.ModelRef())), modelErrorWords(d.Kind), v.Available)}
+			JournalText:   fmt.Sprintf("model recovery %d/%d: %s %s, chain can land on %s%s", next.Attempts, cfg.MaxResumes, poolWords(modelPoolOf(d.Turn.ModelRef())), modelErrorWords(d.Kind), v.Available, staleNote)}
 		if d.Kind == modelErrorAuth && !next.AuthTold {
 			next.AuthTold = true
 			summary := fmt.Sprintf("%s needs signing in again (%s). %s carried on without it, but the sign-in won't fix itself.", poolWords(modelPoolOf(d.Turn.ModelRef())), shortTitle(oneLine(d.Turn.Error), 140), th.Task.ID)
@@ -1222,9 +1261,9 @@ func planQuotaResume(cfg QuotaResumeConfig, th Thread, prev *QuotaResumeSnapshot
 		if d.Kind == modelErrorAuth {
 			summary = fmt.Sprintf("%s needs you: %s needs signing in again (%s), and there's no other model this work may use. It re-probes every few hours in case you fix the sign-in.", th.Task.ID, poolWords(modelPoolOf(d.Turn.ModelRef())), shortTitle(oneLine(d.Turn.Error), 140))
 		}
-		plan.Event = quotaEvent(th, d.Turn.ID, summary, now)
-		plan.Note = "auto: " + line + " — " + shortTitle(oneLine(d.Turn.Error), 140)
-		plan.JournalAction, plan.JournalText = "parked", summary
+		plan.Event = quotaEvent(th, d.Turn.ID, summary+staleNote, now)
+		plan.Note = "auto: " + line + " — " + shortTitle(oneLine(d.Turn.Error), 140) + staleNote
+		plan.JournalAction, plan.JournalText = "parked", summary+staleNote
 		if d.Kind == modelErrorAuth {
 			next.AuthTold = true
 			plan.Milestone = quotaMilestone(th, desktopReasonModelAuth, key, summary)
