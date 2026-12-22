@@ -872,4 +872,75 @@ const heldWithStale = route({ quota: staleOnlyAgy, state: lowThenStale.state });
 check("holding gate says holding-stale-quota when held provider is stale", heldWithStale.why, "claude:holding-stale-quota");
 check("holding gate records stale_gates", heldWithStale.stale_gates, ["antigravity"]);
 
+// Real quota.go stale output emits headroom_pct: null, fresh: false, at: <ts>.
+const nullHeadroomStale = parseQuotaSnapshot(
+  JSON.stringify({
+    generated_at: new Date(now).toISOString(),
+    antigravity: { headroom_pct: null, fresh: false, at: new Date(now - 7 * 3600_000).toISOString() },
+    claude: { headroom_pct: null, fresh: false, at: new Date(now - 7 * 3600_000).toISOString() },
+    openai: { headroom_pct: 90, fresh: true, at: new Date(now - 60_000).toISOString() },
+  }),
+  now,
+  6 * 3600_000
+);
+check("null-headroom stale antigravity parses non-null with fresh=false", nullHeadroomStale.antigravity?.fresh, false);
+check("null-headroom stale antigravity has headroom=null", nullHeadroomStale.antigravity?.headroom, null);
+const nullStaleRoute = route({ quota: nullHeadroomStale });
+check("null-headroom stale antigravity emits stale-quota", nullStaleRoute.why, "antigravity:stale-quota");
+check("null-headroom stale antigravity sets stale_gates", nullStaleRoute.stale_gates, ["antigravity"]);
+
+// stateChanged persists stale_gates transitions even when staying on the same model.
+const freshOnAgy = route({ quota: quota(90, 90, 90) });
+const staleSameModel = route({ quota: nullHeadroomStale, state: freshOnAgy.state });
+check("same-model fresh->stale emits state with stale_gates", staleSameModel.state?.stale_gates, ["antigravity"]);
+const recoveredSameModel = route({ quota: quota(90, 90, 90), state: staleSameModel.state });
+check("same-model stale->fresh emits state clearing stale_gates", recoveredSameModel.state?.stale_gates, undefined);
+check("same-model stale->fresh returns state object", !!recoveredSameModel.state, true);
+
+// Retry failover onto a stale candidate marks stale_gates and says stale-quota in why.
+const retryStale = route({
+  reason: "retry",
+  previous: AGY,
+  failed: AGY,
+  failedError: "HTTP 429 quota exceeded",
+  quota: parseQuotaSnapshot(
+    JSON.stringify({
+      generated_at: new Date(now).toISOString(),
+      antigravity: { headroom_pct: 0, fresh: true, at: new Date(now - 60_000).toISOString() },
+      claude: { headroom_pct: null, fresh: false, at: new Date(now - 7 * 3600_000).toISOString() },
+      openai: { headroom_pct: 90, fresh: true, at: new Date(now - 60_000).toISOString() },
+    }),
+    now,
+    6 * 3600_000
+  ),
+});
+check("retry failover to stale claude notes stale-quota in why", retryStale.why, "retry:failover-quota-stale-quota");
+check("retry failover to stale claude sets stale_gates", retryStale.stale_gates, ["claude"]);
+
+// Multi-low holding must not short-circuit when an earlier skipped provider is fresh-low and a later one is stale.
+const multiLowCfg = {
+  ...cfg,
+  worker_models: [AGY, CLAUDE_W, OPENAI],
+};
+const multiLowQuota = parseQuotaSnapshot(
+  JSON.stringify({
+    generated_at: new Date(now).toISOString(),
+    antigravity: { headroom_pct: 5, fresh: true, at: new Date(now - 60_000).toISOString() },
+    claude: { headroom_pct: null, fresh: false, at: new Date(now - 7 * 3600_000).toISOString() },
+    openai: { headroom_pct: 90, fresh: true, at: new Date(now - 60_000).toISOString() },
+  }),
+  now,
+  6 * 3600_000
+);
+const multiLowState = {
+  model: OPENAI,
+  provider: "openai-codex",
+  side: "openai",
+  low_quota: { antigravity: { tight_resets_at: null }, claude: { tight_resets_at: null } },
+  cooldowns: {},
+};
+const multiLowHold = route({ config: multiLowCfg, quota: multiLowQuota, state: multiLowState });
+check("multi-low holding detects stale claude despite fresh-low antigravity", multiLowHold.why, "openai:holding-stale-quota");
+check("multi-low holding records stale_gates", multiLowHold.stale_gates, ["claude"]);
+
 console.log("pi-router: " + passed + " passed");

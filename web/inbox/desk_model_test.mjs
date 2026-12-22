@@ -420,5 +420,6 @@ test('prolonged quota staleness surfaces as its own visible item in the desk nav
   const alertRow = rows.find((r) => r.type === 'health' && r.source === 'quota');
   assert.ok(alertHeader && alertHeader.count === 1);
   assert.ok(alertRow);
+  assert.equal(alertRow.group, 'alerts');
   assert.equal(alertRow.degraded.bookmark_frozen, true);
 });

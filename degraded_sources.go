@@ -638,15 +638,17 @@ func degradedSourcesForContext(cfg Config, st TickerState, now time.Time) []cont
 		delete(bySource, SourceLinear)
 	}
 
-	if cur, ok := bySource[SourceQuota]; ok && cur.State == SourceStateHealthy && cur.LastOKAt != nil && !cur.LastOKAt.IsZero() {
-		if now.Sub(*cur.LastOKAt) > quotaMaxAge {
+	if cur, ok := bySource[SourceQuota]; ok && cur.State == SourceStateHealthy {
+		if cur.LastOKAt != nil && !cur.LastOKAt.IsZero() && now.Sub(*cur.LastOKAt) > quotaMaxAge {
 			cur.State = SourceStateStale
 			cur.BookmarkFrozen = true
 			cur.LastError = fmt.Sprintf("quota reading stale (last ok %s, max %s)", ago(*cur.LastOKAt, now), quotaMaxAge)
 			bySource[SourceQuota] = cur
+		} else if h, stale := staleQuotaSnapshotSource(cfg, now); stale {
+			bySource[SourceQuota] = h
 		}
 	} else if !ok {
-		if h, stale := staleQuotaSnapshotSource(now); stale {
+		if h, stale := staleQuotaSnapshotSource(cfg, now); stale {
 			bySource[SourceQuota] = h
 		}
 	}
@@ -681,9 +683,10 @@ func degradedSourcesForContext(cfg Config, st TickerState, now time.Time) []cont
 	return out
 }
 
-// staleQuotaSnapshotSource checks quota.json when source-health.json has no
-// quota entry yet, surfacing prolonged staleness past quotaMaxAge (6h).
-func staleQuotaSnapshotSource(now time.Time) (SourceHealth, bool) {
+// staleQuotaSnapshotSource checks quota.json for prolonged staleness past
+// quotaMaxAge (6h), both at the snapshot level and for any active chain
+// provider whose reading has aged out while another provider kept GeneratedAt fresh.
+func staleQuotaSnapshotSource(cfg Config, now time.Time) (SourceHealth, bool) {
 	b, err := os.ReadFile(piQuotaSnapshotPath())
 	if err != nil {
 		return SourceHealth{}, false
@@ -692,15 +695,50 @@ func staleQuotaSnapshotSource(now time.Time) (SourceHealth, bool) {
 	if json.Unmarshal(b, &snap) != nil || snap.GeneratedAt.IsZero() {
 		return SourceHealth{}, false
 	}
-	if now.Sub(snap.GeneratedAt) <= quotaMaxAge {
+	if now.Sub(snap.GeneratedAt) > quotaMaxAge {
+		u := snap.GeneratedAt.UTC()
+		return SourceHealth{
+			Source:         SourceQuota,
+			State:          SourceStateStale,
+			LastOKAt:       &u,
+			LastError:      fmt.Sprintf("quota snapshot stale (last ok %s, max %s)", ago(snap.GeneratedAt, now), quotaMaxAge),
+			BookmarkFrozen: true,
+		}, true
+	}
+	chain := routerChainQuotaNames(cfg.routerConfig())
+	providers := []struct {
+		name string
+		p    *quotaSnapshotProvider
+	}{
+		{"antigravity", snap.Antigravity},
+		{"claude", snap.Claude},
+		{"openai", snap.OpenAI},
+	}
+	var staleNames []string
+	var oldestStale time.Time
+	for _, pr := range providers {
+		if pr.p == nil || (len(chain) > 0 && !chain[pr.name]) {
+			continue
+		}
+		if !pr.p.Fresh || pr.p.HeadroomPct == nil || pr.p.At.IsZero() || now.Sub(pr.p.At) > quotaMaxAge {
+			staleNames = append(staleNames, pr.name)
+			if !pr.p.At.IsZero() && (oldestStale.IsZero() || pr.p.At.Before(oldestStale)) {
+				oldestStale = pr.p.At
+			}
+		}
+	}
+	if len(staleNames) == 0 {
 		return SourceHealth{}, false
 	}
-	u := snap.GeneratedAt.UTC()
+	if oldestStale.IsZero() {
+		oldestStale = snap.GeneratedAt
+	}
+	u := oldestStale.UTC()
 	return SourceHealth{
 		Source:         SourceQuota,
 		State:          SourceStateStale,
 		LastOKAt:       &u,
-		LastError:      fmt.Sprintf("quota snapshot stale (last ok %s, max %s)", ago(snap.GeneratedAt, now), quotaMaxAge),
-		BookmarkFrozen: true,
+		LastError:      fmt.Sprintf("quota readings stale (%s; older than %s)", strings.Join(staleNames, ", "), quotaMaxAge),
+		BookmarkFrozen: false,
 	}, true
 }

@@ -321,12 +321,15 @@ func writeQuotaSnapshotCore(now time.Time) (probeErr error, writeErr error) {
 			return nil, err
 		}
 	}
-	if len(res.fresh) > 0 {
+	if len(res.fresh) > 0 && len(res.stale) == 0 {
 		okAt := res.newestFreshAt
 		if okAt.IsZero() || okAt.After(now) {
 			okAt = now
 		}
 		_ = recordSourceOK(SourceQuota, okAt)
+	} else if len(res.fresh) > 0 && len(res.stale) > 0 {
+		reason := fmt.Sprintf("quota readings stale (%s; older than %s)", strings.Join(res.stale, ", "), quotaMaxAge)
+		_ = recordSourceStale(SourceQuota, reason, res.newestStaleAt, now, false)
 	}
 	return nil, nil
 }
@@ -512,30 +515,11 @@ func codexQuotaChecked(now time.Time) (*quotaReading, error) {
 	return nil, omarchyErr
 }
 
-// codexQuota reads the rate limits Codex records with each turn in its latest
-// session rollout.
+// codexQuota reads the rate limits Codex records in Omarchy usage, session
+// rollout files, or the Codex CLI fallback.
 func codexQuota(now time.Time) *quotaReading {
-	dir := os.Getenv("CODEX_HOME")
-	if dir == "" {
-		home, _ := os.UserHomeDir()
-		dir = filepath.Join(home, ".codex")
-	}
-	files, _ := filepath.Glob(filepath.Join(dir, "sessions", "*", "*", "*", "rollout-*.jsonl"))
-	var latest string
-	var mod time.Time
-	for _, f := range files {
-		if fi, err := os.Stat(f); err == nil && fi.ModTime().After(mod) {
-			latest, mod = f, fi.ModTime()
-		}
-	}
-	if latest == "" || now.Sub(mod) > quotaMaxAge {
-		return nil
-	}
-	data, err := os.ReadFile(latest)
-	if err != nil {
-		return nil
-	}
-	return parseCodexRollout(data)
+	r, _ := codexQuotaChecked(now)
+	return r
 }
 
 func parseCodexRollout(data []byte) *quotaReading {
@@ -769,13 +753,25 @@ func probeCodexCLIQuota(now time.Time) *quotaReading {
 	cmd := exec.CommandContext(ctx, "codex", "app-server", "--stdio")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
+		quotaCLIProbeMu.Lock()
+		codexCLIProbeAt = now
+		codexCLIProbe = nil
+		quotaCLIProbeMu.Unlock()
 		return nil
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		quotaCLIProbeMu.Lock()
+		codexCLIProbeAt = now
+		codexCLIProbe = nil
+		quotaCLIProbeMu.Unlock()
 		return nil
 	}
 	if err := cmd.Start(); err != nil {
+		quotaCLIProbeMu.Lock()
+		codexCLIProbeAt = now
+		codexCLIProbe = nil
+		quotaCLIProbeMu.Unlock()
 		return nil
 	}
 	_, _ = stdin.Write([]byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"quartermaster","version":"1.0"}}}` + "\n" +

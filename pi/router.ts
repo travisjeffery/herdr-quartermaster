@@ -338,20 +338,21 @@ function parseBudget(rawBudget) {
 function providerReading(raw, nowMs, maxAgeMs) {
   if (!raw || typeof raw !== "object") return null;
   const at = typeof raw.at === "string" ? Date.parse(raw.at) : NaN;
+  if (!Number.isFinite(at)) return null;
   const left = raw.headroom_pct;
-  if (!Number.isFinite(at) || typeof left !== "number" || !Number.isFinite(left)) return null;
+  const hasLeft = typeof left === "number" && Number.isFinite(left);
   const resets = typeof raw.tight_resets_at === "string" ? Date.parse(raw.tight_resets_at) : NaN;
   // Set only when quota.go projects the provider to run dry, at its current
   // pace, before the window that binds resets.
   const exhausts = typeof raw.exhausts_at === "string" ? Date.parse(raw.exhausts_at) : NaN;
   return {
-    headroom: Math.min(100, Math.max(0, left)),
+    headroom: hasLeft ? Math.min(100, Math.max(0, left)) : null,
     atMs: at,
     exhaustsAtMs: Number.isFinite(exhausts) ? exhausts : null,
     // fresh mirrors quota.go: the reading is recent enough to trust. The
     // snapshot's own fresh flag is computed when quartermaster wrote it;
     // the age is checked again here against the request's clock.
-    fresh: raw.fresh === true && nowMs - at <= maxAgeMs && at - nowMs <= 5 * 60 * 1000,
+    fresh: hasLeft && raw.fresh === true && nowMs - at <= maxAgeMs && at - nowMs <= 5 * 60 * 1000,
     tightResetsAtMs: Number.isFinite(resets) ? resets : null,
   };
 }
@@ -549,9 +550,15 @@ function sortedRecord(obj) {
 // not a routing decision.
 function stateChanged(prev, next) {
   if (!prev || typeof prev !== "object") return true;
+  const prevStale = Array.isArray(prev.stale_gates) ? [...prev.stale_gates].sort() : [];
+  const nextStale = Array.isArray(next.stale_gates) ? [...next.stale_gates].sort() : [];
+  const prevHasStaleWhy = typeof prev.why === "string" && prev.why.includes("stale-quota");
+  const nextHasStaleWhy = typeof next.why === "string" && next.why.includes("stale-quota");
   return (
     prev.model !== next.model ||
     prev.side !== next.side ||
+    prevHasStaleWhy !== nextHasStaleWhy ||
+    JSON.stringify(prevStale) !== JSON.stringify(nextStale) ||
     JSON.stringify(sortedRecord(prev.low_quota)) !== JSON.stringify(sortedRecord(next.low_quota)) ||
     JSON.stringify(sortedRecord(prev.cooldowns)) !== JSON.stringify(sortedRecord(next.cooldowns))
   );
@@ -825,18 +832,22 @@ export function decideRoute(input) {
       const prov = entry.provider;
       if (nextCooldowns[prov]) continue;
       const q = evaluateQuota(entry, nextLowQuota);
+      const isStale = !q.reading && staleReadingFor(quota, entry.ref) !== null;
+      if (isStale) {
+        markStaleGate(prov);
+      }
       if (!q.low) {
         chosenEntry = entry;
-        why = "retry:failover-" + kind;
+        why = "retry:failover-" + kind + (isStale ? "-stale-quota" : "");
         break;
       }
-      lowAlternatives.push({ entry, headroom: q.reading ? q.reading.headroom : -1 });
+      lowAlternatives.push({ entry, headroom: q.reading ? q.reading.headroom : -1, stale: isStale });
     }
     if (!chosenEntry && lowAlternatives.length > 0) {
       lowAlternatives.sort((a, b) => b.headroom - a.headroom);
       chosenEntry = lowAlternatives[0].entry;
       delete nextLowQuota[chosenEntry.provider];
-      why = "retry:failover-" + kind + "-low-quota";
+      why = "retry:failover-" + kind + "-low-quota" + (lowAlternatives[0].stale ? "-stale-quota" : "");
     }
     const chosenRef = chosenEntry ? chosenEntry.ref : failedRef;
     const chosenThinking = chosenEntry ? chosenEntry.thinkingLevel : entryThinkingFor(failedRef);
@@ -900,18 +911,21 @@ export function decideRoute(input) {
       continue;
     }
     const q = evaluateQuota(entry, nextLowQuota);
+    const entryStale = !q.reading && staleReadingFor(quota, entry.ref) !== null;
+    if (entryStale) {
+      markStaleGate(prov);
+    }
     if (!q.low) {
       chosenEntry = entry;
       const side = sideOf(entry.ref);
       if (q.recovered) {
         why = side + ":" + q.recovered;
       } else if (recoveredCooldownProviders.has(prov)) {
-        why = side + ":cooldown-recovered";
+        why = entryStale ? side + ":cooldown-recovered-stale-quota" : side + ":cooldown-recovered";
       } else if (i === 0) {
         if (q.reading) {
           why = side + ":headroom-ok";
-        } else if (staleReadingFor(quota, entry.ref)) {
-          markStaleGate(prov);
+        } else if (entryStale) {
           why = side + ":stale-quota";
         } else {
           why = side + ":no-fresh-quota";
@@ -921,25 +935,27 @@ export function decideRoute(input) {
         const prevSkippedLow = activeChain.slice(0, i).some((m) => !!nextLowQuota[m.provider]);
         const wasSame = state?.model === entry.ref || state?.side === side;
         if (wasSame && prevSkippedLow && !prevSkippedCooling) {
-          const prevLowHasFresh = activeChain
-            .slice(0, i)
-            .some((m) => !!nextLowQuota[m.provider] && freshReadingFor(quota, m.ref) !== null);
-          const prevLowHasStale = !prevLowHasFresh && activeChain
-            .slice(0, i)
-            .some((m) => {
-              if (nextLowQuota[m.provider] && staleReadingFor(quota, m.ref) !== null) {
-                markStaleGate(m.provider);
-                return true;
-              }
-              return false;
-            });
-          why = prevLowHasFresh ? side + ":holding" : prevLowHasStale ? side + ":holding-stale-quota" : side + ":holding-no-fresh-quota";
+          let prevLowHasFresh = false;
+          let prevLowHasStale = false;
+          for (const m of activeChain.slice(0, i)) {
+            if (!nextLowQuota[m.provider]) continue;
+            if (freshReadingFor(quota, m.ref) !== null) {
+              prevLowHasFresh = true;
+            } else if (staleReadingFor(quota, m.ref) !== null) {
+              markStaleGate(m.provider);
+              prevLowHasStale = true;
+            }
+          }
+          if (prevLowHasStale || entryStale) {
+            why = side + ":holding-stale-quota";
+          } else {
+            why = prevLowHasFresh ? side + ":holding" : side + ":holding-no-fresh-quota";
+          }
         } else if (prevSkippedCooling) {
-          why = side + ":failover-cooldown";
+          why = entryStale ? side + ":failover-cooldown-stale-quota" : side + ":failover-cooldown";
         } else if (q.reading) {
           why = side + ":primary-low";
-        } else if (staleReadingFor(quota, entry.ref)) {
-          markStaleGate(prov);
+        } else if (entryStale) {
           why = side + ":primary-low-stale-quota";
         } else {
           why = side + ":primary-low-no-quota";
@@ -947,7 +963,7 @@ export function decideRoute(input) {
       }
       break;
     }
-    nonCooledLow.push({ entry, idx: i, headroom: q.reading ? q.reading.headroom : -1 });
+    nonCooledLow.push({ entry, idx: i, headroom: q.reading ? q.reading.headroom : -1, stale: entryStale });
   }
 
   if (!chosenEntry && nonCooledLow.length > 0) {
@@ -958,7 +974,7 @@ export function decideRoute(input) {
       if (c.headroom > best.headroom) best = c;
     }
     chosenEntry = best.entry;
-    why = sideOf(chosenEntry.ref) + ":all-low-more-headroom";
+    why = sideOf(chosenEntry.ref) + ":all-low-more-headroom" + (best.stale ? "-stale-quota" : "");
     // Only keep low_quota markers for higher-priority providers skipped in
     // favor of the winner; do not mark the winner itself as held out.
     for (let i = best.idx; i < activeChain.length; i++) {

@@ -911,6 +911,17 @@ type chainVerdict struct {
 	StalePools  []string
 }
 
+func quotaProviderFresh(env quotaEnv, q *quotaSnapshotProvider, now time.Time) bool {
+	if q == nil || !q.Fresh || q.HeadroomPct == nil || q.At.IsZero() {
+		return false
+	}
+	maxAge := quotaMaxAge
+	if env.router.QuotaMaxAgeSecs > 0 {
+		maxAge = time.Duration(env.router.QuotaMaxAgeSecs) * time.Second
+	}
+	return now.Sub(q.At) <= maxAge && q.At.Sub(now) <= 5*time.Minute
+}
+
 // evaluateChain merges the session's router cooldowns, a cooldown synthesized
 // from the death itself (pinned sessions have no router state, and older
 // sessions carry a 15-minute guess where the provider named a day), and
@@ -942,9 +953,9 @@ func evaluateChain(env quotaEnv, task string, d *modelDeath, role string, attemp
 	deathUntil := parseModelResetAt(d.Turn.Error, d.Turn.At, now)
 	if deathUntil.IsZero() {
 		if q := env.quota[quotaNameForPool(failedPool)]; d.Kind == modelErrorQuota && q != nil {
-			if !q.Fresh {
+			if !quotaProviderFresh(env, q, now) {
 				markStale(failedPool)
-			} else if q.HeadroomPct != nil && *q.HeadroomPct <= 0 && q.TightResetsAt != nil {
+			} else if *q.HeadroomPct <= 0 && q.TightResetsAt != nil {
 				deathUntil = *q.TightResetsAt
 			} else {
 				deathUntil = d.Turn.At.Add(modelBackoff(d.Kind, attempts))
@@ -963,9 +974,9 @@ func evaluateChain(env quotaEnv, task string, d *modelDeath, role string, attemp
 		pool := modelPoolOf(ref)
 		until := blocked[pool]
 		if q := env.quota[quotaNameForPool(pool)]; q != nil {
-			if !q.Fresh {
+			if !quotaProviderFresh(env, q, now) {
 				markStale(pool)
-			} else if q.HeadroomPct != nil {
+			} else {
 				switch {
 				case *q.HeadroomPct <= 0 && q.TightResetsAt != nil && q.TightResetsAt.After(now):
 					if q.TightResetsAt.After(until) {

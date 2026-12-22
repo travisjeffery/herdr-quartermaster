@@ -45,13 +45,13 @@ func planFixture(th Thread, prev *QuotaResumeSnapshot, d *modelDeath, env quotaE
 
 func TestClassifyAndParseModelReset(t *testing.T) {
 	for errText, want := range map[string]string{
-		spendErr:                               modelErrorQuota,
-		"429 Too Many Requests":                modelErrorRateLimit,
-		"529 overloaded_error":                 modelErrorUnavailable,
-		"401 unauthorized: token has expired":  modelErrorAuth,
-		"context window exceeded":              "",
-		"ACP stalled for 5m with no output":    "",
-		"":                                     "",
+		spendErr:                              modelErrorQuota,
+		"429 Too Many Requests":               modelErrorRateLimit,
+		"529 overloaded_error":                modelErrorUnavailable,
+		"401 unauthorized: token has expired": modelErrorAuth,
+		"context window exceeded":             "",
+		"ACP stalled for 5m with no output":   "",
+		"":                                    "",
 		"No user message found to send to Claude (Team subscription, opt-in).": "",
 	} {
 		if got := classifyModelError(errText); got != want {
@@ -60,7 +60,7 @@ func TestClassifyAndParseModelReset(t *testing.T) {
 	}
 	at := quotaNow
 	for errText, want := range map[string]time.Time{
-		spendErr:                                            time.Date(2026, 12, 23, 0, 0, 0, 0, time.Local),
+		spendErr: time.Date(2026, 12, 23, 0, 0, 0, 0, time.Local),
 		"your 5-hour limit resets 1:40pm (America/Toronto)": time.Date(2026, 12, 20, 13, 40, 0, 0, time.Local),
 		"limit resets 9:40am":                               time.Date(2026, 12, 21, 9, 40, 0, 0, time.Local), // already gone today
 		"quota resets in 153h38m":                           at.Add(153*time.Hour + 38*time.Minute),
@@ -144,8 +144,8 @@ func TestCleanDeathAndUnknownOutcomes(t *testing.T) {
 	// A push with no result parks for a person; a write with no result is
 	// verifiable in the tree, so it resumes with orders to check.
 	for _, tc := range []struct {
-		call      string
-		wantPark  bool
+		call     string
+		wantPark bool
 	}{
 		{`{"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"git push origin tj/x"}}`, true},
 		{`{"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"gh pr merge 12"}}`, true},
@@ -288,22 +288,22 @@ func TestEligibilityExclusions(t *testing.T) {
 	env := quotaEnvFixture()
 	d := deathFixture(spendErr, quotaNow.Add(-time.Hour))
 	cases := map[string]func(*Thread, *quotaGuard){
-		"needs_me":            func(th *Thread, g *quotaGuard) { th.Task.Status = StatusNeedsMe },
-		"blocked":             func(th *Thread, g *quotaGuard) { th.Task.Status = StatusBlocked },
-		"open":                func(th *Thread, g *quotaGuard) { th.Task.Status = StatusOpen },
-		"closed":              func(th *Thread, g *quotaGuard) { th.Task.Status = StatusClosed },
-		"dependency":          func(th *Thread, g *quotaGuard) { g.Blockers = []string{"t-up"} },
-		"deferred":            func(th *Thread, g *quotaGuard) { u := quotaNow.Add(time.Hour); th.Task.DeferUntil = &u },
-		"held":                func(th *Thread, g *quotaGuard) { g.Held = true },
-		"headless":            func(th *Thread, g *quotaGuard) { g.Headless = true },
-		"relaunching":         func(th *Thread, g *quotaGuard) { g.Relaunching = true },
-		"breaker":             func(th *Thread, g *quotaGuard) { g.Breaker = true },
-		"no agent":            func(th *Thread, g *quotaGuard) { th.Agent = nil },
-		"working":             func(th *Thread, g *quotaGuard) { th.Agent.Status = "working" },
-		"approval prompt":     func(th *Thread, g *quotaGuard) { th.Agent.Status = "blocked" },
-		"live ask":            func(th *Thread, g *quotaGuard) { g.LiveAsk = true },
-		"not pi":              func(th *Thread, g *quotaGuard) { th.Agent.Kind, th.Agent.Session.Agent = "claude", "claude" },
-		"agent unobserved":    func(th *Thread, g *quotaGuard) { th.AgentUnknown = true },
+		"needs_me":         func(th *Thread, g *quotaGuard) { th.Task.Status = StatusNeedsMe },
+		"blocked":          func(th *Thread, g *quotaGuard) { th.Task.Status = StatusBlocked },
+		"open":             func(th *Thread, g *quotaGuard) { th.Task.Status = StatusOpen },
+		"closed":           func(th *Thread, g *quotaGuard) { th.Task.Status = StatusClosed },
+		"dependency":       func(th *Thread, g *quotaGuard) { g.Blockers = []string{"t-up"} },
+		"deferred":         func(th *Thread, g *quotaGuard) { u := quotaNow.Add(time.Hour); th.Task.DeferUntil = &u },
+		"held":             func(th *Thread, g *quotaGuard) { g.Held = true },
+		"headless":         func(th *Thread, g *quotaGuard) { g.Headless = true },
+		"relaunching":      func(th *Thread, g *quotaGuard) { g.Relaunching = true },
+		"breaker":          func(th *Thread, g *quotaGuard) { g.Breaker = true },
+		"no agent":         func(th *Thread, g *quotaGuard) { th.Agent = nil },
+		"working":          func(th *Thread, g *quotaGuard) { th.Agent.Status = "working" },
+		"approval prompt":  func(th *Thread, g *quotaGuard) { th.Agent.Status = "blocked" },
+		"live ask":         func(th *Thread, g *quotaGuard) { g.LiveAsk = true },
+		"not pi":           func(th *Thread, g *quotaGuard) { th.Agent.Kind, th.Agent.Session.Agent = "claude", "claude" },
+		"agent unobserved": func(th *Thread, g *quotaGuard) { th.AgentUnknown = true },
 	}
 	for name, mutate := range cases {
 		th, g := quotaThread(), quotaGuard{}
@@ -452,5 +452,19 @@ func TestQuotaResumeStaleReadingVisibility(t *testing.T) {
 	plan := planFixture(th, nil, d, env, roleImplementer, quotaGuard{}, true, now)
 	if !strings.Contains(plan.JournalText, "stale quota: antigravity") {
 		t.Fatalf("expected stale quota note in JournalText, got %q", plan.JournalText)
+	}
+
+	// Frozen quota.json entries that still carry fresh: true from before the
+	// freeze must still be treated as stale when now.Sub(q.At) > maxAge.
+	frozenPct := 92.0
+	frozenEnv := quotaEnv{
+		router: defaultConfig().routerConfig(),
+		quota: map[string]*quotaSnapshotProvider{
+			"antigravity": {HeadroomPct: &frozenPct, Fresh: true, At: staleAt},
+		},
+	}
+	fv := evaluateChain(frozenEnv, "t-frozen", d, roleImplementer, 0, now)
+	if len(fv.StalePools) == 0 || fv.StalePools[0] != "antigravity" {
+		t.Fatalf("expected frozen fresh:true entry past maxAge to populate StalePools, got %+v", fv.StalePools)
 	}
 }
