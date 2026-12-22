@@ -398,3 +398,27 @@ test('a browser card only interrupts someone who is elsewhere', () => {
   assert.deepEqual(m.notificationPlan({ view: { latest_seq: 9 }, cursor: 4 }), { show: null, cursor: 9 });
   assert.deepEqual(m.notificationPlan({ view: null, cursor: 4 }), { show: null, cursor: 4 });
 });
+
+test('prolonged quota staleness surfaces as its own visible item in the desk navigator', () => {
+  const m = load();
+  const snap = {
+    degraded_sources: [
+      {
+        source: 'quota',
+        state: 'stale',
+        last_ok_at: '2026-12-20T04:32:28Z',
+        last_error: 'quota readings stale (antigravity, claude, openai; older than 6h0m0s)',
+        bookmark_frozen: true,
+      },
+    ],
+    fleet: [{ task: 't-work', title: 'Working task', state: 'working' }],
+    catchup: { actions: [] },
+  };
+  assert.equal(m.summarize(snap).alerts, 1);
+  const rows = m.navRows({ snap });
+  const alertHeader = rows.find((r) => r.type === 'header' && r.group === 'alerts');
+  const alertRow = rows.find((r) => r.type === 'health' && r.source === 'quota');
+  assert.ok(alertHeader && alertHeader.count === 1);
+  assert.ok(alertRow);
+  assert.equal(alertRow.degraded.bookmark_frozen, true);
+});

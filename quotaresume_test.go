@@ -429,3 +429,28 @@ func TestVerifiedCheckpointBoundsTheGap(t *testing.T) {
 		t.Errorf("prompt = %s", p)
 	}
 }
+
+func TestQuotaResumeStaleReadingVisibility(t *testing.T) {
+	now := time.Date(2026, 12, 22, 0, 35, 0, 0, time.UTC)
+	staleAt := now.Add(-(quotaMaxAge + time.Hour))
+	env := quotaEnv{
+		router: defaultConfig().routerConfig(),
+		quota: map[string]*quotaSnapshotProvider{
+			"antigravity": {Fresh: false, At: staleAt},
+		},
+	}
+	d := &modelDeath{
+		Kind:     modelErrorQuota,
+		Selected: "quartermaster/worker-auto",
+		Turn:     PiTurn{ID: "turn-1", At: now.Add(-time.Minute), Provider: "antigravity", Model: "gemini-4-neon", Error: "quota exceeded"},
+	}
+	v := evaluateChain(env, "t-stale", d, roleImplementer, 0, now)
+	if len(v.StalePools) == 0 || v.StalePools[0] != "antigravity" {
+		t.Fatalf("expected StalePools to include antigravity, got %+v", v.StalePools)
+	}
+	th := quotaThread()
+	plan := planFixture(th, nil, d, env, roleImplementer, quotaGuard{}, true, now)
+	if !strings.Contains(plan.JournalText, "stale quota: antigravity") {
+		t.Fatalf("expected stale quota note in JournalText, got %q", plan.JournalText)
+	}
+}

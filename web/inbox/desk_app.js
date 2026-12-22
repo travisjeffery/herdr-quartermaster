@@ -1179,6 +1179,7 @@
     const stat = (n, label, cls, title, onclick) => h('button', { type: 'button', class: `stat ${cls}${n ? '' : ' zero'}`, title, onclick }, h('span', { class: 'n', text: n }), label);
     const jump = (group) => () => { if (state.lens !== 'work') setLens('work'); const row = state.rows.find((r) => M.selectable(r) && (r.group === group || (group === 'you' && r.type === 'decision'))); if (row) select(row.key, { show: true }); };
     setKids($('posture'),
+      s.alerts ? stat(s.alerts, s.alerts === 1 ? 'alert' : 'alerts', 'you', 'Degraded or stale sources', jump('alerts')) : null,
       s.breakers ? h('span', { class: 'stat', title: 'Tasks paused by a circuit breaker after repeated failures' }, h('span', { class: 'n', text: s.breakers }), 'paused') : null,
       stat(s.needYou, 'need you', 'you', 'Go to the first decision (n)', jump('you')),
       stat(s.working, 'working', '', 'Agents working', jump('working')),
@@ -1207,7 +1208,8 @@
     const sig = JSON.stringify([state.sel, state.peek, state.lens, state.locked, !!state.snap, rows.map((r) => (r.type === 'header' ? [r.key, r.count, r.collapsed]
       : r.type === 'decision' ? [r.key, r.later, r.action.title, r.action.stop, r.action.question]
         : r.type === 'task' ? [r.key, r.row.title, M.subline(r.row), r.row.live]
-          : [r.key, r.unread, r.text]))]);
+          : r.type === 'health' ? [r.key, r.degraded?.state, r.degraded?.last_ok_at, r.degraded?.last_error]
+            : [r.key, r.unread, r.text]))]);
     if (sig === navSig) return;
     navSig = sig;
     const out = [];
@@ -1236,6 +1238,13 @@
         appendKids(el,
           h('div', { class: 'row-top' }, t.state === 'checks failing' ? h('span', { class: 'chip s-bad', text: 'failing' }) : null, h('span', { class: 'row-title', text: t.title }), h('span', { class: 'row-end', text: t.age })),
           h('div', { class: 'row-sub' }, t.live ? h('span', { class: 'live', text: t.live }) : M.subline(t)));
+      } else if (r.type === 'health') {
+        const d = r.degraded || {};
+        appendKids(el,
+          h('div', { class: 'row-top' }, h('span', { class: 'chip s-bad', text: d.state || 'stale' }),
+            h('span', { class: 'row-title', text: `${r.source || d.source || 'source'} ${d.state || 'degraded'}` }),
+            h('span', { class: 'row-end', text: d.last_ok_at ? M.ago(when(d.last_ok_at)) : '' })),
+          h('div', { class: 'row-sub', text: d.last_error || (d.bookmark_frozen ? 'bookmark frozen' : '') }));
       } else {
         appendKids(el,
           h('div', { class: 'row-top' }, r.kind === 'auto' ? h('span', { class: 'chip auto', text: 'ran itself' }) : null, h('span', { class: 'row-title', text: r.text }), h('span', { class: 'row-end', text: r.at ? clock(r.at) : '' })),
@@ -1456,6 +1465,7 @@
     const live = task ? M.sessionsByTask(state.sessions)[task] : null;
     const sig = JSON.stringify([
       shown, state.locked, state.busy, state.full, !!state.snap, state.online,
+      row?.type === 'health' ? row.degraded : null,
       action ? [M.actionID(action), action.title, action.question, action.evidence, action.details, action.command, action.answer, action.expires, M.choicesFor(action).map((c) => [c.number, c.label, c.description, c.recommended]), armedVerb(action), action.stop, M.takesText(action)] : null,
       row?.type === 'event' ? row.raw : null,
       entry ? [entry.sig, entry.error, entry.loading && !entry.data] : null,
@@ -1468,6 +1478,19 @@
     const inner = h('div', { class: 'focus-inner' });
     if (state.locked || (!row && !state.peek)) appendKids(inner, hero());
     else {
+      if (row?.type === 'health') {
+        const d = row.degraded || {};
+        const dl = h('dl', { class: 'facts' });
+        fact(dl, 'Source', text(d.source || row.source));
+        fact(dl, 'State', [text(d.state), d.bookmark_frozen ? 'bookmark frozen' : ''].filter(Boolean).join(' · '));
+        fact(dl, 'Last OK', d.last_ok_at ? `${M.ago(when(d.last_ok_at))} ago · ${stamp(when(d.last_ok_at))}` : 'never');
+        fact(dl, 'Detail', text(d.last_error));
+        fact(dl, 'Check', text(d.source) === 'quota' ? 'quartermaster router status' : '');
+        appendKids(inner, h('article', { class: 'card' },
+          h('div', { class: 'card-meta' }, h('span', { class: 'chip s-bad', text: d.state || 'stale' }), d.bookmark_frozen ? h('span', { class: 'cls', text: 'bookmark frozen' }) : null),
+          h('h2', { class: 'title', text: `${text(d.source || row.source)} readings ${text(d.state || 'degraded')}` }),
+          dl));
+      }
       if (action) appendKids(inner, decisionCard(action));
       if (row?.type === 'event') appendKids(inner, h('article', { class: 'card' }, h('div', { class: 'card-meta' }, h('span', { class: `chip${row.kind === 'auto' ? ' auto' : ''}`, text: row.kind === 'auto' ? 'ran without you' : row.kind === 'answered' ? 'answered' : row.kind === 'change' ? 'changed' : 'update' }), row.at ? h('span', { text: stamp(row.at) }) : null), linked(h('p', { class: 'question' }), row.text)));
       if (task) appendKids(inner, ...taskDetail(task, !!action));

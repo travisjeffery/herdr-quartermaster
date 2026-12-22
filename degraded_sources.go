@@ -645,6 +645,10 @@ func degradedSourcesForContext(cfg Config, st TickerState, now time.Time) []cont
 			cur.LastError = fmt.Sprintf("quota reading stale (last ok %s, max %s)", ago(*cur.LastOKAt, now), quotaMaxAge)
 			bySource[SourceQuota] = cur
 		}
+	} else if !ok {
+		if h, stale := staleQuotaSnapshotSource(now); stale {
+			bySource[SourceQuota] = h
+		}
 	}
 
 	var out []contextDegradedSource
@@ -675,4 +679,28 @@ func degradedSourcesForContext(cfg Config, st TickerState, now time.Time) []cont
 		return out[i].Source < out[j].Source
 	})
 	return out
+}
+
+// staleQuotaSnapshotSource checks quota.json when source-health.json has no
+// quota entry yet, surfacing prolonged staleness past quotaMaxAge (6h).
+func staleQuotaSnapshotSource(now time.Time) (SourceHealth, bool) {
+	b, err := os.ReadFile(piQuotaSnapshotPath())
+	if err != nil {
+		return SourceHealth{}, false
+	}
+	var snap quotaSnapshot
+	if json.Unmarshal(b, &snap) != nil || snap.GeneratedAt.IsZero() {
+		return SourceHealth{}, false
+	}
+	if now.Sub(snap.GeneratedAt) <= quotaMaxAge {
+		return SourceHealth{}, false
+	}
+	u := snap.GeneratedAt.UTC()
+	return SourceHealth{
+		Source:         SourceQuota,
+		State:          SourceStateStale,
+		LastOKAt:       &u,
+		LastError:      fmt.Sprintf("quota snapshot stale (last ok %s, max %s)", ago(snap.GeneratedAt, now), quotaMaxAge),
+		BookmarkFrozen: true,
+	}, true
 }

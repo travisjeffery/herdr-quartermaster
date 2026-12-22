@@ -855,4 +855,21 @@ check("parseResetAtMs clock rolls a day", parseResetAtMs("resets 9:40am", new Da
   new Date(2026, 11, 21, 9, 40).getTime());
 check("parseResetAtMs none", parseResetAtMs("429 Too Many Requests", now), null);
 
+// Stale-reading visibility on router gates: when a gate acts on a stale
+// reading (as opposed to an absent/unread one), it says so in why and
+// stale_gates.
+const staleOnlyAgy = quota(90, null, null, { agy: { ageMs: 7 * 3600_000 } });
+const stalePrimary = route({ quota: staleOnlyAgy });
+check("stale primary gate says stale-quota in why", stalePrimary.why, "antigravity:stale-quota");
+check("stale primary gate records stale_gates", stalePrimary.stale_gates, ["antigravity"]);
+check("stale primary gate persists stale_gates in state", stalePrimary.state?.stale_gates, ["antigravity"]);
+
+const staleRoutine = route({ seat: "routine", quota: staleAgy });
+check("routine budget gate records stale_gates when skipping stale reading", staleRoutine.stale_gates, ["antigravity"]);
+
+const lowThenStale = route({ quota: quota(5, 80, null) });
+const heldWithStale = route({ quota: staleOnlyAgy, state: lowThenStale.state });
+check("holding gate says holding-stale-quota when held provider is stale", heldWithStale.why, "claude:holding-stale-quota");
+check("holding gate records stale_gates", heldWithStale.stale_gates, ["antigravity"]);
+
 console.log("pi-router: " + passed + " passed");

@@ -463,9 +463,10 @@ type inboxSnapshot struct {
 	Fleet            []inboxFleetThread     `json:"fleet,omitempty"`
 	FleetCounts      inboxFleetCounts       `json:"fleet_counts,omitempty"`
 	Desk             *inboxDeskSummary      `json:"desk,omitempty"`
-	Profiles         []contextProfile       `json:"profiles,omitempty"`
-	Breakers         []string               `json:"breakers,omitempty"`
-	TaskIndex        *inboxTaskLinkIndex    `json:"task_index,omitempty"`
+	Profiles         []contextProfile        `json:"profiles,omitempty"`
+	Breakers         []string                `json:"breakers,omitempty"`
+	DegradedSources  []contextDegradedSource `json:"degraded_sources,omitempty"`
+	TaskIndex        *inboxTaskLinkIndex     `json:"task_index,omitempty"`
 	Catchup          *Catchup               `json:"catchup,omitempty"`
 
 	ParkedSummary string       `json:"-"`
@@ -1238,6 +1239,16 @@ func (s *tapServer) buildInboxBase(ctx context.Context, now time.Time, gen uint6
 	progress := computeChildProgressForParents(live, staleSource, closedTasks)
 	profiles, _ := buildContextProfiles(s.fullCfg, nil, true)
 	snap.Profiles, snap.Breakers = profiles.Profiles, profiles.Breakers
+	if degraded := degradedSourcesForContext(s.fullCfg, TickerState{}, now); len(degraded) > 0 {
+		snap.DegradedSources = degraded
+		for _, d := range degraded {
+			msg := fmt.Sprintf("%s %s", d.Source, d.State)
+			if d.LastError != "" {
+				msg += ": " + d.LastError
+			}
+			snap.Warnings = append(snap.Warnings, msg)
+		}
+	}
 
 	runtimeFn := inspectWorkerRuntime
 	if s.inbox != nil && s.inbox.workerRuntime != nil {

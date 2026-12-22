@@ -603,12 +603,29 @@ function freshReadingFor(quota, ref) {
   return freshReadingForProvider(quota, poolOf(ref));
 }
 
-function buildState(chosen, why, nowMs, quota, lowQuota, cooldowns) {
+function staleReadingForProvider(quota, prov) {
+  if (!quota || typeof quota !== "object" || !prov) return null;
+  const p = String(prov).toLowerCase();
+  const direct = quota[p];
+  if (direct && !direct.fresh) return direct;
+  const key = quotaKeyForProvider(p);
+  if (key && key !== p) {
+    const aliased = quota[key];
+    if (aliased && !aliased.fresh) return aliased;
+  }
+  return null;
+}
+
+function staleReadingFor(quota, ref) {
+  return staleReadingForProvider(quota, poolOf(ref));
+}
+
+function buildState(chosen, why, nowMs, quota, lowQuota, cooldowns, staleGates = []) {
   const cleanedLow = sortedRecord(lowQuota);
   const cleanedCooldowns = sortedRecord(cooldowns);
   const firstReset =
     Object.values(cleanedLow).find((e) => typeof e?.tight_resets_at === "string")?.tight_resets_at ?? null;
-  return {
+  const out = {
     model: chosen,
     provider: providerOf(chosen),
     side: sideOf(chosen),
@@ -621,6 +638,10 @@ function buildState(chosen, why, nowMs, quota, lowQuota, cooldowns) {
     cooldowns: cleanedCooldowns,
     tight_resets_at: firstReset,
   };
+  if (staleGates.length > 0) {
+    out.stale_gates = [...staleGates];
+  }
+  return out;
 }
 
 // decideRoute picks the physical model ("provider/id") and any per-model
@@ -691,6 +712,10 @@ export function decideRoute(input) {
 
   // Clear expired cooldowns and quota cooldowns cleared by a strictly newer
   // fresh reading above that provider's effective recover_pct.
+  const staleGateSet = new Set();
+  const markStaleGate = (prov) => {
+    if (prov) staleGateSet.add(String(prov).toLowerCase());
+  };
   const recoveredCooldownProviders = new Set();
   for (const [prov, cd] of Object.entries(nextCooldowns)) {
     const untilMs = Date.parse(cd.until);
@@ -703,6 +728,9 @@ export function decideRoute(input) {
     if (cd.kind === "quota") {
       const sampleEntry = activeChain.find((e) => e.provider === prov);
       const reading = sampleEntry ? freshReadingFor(quota, sampleEntry.ref) : freshReadingForProvider(quota, prov);
+      if (!reading && (sampleEntry ? staleReadingFor(quota, sampleEntry.ref) : staleReadingForProvider(quota, prov))) {
+        markStaleGate(prov);
+      }
       const th = thresholdsFor(cfg, sampleEntry ? sampleEntry.ref : prov);
       if (reading && Number.isFinite(atMs) && reading.atMs > atMs && reading.headroom >= th.recover_pct) {
         delete nextCooldowns[prov];
@@ -768,6 +796,9 @@ export function decideRoute(input) {
       untilMs = nowMs + parsedResetMs;
     } else if (kind === "quota") {
       const r = freshReadingFor(quota, failedRef);
+      if (!r && staleReadingFor(quota, failedRef)) {
+        markStaleGate(failedProv);
+      }
       if (r && r.headroom <= failedTh.threshold_pct && r.tightResetsAtMs != null && r.tightResetsAtMs > nowMs) {
         untilMs = r.tightResetsAtMs;
       } else {
@@ -813,11 +844,13 @@ export function decideRoute(input) {
       why = "retry:all-providers-cooled-down";
     }
 
-    const next = buildState(chosenRef, why, nowMs, quota, nextLowQuota, nextCooldowns);
+    const staleGates = [...staleGateSet].sort();
+    const next = buildState(chosenRef, why, nowMs, quota, nextLowQuota, nextCooldowns, staleGates);
     return {
       model: chosenRef,
       thinkingLevel: chosenThinking,
       why,
+      ...(staleGates.length > 0 ? { stale_gates: staleGates } : {}),
       state: stateChanged(state, next) ? next : undefined,
     };
   }
@@ -832,13 +865,18 @@ export function decideRoute(input) {
     for (const entry of activeChain) {
       if (nextCooldowns[entry.provider]) continue;
       const q = evaluateQuota(entry, budgetLow);
+      if (!q.reading && staleReadingFor(quota, entry.ref)) {
+        markStaleGate(entry.provider);
+      }
       if (q.low || !q.reading || q.reading.headroom <= reserve || q.reading.exhaustsAtMs != null) continue;
       const why = "routine:" + sideOf(entry.ref) + ":in-budget";
-      const next = buildState(entry.ref, why, nowMs, quota, budgetLow, nextCooldowns);
+      const staleGates = [...staleGateSet].sort();
+      const next = buildState(entry.ref, why, nowMs, quota, budgetLow, nextCooldowns, staleGates);
       return {
         model: entry.ref,
         thinkingLevel: entry.thinkingLevel,
         why,
+        ...(staleGates.length > 0 ? { stale_gates: staleGates } : {}),
         state: input.reason !== "direct" && stateChanged(state, next) ? next : undefined,
       };
     }
@@ -870,7 +908,14 @@ export function decideRoute(input) {
       } else if (recoveredCooldownProviders.has(prov)) {
         why = side + ":cooldown-recovered";
       } else if (i === 0) {
-        why = q.reading ? side + ":headroom-ok" : side + ":no-fresh-quota";
+        if (q.reading) {
+          why = side + ":headroom-ok";
+        } else if (staleReadingFor(quota, entry.ref)) {
+          markStaleGate(prov);
+          why = side + ":stale-quota";
+        } else {
+          why = side + ":no-fresh-quota";
+        }
       } else {
         const prevSkippedCooling = activeChain.slice(0, i).some((m) => !!nextCooldowns[m.provider]);
         const prevSkippedLow = activeChain.slice(0, i).some((m) => !!nextLowQuota[m.provider]);
@@ -879,11 +924,25 @@ export function decideRoute(input) {
           const prevLowHasFresh = activeChain
             .slice(0, i)
             .some((m) => !!nextLowQuota[m.provider] && freshReadingFor(quota, m.ref) !== null);
-          why = prevLowHasFresh ? side + ":holding" : side + ":holding-no-fresh-quota";
+          const prevLowHasStale = !prevLowHasFresh && activeChain
+            .slice(0, i)
+            .some((m) => {
+              if (nextLowQuota[m.provider] && staleReadingFor(quota, m.ref) !== null) {
+                markStaleGate(m.provider);
+                return true;
+              }
+              return false;
+            });
+          why = prevLowHasFresh ? side + ":holding" : prevLowHasStale ? side + ":holding-stale-quota" : side + ":holding-no-fresh-quota";
         } else if (prevSkippedCooling) {
           why = side + ":failover-cooldown";
+        } else if (q.reading) {
+          why = side + ":primary-low";
+        } else if (staleReadingFor(quota, entry.ref)) {
+          markStaleGate(prov);
+          why = side + ":primary-low-stale-quota";
         } else {
-          why = q.reading ? side + ":primary-low" : side + ":primary-low-no-quota";
+          why = side + ":primary-low-no-quota";
         }
       }
       break;
@@ -920,7 +979,8 @@ export function decideRoute(input) {
     why = "routine:over-budget:" + why;
   }
 
-  const next = buildState(chosenEntry.ref, why, nowMs, quota, nextLowQuota, nextCooldowns);
+  const staleGates = [...staleGateSet].sort();
+  const next = buildState(chosenEntry.ref, why, nowMs, quota, nextLowQuota, nextCooldowns, staleGates);
   // State is branch state for agent-loop requests only; direct requests
   // neither read nor keep it.
   const keep = input.reason !== "direct" && stateChanged(state, next);
@@ -928,6 +988,7 @@ export function decideRoute(input) {
     model: chosenEntry.ref,
     thinkingLevel: chosenEntry.thinkingLevel,
     why,
+    ...(staleGates.length > 0 ? { stale_gates: staleGates } : {}),
     state: keep ? next : undefined,
   };
 }
