@@ -1,0 +1,9 @@
+[package]
+name = "qm-compat"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true

@@ -1,0 +1,10 @@
+[package]
+name = "qm-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+qm-store = { path = "../qm-store" }
+qm-compat = { path = "../qm-compat" }

@@ -1,0 +1,23 @@
+# Rust reimplementation of Quartermaster. See
+# docs/rust-reimplementation-plan.md for the design and the strangler
+# sequence. The Go binary stays the production quartermaster until a
+# phase ships; Rust pieces land as the separately-named
+# quartermaster-rs binary first.
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio-postgres = "0.7"
+deadpool-postgres = "0.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+clap = { version = "4", features = ["derive"] }
+sha2 = "0.10"
+hex = "0.4"
