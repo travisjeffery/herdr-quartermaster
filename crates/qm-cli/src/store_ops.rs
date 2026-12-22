@@ -2044,7 +2044,7 @@ async fn collect_parity_in_tx(
     if has_migrations {
         let row = client
             .query_one(
-                "SELECT COALESCE(MAX(version), 0) FROM qm_core.schema_migrations",
+                "SELECT COALESCE(MAX(version), 0)::bigint FROM qm_core.schema_migrations",
                 &[],
             )
             .await
