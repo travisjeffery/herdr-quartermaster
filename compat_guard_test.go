@@ -61,6 +61,7 @@ var compatGuardFiles = []string{
 	"testdata/protocol/",                                   // persisted state fixtures
 	"crates/qm-compat/",                                    // the Rust compatibility surface: the bead-to-task key mapping is its data, as in internal/compatjson
 	"docs/images/",                                         // screenshots, redrawn by scripts/demo/screenshots.sh
+	"docs/legacy-lessons-export.md",                        // verbatim export of the legacy lesson pool: a historical record, written in the vocabulary of its era
 }
 
 // compatGuardAllowed are the kept names, each an exact string or a narrow

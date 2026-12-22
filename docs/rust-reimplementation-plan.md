@@ -41,7 +41,7 @@ throughout — see Data and the revised strangler sequence.)
   | quota + router | ~3,700 | group (b) |
   | ticker | ~2,500 | TJ has already replaced its job with systemd timers in principle |
   | schedules | ~1,600 | core |
-  | memory retrieval | ~1,400 | group (b) |
+  | memory retrieval | ~1,400 | group (c) — decided drop 2026-12-22 |
   | dispatch | ~2,900 | core (incl. backend routing) |
   | herdr client | ~620 | core |
 
@@ -138,16 +138,22 @@ throughout — see Data and the revised strangler sequence.)
     verify evidence, the journal, and the lesson pool in one move;
     that deletion is a separate decision, not part of cutover.
 
-  **The one open conflict the clean slate creates: memories.** The
-  2026-12-22 memory-retrieval analysis (group (b) below) recommended
-  *keep, with auto-inject delivery* — and the v1 schema has no
-  memories table and the importer skips the pool entirely. The
-  clean slate as written silently drops a feature the same day's
-  analysis said to keep. Resolution is phase 2.5 below: a
-  `qm.memories` table + importer extension is ~a day of work if TJ
-  confirms keep; if he instead drops memory retrieval, the pool
-  still survives in the legacy archive. Either way it must be a
-  decision, not an omission. Sibling messaging (decided: keep,
+  **Memories: decided 2026-12-22 — drop.** The clean slate's v1
+  schema has no memories table and the importer skips the pool;
+  TJ confirmed that as the decision the same day, overruling the
+  2026-12-22 analysis's keep-with-auto-inject recommendation.
+  His reasoning: retrieval a worker has to be told to use does
+  not get used (measured: ~22% of offered keys ever fetched —
+  see group (b) below), and auto-inject was a patch on that
+  problem, not a fix. The harnesses already read their own
+  standing files proactively (CLAUDE.md / AGENTS.md / harness
+  memory files); durable lessons belong there, curated per repo,
+  not in a QM-side pool behind a fetch verb. Phase 2.5's memory
+  item is closed as *drop*. The pool is not deleted — it stays
+  in the legacy store, the archive of record — and a one-time
+  plain-text export of all 1,664 lessons lives at
+  `docs/legacy-lessons-export.md`, so the content stays mineable
+  when curating harness files. Sibling messaging (decided: keep,
   lite) has the same shape of gap — v1 has no messages table; its
   records land with the phase-5 migration that builds the verbs.
 
@@ -272,12 +278,18 @@ core reads, not a driver layer).
   per-person/per-repo prose; this is a shared, task-indexed lesson
   pool across all workers and repos. The 2026-12-22 follow-up
   analysis (measured costs below) superseded the defer
-  recommendation with: **keep, with auto-inject delivery** — the
-  cost is ~0.2% of orientation even in the most generous form, and
-  the December failure was the fetch rate, not the price. **But
-  the clean-slate v1 schema as built has no memories table** —
-  see the open conflict in Data and phase 2.5. TJ to confirm
-  keep-or-drop; the pool is safe in the legacy archive meanwhile.
+  recommendation with keep-with-auto-inject — and **TJ then
+  decided drop, 2026-12-22**: retrieval a worker has to be told
+  to use does not get used (the ~22% fetch rate below is the
+  evidence; auto-inject patched the symptom, not the cause),
+  while the harnesses already read their own standing files
+  (CLAUDE.md / AGENTS.md / harness memory) proactively. Durable
+  lessons belong in those files, curated per repo. The
+  clean-slate v1 schema has no memories table and the importer
+  does not carry the pool; phase 2.5's memory item is closed as
+  *drop*. The pool stays in the legacy archive, and a plain-text
+  export of all 1,664 lessons is at
+  `docs/legacy-lessons-export.md` for mining during curation.
   Token cost, measured 2026-12-21 against the live store: a lesson
   is a median 478 chars (~120 tokens, key + body; p90 746); the
   whole 1,664-lesson pool is ~850k chars (~212k tokens). A prime
@@ -320,6 +332,17 @@ rebuild the cost in a faster language.
   reasoning: routing can't work in a Herdr/harness setup, because
   the human driving a pane picks the harness and model, not a
   router. Quota *readings* stay in core — a human can still look.
+
+**Decided by TJ 2026-12-22 — moved from (b) to (c):**
+
+- **Memory retrieval (~1,400).** Removed. No `qm.memories` table,
+  no lesson import, no fetch verb: retrieval a worker has to be
+  told to use does not get used (~22% of offered keys fetched),
+  and the harnesses already read their standing files
+  proactively, so durable lessons belong in those files, curated
+  per repo. The pool stays in the legacy archive; a plain-text
+  export of all 1,664 lessons is at
+  `docs/legacy-lessons-export.md`.
 
 ## Sibling messaging under Herdr — decided, in store-and-forward form
 
@@ -456,18 +479,19 @@ store, which the import never modified.
 | 0 | Store/digest test harness: clone harness, digest fixtures, store-behaviour fixtures | **Done** (PRs #536/#537). The digest fixtures' role changes under the clean slate: from a runtime gate to the archival proof that legacy approvals *can* be re-verified against the retained legacy store |
 | 1 | Read path | **Done, then superseded.** Phase 1a `qm-compat` merged (archived under the clean slate); phase 1b's legacy-schema read path merged (PR #538) and was then rewritten onto the v1 schema by the clean-slate work — the doctor/tasks/task/catchup/schedules surface now reads `qm.*`, verified over imported data |
 | 2 | Task lifecycle writes | **Done on v1** (PR #539 + the clean-slate PR): create/note/status/claim/unclaim/labels/deps/unified holds/fenced leases, writer/reader split, live-write guard, close refused. The v1 schema, migration runner, and importer land in the same PR |
-| 2.5 | Importer completeness: `qm.memories` table + lesson import (if TJ confirms keep — see the open conflict in Data); a recorded decision on the archive-only sets (delegations, execution plans, verify_marks, journal, milestones, worker messages): either read-only archive tables in v1, or explicitly legacy-archive-only with the retention rule stated at cutover | 1–2 |
+| 2.5 | Importer completeness: the memory item is closed — TJ decided drop 2026-12-22, so no `qm.memories` table and no lesson import (the pool stays in the legacy archive; plain-text export at `docs/legacy-lessons-export.md`). What remains: a recorded decision on the archive-only sets (delegations, execution plans, verify_marks, journal, milestones, worker messages): either read-only archive tables in v1, or explicitly legacy-archive-only with the retention rule stated at cutover | 0–1 |
 | 3 | Close + verification, v1-native: the verifier chain writes real `qm.close_verdicts` rows (kinds verified/attested/operator), weak-criteria handling, attestation as a first-class verdict kind. No `accept*` port and no RLS guard to reproduce — the structural CHECK is already in the schema. Still the phase needing the strongest reviewer; nothing else scheduled against it | 5–8 |
-| 4 | Dispatch into Herdr + worktrees + session priming (the `task prime` successor, designed fresh, reading v1 — including memory auto-inject if 2.5 lands it) + focus; migrate the Claude/Codex hook call sites | 5–8 |
+| 4 | Dispatch into Herdr + worktrees + session priming (the `task prime` successor, designed fresh, reading v1) + focus; migrate the Claude/Codex hook call sites | 5–8 |
 | 5 | Review loop logic (tables and importer already done); schedules fully on the Rust runner + systemd timers; sibling messaging lite (migration 0002: messages table + verbs + prime delivery + Herdr doorbell); migrate the schedule scripts' call sites | 4–6, +2–3 sibling lite |
 | 6 | Cutover: run the importer against the live store, verify counts/hashes against the live baseline, migrate remaining call sites (QM skills, briefs, Muse's SSH/CLI route); legacy database retained as archive of record; Go binary stays installed as fallback for one full schedule cycle + one review cycle | 2–3 |
 
-Remaining core: **~17-27 agent-days**, plus ~2-3 sibling lite,
+Remaining core: **~16-26 agent-days**, plus ~2-3 sibling lite,
 plus **~5 for the board TUI** (kept by TJ's 2026-12-21 decision;
 a read-mostly terminal UI over the v1 read path, landing after
-cutover) — **~24-35 remaining, ~36-51 all-in** counting phases
+cutover) — **~23-34 remaining, ~35-50 all-in** counting phases
 0–2 as spent. The clean slate is why the all-in total fell from
-~38-56 despite adding phase 2.5: porting the 85-table legacy
+~38-56 despite adding phase 2.5 — itself trimmed ~a day when TJ
+closed its memory item as drop on 2026-12-22: porting the 85-table legacy
 schema's read/write surface (the bulk of old phases 1–2) and the
 RLS/`accept*` machinery (much of old phase 3) turned out to be
 more work than designing the 13-table schema and the importer
@@ -477,11 +501,12 @@ The 2026-12-21 decisions removed ~75,000 lines of group (b)
 routing) from the question entirely: they are (c), not backlog.
 MCP (~4,900) left (b) on 2026-12-21 by TJ's decision, joining
 the (c) list below; it was never in the total, so the total is
-unchanged. What remains in (b) - memory retrieval (recommendation
-recorded above, awaiting TJ's confirmation; the clean slate makes
-this decision load-bearing — see Data) and
-autoresearch/council/rollout - is ~2,100 lines and explicitly
-not in the total. Full parity with the Go system would still be
+unchanged. Memory retrieval
+left (b) on 2026-12-22 by TJ's decision (drop — see Data),
+joining the (c) list below; it was never in the total, so the
+total moves only through phase 2.5's trimmed estimate. What
+remains in (b) — autoresearch/council/rollout — is ~700 lines
+and explicitly not in the total. Full parity with the Go system would still be
 100+ agent-days and is not recommended — parity is how the
 rewrite inherits the overhead it exists to remove.
 
@@ -557,20 +582,22 @@ hard-requirement it replaces it with is faithful import +
 legacy retention (see Data). Phases 1–2 were re-based onto v1
 by that work; the phase table above is the revised sequence.
 
+**Decided 2026-12-22 (TJ): memory retrieval — drop.** No
+`qm.memories` table and no lesson import; phase 2.5's memory
+item is closed. Retrieval that has to be told to the harness
+does not get used (~22% fetch rate), while harnesses already
+read their standing files proactively — durable lessons belong
+in CLAUDE.md / AGENTS.md / harness memory, curated per repo.
+The pool remains in the legacy archive; a plain-text export of
+all 1,664 lessons is at `docs/legacy-lessons-export.md`.
+
 **Still open - TJ has not answered these yet:**
 
 1. **Where the line is on (c)**: autoresearch/council/rollout are
    listed as questions, not drops, only because they had real uses;
    everything else in (c) is a drop by the logic of the switch
    itself.
-2. **Memory retrieval — now load-bearing.** The 2026-12-22
-   analysis recommended keep with auto-inject delivery; the v1
-   schema as built has no memories table and the importer skips
-   the 1,664-lesson pool. Confirm keep (phase 2.5 adds the table
-   and the import) or drop (pool remains in the legacy archive
-   either way) — but the current state, silently unimplemented,
-   is the one outcome that isn't a decision.
-3. **Archive-only sets**: delegations, execution plans,
+2. **Archive-only sets**: delegations, execution plans,
    verify_marks, journal, milestones, worker messages — v1
    archive tables, or legacy-archive-only? Phase 2.5 records the
    call; the default until then is legacy-archive-only, which is
@@ -598,4 +625,4 @@ changed to a full rewrite. Current state, nothing live:
   this plan (schedules need a headless driver in any architecture).
   The timer units are the only piece that is purely the old scope;
   they can be committed as-is, held on the branch, or deleted —
-  TJ's call, bundled with decision 2/3 above.
+  TJ's call, bundled with decision 2 above.
