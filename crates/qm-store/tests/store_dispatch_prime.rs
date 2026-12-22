@@ -1,11 +1,12 @@
 use std::time::{Duration, SystemTime};
 
 use qm_store::{
-    build_evaluation_skeleton, clean_posix_path, parse_evaluation_json, ClaimTaskInput,
-    CloseOutcome, ConnectConfig, CreateTaskInput, DispatchMode, EvaluateCloseInput,
-    RecordDispatchInput, SetHoldInput, Store, StoreError, UnclaimTaskInput, WriteStore,
-    DEFAULT_PG_DB, DEFAULT_PG_SOCKET, DEFAULT_PG_USER, DERIVED_GOAL_CRITERION,
-    EVENT_TASK_DISPATCHED, VERDICT_KIND_VERIFIED,
+    build_evaluation_skeleton, clean_posix_path, parse_evaluation_json, AttachFenceState,
+    AttachFenceStatus, ClaimTaskInput, CloseOutcome, ConnectConfig, CreateTaskInput, DispatchMode,
+    EvaluateCloseInput, RecordDispatchAttachInput, RecordDispatchFailureInput, RecordDispatchInput,
+    SetHoldInput, Store, StoreError, UnclaimTaskInput, WriteStore, DEFAULT_PG_DB,
+    DEFAULT_PG_SOCKET, DEFAULT_PG_USER, DERIVED_GOAL_CRITERION, EVENT_TASK_DISPATCHED,
+    EVENT_TASK_DISPATCH_ATTACHED, VERDICT_KIND_VERIFIED,
 };
 use tokio_postgres::{Config as PgConfig, NoTls};
 
@@ -576,6 +577,357 @@ async fn dispatch_store_refusals_claim_fencing_and_recording() {
         .await
         .unwrap();
     assert!(events.iter().any(|e| e.kind == EVENT_TASK_DISPATCHED));
+
+    let _ = admin
+        .execute("SELECT pg_advisory_unlock($1)", &[&PHASE4_LOCK_KEY])
+        .await;
+}
+
+#[tokio::test]
+async fn attach_dispatch_matches_clean_shape_preserves_fencing_and_records_fence_state() {
+    use std::collections::BTreeSet;
+
+    let Some((store, writer, admin, _driver)) = setup_fresh_store(
+        "attach_dispatch_matches_clean_shape_preserves_fencing_and_records_fence_state",
+    )
+    .await
+    else {
+        return;
+    };
+
+    // 1. Clean baseline dispatch to compare exact event payload shape against.
+    let clean_task = writer
+        .create_task(&CreateTaskInput {
+            title: "Clean baseline".to_string(),
+            acceptance_criteria: "- Clean works\n".to_string(),
+            actor: "tj".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let clean_claim = writer
+        .claim_for_dispatch(&ClaimTaskInput {
+            task_id: clean_task.id.clone(),
+            actor: "agy".to_string(),
+            ttl_seconds: None,
+            now: None,
+        })
+        .await
+        .unwrap();
+    let _clean_rec = writer
+        .record_dispatch(&RecordDispatchInput {
+            task_id: clean_task.id.clone(),
+            actor: "agy".to_string(),
+            agent_name: clean_task.id.clone(),
+            agent_kind: "agy".to_string(),
+            model: Some("model-x".to_string()),
+            mode: DispatchMode::Work,
+            workspace_id: "w1".to_string(),
+            pane_id: "w1:p1".to_string(),
+            tab_id: Some("w1:t1".to_string()),
+            worktree_path: "/data/worktrees/demo/clean".to_string(),
+            branch: "tj/clean".to_string(),
+            claim_fencing: clean_claim.fencing,
+            now: None,
+        })
+        .await
+        .unwrap();
+
+    // 2. Simulated failed dispatch -> needs_me + unclaimed (fencing 1) -> attach_dispatch
+    //    re-claims monotonically (fencing 2), returns to in_progress, and writes an
+    //    indistinguishable `task.dispatched` payload + linked `task.dispatch_attached`.
+    let failed_task = writer
+        .create_task(&CreateTaskInput {
+            title: "Recover after failed dispatch".to_string(),
+            acceptance_criteria: "- Recovery works\n".to_string(),
+            actor: "tj".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let fail_claim = writer
+        .claim_for_dispatch(&ClaimTaskInput {
+            task_id: failed_task.id.clone(),
+            actor: "agy".to_string(),
+            ttl_seconds: None,
+            now: None,
+        })
+        .await
+        .unwrap();
+    writer
+        .record_dispatch_failure(&RecordDispatchFailureInput {
+            task_id: failed_task.id.clone(),
+            actor: "agy".to_string(),
+            agent_name: failed_task.id.clone(),
+            agent_kind: "agy".to_string(),
+            model: Some("model-x".to_string()),
+            mode: DispatchMode::Work,
+            workspace_id: "w2".to_string(),
+            pane_id: "w2:p1".to_string(),
+            tab_id: Some("w2:t1".to_string()),
+            worktree_path: "/data/worktrees/demo/recover".to_string(),
+            branch: "tj/recover".to_string(),
+            claim_fencing: fail_claim.fencing,
+            stage: "readiness".to_string(),
+            attempts: 3,
+            error: "agent_not_ready".to_string(),
+            now: None,
+        })
+        .await
+        .unwrap();
+    writer
+        .unclaim_task(&UnclaimTaskInput {
+            task_id: failed_task.id.clone(),
+            actor: "agy".to_string(),
+            expected_fencing: Some(fail_claim.fencing),
+        })
+        .await
+        .unwrap();
+
+    let digest_before = store
+        .task_verification_state(&failed_task.id)
+        .await
+        .unwrap()
+        .context_digest;
+    assert!(store
+        .latest_dispatch(&failed_task.id)
+        .await
+        .unwrap()
+        .is_none());
+
+    let attached = writer
+        .attach_dispatch(&RecordDispatchAttachInput {
+            dispatch: RecordDispatchInput {
+                task_id: failed_task.id.clone(),
+                actor: "agy".to_string(),
+                agent_name: failed_task.id.clone(),
+                agent_kind: "agy".to_string(),
+                model: Some("model-x".to_string()),
+                mode: DispatchMode::Work,
+                workspace_id: "w2".to_string(),
+                pane_id: "w2:p1".to_string(),
+                tab_id: Some("w2:t1".to_string()),
+                worktree_path: "/data/worktrees/demo/recover".to_string(),
+                branch: "tj/recover".to_string(),
+                claim_fencing: 0,
+                now: None,
+            },
+            ttl_seconds: None,
+            fence: AttachFenceState::armed(
+                Some(5555),
+                "QUARTERMASTER_TASK verified in pane w2:p1 (agy pid 5555)",
+            ),
+        })
+        .await
+        .unwrap();
+
+    assert!(attached.acquired_new_claim);
+    assert_eq!(attached.dispatch.claim_fencing, 2);
+    assert_eq!(attached.dispatch.pane_id, "w2:p1");
+
+    // Verify exact shape parity between clean and attached `task.dispatched` event payloads.
+    let clean_ev = store
+        .list_events(0, Some("task"), Some(&clean_task.id), 50)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == EVENT_TASK_DISPATCHED)
+        .expect("clean task.dispatched");
+    let failed_events = store
+        .list_events(0, Some("task"), Some(&failed_task.id), 50)
+        .await
+        .unwrap();
+    let attach_dispatch_ev = failed_events
+        .iter()
+        .find(|e| e.kind == EVENT_TASK_DISPATCHED)
+        .expect("attached task.dispatched");
+    let clean_keys: BTreeSet<&str> = clean_ev
+        .payload
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let attach_keys: BTreeSet<&str> = attach_dispatch_ev
+        .payload
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        attach_keys, clean_keys,
+        "attached task.dispatched must have identical payload keys to clean dispatch"
+    );
+
+    let linked_ev = failed_events
+        .iter()
+        .find(|e| e.kind == EVENT_TASK_DISPATCH_ATTACHED)
+        .expect("linked task.dispatch_attached");
+    assert_eq!(linked_ev.event_id, attached.attach_event_id);
+    assert_eq!(
+        linked_ev.payload["dispatch_event_id"].as_str(),
+        Some(attached.dispatch.event_id.as_str())
+    );
+    assert_eq!(linked_ev.payload["pane_id"], "w2:p1");
+    assert_eq!(linked_ev.payload["fence_state"], "armed");
+    assert_eq!(linked_ev.payload["fence_armed"], true);
+
+    let failed_detail = store.task_detail(&failed_task.id, 10).await.unwrap();
+    assert_eq!(failed_detail.status, "in_progress");
+    assert_eq!(failed_detail.claim.claimed_by, "agy");
+    assert_eq!(failed_detail.claim.fencing, 2);
+    assert_eq!(
+        failed_detail.latest_dispatch.as_ref().unwrap().pane_id,
+        "w2:p1"
+    );
+    assert_eq!(
+        store
+            .task_verification_state(&failed_task.id)
+            .await
+            .unwrap()
+            .context_digest,
+        digest_before,
+        "DISPATCH attach note must not alter evaluation_context_digest"
+    );
+
+    // 3. Bare manual claim (fencing 3) preserved verbatim on attach with unarmed fence.
+    let manual_task = writer
+        .create_task(&CreateTaskInput {
+            title: "Manual bare claim recovery".to_string(),
+            actor: "tj".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let c = writer
+            .claim_task(&ClaimTaskInput {
+                task_id: manual_task.id.clone(),
+                actor: "agy".to_string(),
+                ttl_seconds: None,
+                now: None,
+            })
+            .await
+            .unwrap();
+        writer
+            .unclaim_task(&UnclaimTaskInput {
+                task_id: manual_task.id.clone(),
+                actor: "agy".to_string(),
+                expected_fencing: Some(c.claim.fencing),
+            })
+            .await
+            .unwrap();
+    }
+    let bare = writer
+        .claim_task(&ClaimTaskInput {
+            task_id: manual_task.id.clone(),
+            actor: "agy".to_string(),
+            ttl_seconds: Some(3600),
+            now: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(bare.claim.fencing, 3);
+    let orig_expires = bare.claim.expires_at.clone();
+
+    let manual_attached = writer
+        .attach_dispatch(&RecordDispatchAttachInput {
+            dispatch: RecordDispatchInput {
+                task_id: manual_task.id.clone(),
+                actor: "agy".to_string(),
+                agent_name: manual_task.id.clone(),
+                agent_kind: "agy".to_string(),
+                model: None,
+                mode: DispatchMode::Work,
+                workspace_id: "w3".to_string(),
+                pane_id: "w3:p1".to_string(),
+                tab_id: Some("w3:t1".to_string()),
+                worktree_path: "/data/worktrees/demo/manual".to_string(),
+                branch: "tj/manual".to_string(),
+                claim_fencing: 0,
+                now: None,
+            },
+            ttl_seconds: None,
+            fence: AttachFenceState::unarmed(
+                Some(7777),
+                "QUARTERMASTER_TASK could not be armed on already-running pane w3:p1: not set in agy pid 7777 environment",
+            ),
+        })
+        .await
+        .unwrap();
+    assert!(!manual_attached.acquired_new_claim);
+    assert_eq!(manual_attached.dispatch.claim_fencing, 3);
+    assert_eq!(manual_attached.fence.status, AttachFenceStatus::Unarmed);
+    assert!(!manual_attached.fence.armed);
+
+    let manual_detail = store.task_detail(&manual_task.id, 10).await.unwrap();
+    assert_eq!(manual_detail.claim.fencing, 3);
+    assert_eq!(manual_detail.claim.expires_at, orig_expires);
+    assert!(manual_detail
+        .notes
+        .iter()
+        .any(|n| n.body.contains("fence=unarmed")
+            && n.body.contains("QUARTERMASTER_TASK could not be armed")));
+
+    // 4. Conflicting pane or worktree owned by another active task refuses cleanly.
+    let bystander = writer
+        .create_task(&CreateTaskInput {
+            title: "Bystander task".to_string(),
+            actor: "tj".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let pane_conflict = writer
+        .attach_dispatch(&RecordDispatchAttachInput {
+            dispatch: RecordDispatchInput {
+                task_id: bystander.id.clone(),
+                actor: "agy".to_string(),
+                agent_name: bystander.id.clone(),
+                agent_kind: "agy".to_string(),
+                model: None,
+                mode: DispatchMode::Work,
+                workspace_id: "w2".to_string(),
+                pane_id: "w2:p1".to_string(),
+                tab_id: Some("w2:t1".to_string()),
+                worktree_path: "/data/worktrees/demo/bystander".to_string(),
+                branch: "tj/bystander".to_string(),
+                claim_fencing: 0,
+                now: None,
+            },
+            ttl_seconds: None,
+            fence: AttachFenceState::unverified("unavailable"),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(pane_conflict, StoreError::Conflict(_)));
+    assert!(pane_conflict.to_string().contains(&failed_task.id));
+
+    let wt_conflict = writer
+        .attach_dispatch(&RecordDispatchAttachInput {
+            dispatch: RecordDispatchInput {
+                task_id: bystander.id.clone(),
+                actor: "agy".to_string(),
+                agent_name: bystander.id.clone(),
+                agent_kind: "agy".to_string(),
+                model: None,
+                mode: DispatchMode::Work,
+                workspace_id: "w9".to_string(),
+                pane_id: "w9:p1".to_string(),
+                tab_id: Some("w9:t1".to_string()),
+                worktree_path: "/data/worktrees/demo/recover".to_string(),
+                branch: "tj/bystander".to_string(),
+                claim_fencing: 0,
+                now: None,
+            },
+            ttl_seconds: None,
+            fence: AttachFenceState::unverified("unavailable"),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(wt_conflict, StoreError::Conflict(_)));
+    assert!(wt_conflict.to_string().contains(&failed_task.id));
 
     let _ = admin
         .execute("SELECT pg_advisory_unlock($1)", &[&PHASE4_LOCK_KEY])

@@ -11,8 +11,8 @@ use tokio::time::timeout;
 use crate::error::HerdrError;
 use crate::protocol::{
     evaluate_agent_readiness, resolve_socket_path, AgentInfo, AgentReadiness, OpenedTab,
-    OpenedWorkspace, PaneInfo, RpcRequest, RpcResponse, StartedAgent, TabInfo, WorkspaceInfo,
-    WorktreeInfo, RPC_CLIENT_ID,
+    OpenedWorkspace, PaneInfo, PaneProcessInfo, RpcRequest, RpcResponse, StartedAgent, TabInfo,
+    WorkspaceInfo, WorktreeInfo, RPC_CLIENT_ID,
 };
 
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -426,6 +426,38 @@ impl HerdrSocketClient {
         }
         let out: Out = decode_result("pane.list", res)?;
         Ok(out.panes)
+    }
+
+    pub async fn pane_get(&self, pane_id: &str) -> Result<PaneInfo, HerdrError> {
+        let res = self
+            .call(
+                "pane.get",
+                json!({ "pane_id": pane_id }),
+                self.default_timeout,
+            )
+            .await?;
+        #[derive(serde::Deserialize)]
+        struct Out {
+            pane: PaneInfo,
+        }
+        let out: Out = decode_result("pane.get", res)?;
+        Ok(out.pane)
+    }
+
+    pub async fn pane_process_info(&self, pane_id: &str) -> Result<PaneProcessInfo, HerdrError> {
+        let res = self
+            .call(
+                "pane.process_info",
+                json!({ "pane_id": pane_id }),
+                self.default_timeout,
+            )
+            .await?;
+        #[derive(serde::Deserialize)]
+        struct Out {
+            process_info: PaneProcessInfo,
+        }
+        let out: Out = decode_result("pane.process_info", res)?;
+        Ok(out.process_info)
     }
 
     pub async fn pane_focus(&self, pane_id: &str) -> Result<(), HerdrError> {

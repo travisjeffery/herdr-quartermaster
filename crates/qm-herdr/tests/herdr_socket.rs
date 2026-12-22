@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use qm_herdr::{
-    evaluate_agent_readiness, list_git_worktrees, prepare_task_worktree, start_and_deliver_prompt,
-    AgentReadiness, HerdrBackend, HerdrError, HerdrSocketClient, LaunchFailureStage,
-    OpenPaneRequest, ReadinessPolicy, SocketHerdrBackend, StartAgentRequest,
+    evaluate_agent_readiness, git_common_dir, inspect_git_checkout, list_git_worktrees,
+    prepare_task_worktree, start_and_deliver_prompt, AgentReadiness, HerdrBackend, HerdrError,
+    HerdrSocketClient, LaunchFailureStage, OpenPaneRequest, PaneFenceProbe, ReadinessPolicy,
+    SocketHerdrBackend, StartAgentRequest,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -861,4 +862,250 @@ async fn start_and_deliver_prompt_never_ready_fails_within_bounded_timeout() {
         elapsed < Duration::from_secs(2),
         "bounded timeout should fail promptly, elapsed={elapsed:?}"
     );
+}
+
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[tokio::test]
+async fn socket_backend_inspect_pane_probes_live_fence_and_handles_missing_and_fallback() {
+    let armed_child = ChildGuard(
+        Command::new("sleep")
+            .arg("30")
+            .env("QUARTERMASTER_TASK", "t-armed1")
+            .spawn()
+            .expect("spawn armed sleep helper"),
+    );
+    let unarmed_child = ChildGuard(
+        Command::new("sleep")
+            .arg("30")
+            .env_remove("QUARTERMASTER_TASK")
+            .spawn()
+            .expect("spawn unarmed sleep helper"),
+    );
+    let armed_pid = armed_child.0.id();
+    let unarmed_pid = unarmed_child.0.id();
+
+    let srv = FakeHerdrServer::start(
+        "inspect-pane",
+        Arc::new(move |method, params| match method {
+            "pane.get" => match params["pane_id"].as_str().unwrap_or("") {
+                "w1:p1" => Ok(json!({
+                    "type": "pane_info",
+                    "pane": {
+                        "pane_id": "w1:p1",
+                        "workspace_id": "w1",
+                        "tab_id": "w1:t1",
+                        "agent": "agy",
+                        "agent_status": "working",
+                        "cwd": "/data/worktrees/repo/t-armed1",
+                        "foreground_cwd": "/data/worktrees/repo/t-armed1",
+                        "focused": false
+                    }
+                })),
+                "w2:p1" => Ok(json!({
+                    "type": "pane_info",
+                    "pane": {
+                        "pane_id": "w2:p1",
+                        "workspace_id": "w2",
+                        "tab_id": "w2:t1",
+                        "agent": "agy",
+                        "agent_status": "idle",
+                        "cwd": "/data/worktrees/repo/t-unarm1",
+                        "focused": false
+                    }
+                })),
+                "w3:p1" => Ok(json!({
+                    "type": "pane_info",
+                    "pane": {
+                        "pane_id": "w3:p1",
+                        "workspace_id": "w3",
+                        "tab_id": "w3:t1",
+                        "agent": "claude",
+                        "agent_status": "idle",
+                        "cwd": "/data/worktrees/repo/t-unver1",
+                        "focused": false
+                    }
+                })),
+                _ => Err(("pane_not_found", "no such pane")),
+            },
+            "agent.list" => Ok(json!({
+                "type": "agent_list",
+                "agents": [{
+                    "name": "t-armed1",
+                    "agent": "agy",
+                    "agent_status": "working",
+                    "pane_id": "w1:p1",
+                    "tab_id": "w1:t1",
+                    "workspace_id": "w1",
+                    "cwd": "/data/worktrees/repo/t-armed1"
+                }]
+            })),
+            "workspace.get" => {
+                let ws = params["workspace_id"].as_str().unwrap_or("");
+                Ok(json!({
+                    "type": "workspace_info",
+                    "workspace": {
+                        "workspace_id": ws,
+                        "label": if ws == "w1" { "t-armed1" } else { "" },
+                        "focused": false,
+                        "pane_count": 1,
+                        "tab_count": 1,
+                        "active_tab_id": format!("{ws}:t1")
+                    }
+                }))
+            }
+            "pane.process_info" => match params["pane_id"].as_str().unwrap_or("") {
+                "w1:p1" => Ok(json!({
+                    "type": "pane_process_info",
+                    "process_info": {
+                        "pane_id": "w1:p1",
+                        "shell_pid": armed_pid,
+                        "foreground_process_group_id": armed_pid,
+                        "foreground_processes": [{
+                            "pid": armed_pid,
+                            "name": "agy",
+                            "cmdline": "agy --model model-x",
+                            "argv": ["agy", "--model", "model-x"],
+                            "cwd": "/data/worktrees/repo/t-armed1"
+                        }]
+                    }
+                })),
+                "w2:p1" => Ok(json!({
+                    "type": "pane_process_info",
+                    "process_info": {
+                        "pane_id": "w2:p1",
+                        "shell_pid": unarmed_pid,
+                        "foreground_process_group_id": unarmed_pid,
+                        "foreground_processes": [{
+                            "pid": unarmed_pid,
+                            "name": "agy",
+                            "cmdline": "agy",
+                            "argv": ["agy"],
+                            "cwd": "/data/worktrees/repo/t-unarm1"
+                        }]
+                    }
+                })),
+                _ => Err(("unknown_method", "pane.process_info unsupported")),
+            },
+            _ => Err(("unknown_method", "unsupported")),
+        }),
+    )
+    .await;
+
+    let backend = SocketHerdrBackend::new(HerdrSocketClient::new(&srv.socket_path));
+
+    // Missing pane returns Ok(None).
+    assert!(backend.inspect_pane("w999:p9").await.unwrap().is_none());
+
+    // Armed pane observes QUARTERMASTER_TASK and argv model.
+    let armed = backend
+        .inspect_pane("w1:p1")
+        .await
+        .unwrap()
+        .expect("w1:p1 must exist");
+    assert_eq!(armed.workspace_id, "w1");
+    assert_eq!(armed.tab_id.as_deref(), Some("w1:t1"));
+    assert_eq!(armed.agent_name.as_deref(), Some("t-armed1"));
+    assert_eq!(armed.agent_kind.as_deref(), Some("agy"));
+    assert_eq!(armed.foreground_argv, vec!["agy", "--model", "model-x"]);
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        armed.env_probe,
+        PaneFenceProbe::Observed {
+            value: Some("t-armed1".to_string()),
+            pid: Some(armed_pid),
+            process: "agy".to_string(),
+        }
+    );
+
+    // Unarmed pane explicitly observes absence of QUARTERMASTER_TASK.
+    let unarmed = backend
+        .inspect_pane("w2:p1")
+        .await
+        .unwrap()
+        .expect("w2:p1 must exist");
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        unarmed.env_probe,
+        PaneFenceProbe::Observed {
+            value: None,
+            pid: Some(unarmed_pid),
+            process: "agy".to_string(),
+        }
+    );
+
+    // Missing pane.process_info surfaces Unavailable rather than assuming armed.
+    let unverified = backend
+        .inspect_pane("w3:p1")
+        .await
+        .unwrap()
+        .expect("w3:p1 must exist");
+    assert!(matches!(
+        unverified.env_probe,
+        PaneFenceProbe::Unavailable { .. }
+    ));
+
+    // Fallback to pane.list when pane.get returns unknown_method.
+    let fallback_srv = FakeHerdrServer::start(
+        "inspect-fallback",
+        Arc::new(|method, _params| match method {
+            "pane.list" => Ok(json!({
+                "type": "pane_list",
+                "panes": [{
+                    "pane_id": "w7:p2",
+                    "workspace_id": "w7",
+                    "tab_id": "w7:t2",
+                    "agent": "codex",
+                    "cwd": "/data/worktrees/repo/t-fb0001"
+                }]
+            })),
+            "agent.list" => Ok(json!({ "type": "agent_list", "agents": [] })),
+            "workspace.list" => Ok(json!({ "type": "workspace_list", "workspaces": [] })),
+            _ => Err(("unknown_method", "unsupported")),
+        }),
+    )
+    .await;
+    let fb_backend = SocketHerdrBackend::new(HerdrSocketClient::new(&fallback_srv.socket_path));
+    assert!(fb_backend.inspect_pane("w7:p9").await.unwrap().is_none());
+    let fb = fb_backend
+        .inspect_pane("w7:p2")
+        .await
+        .unwrap()
+        .expect("pane.list fallback should find w7:p2");
+    assert_eq!(fb.workspace_id, "w7");
+    assert_eq!(fb.agent_kind.as_deref(), Some("codex"));
+}
+
+#[test]
+fn inspect_git_checkout_resolves_linked_worktree_branch_and_shared_common_dir() {
+    let tmp = scratch_dir("git-checkout");
+    let repo = tmp.join("demo-repo");
+    let other_repo = tmp.join("other-repo");
+    let wt_root = tmp.join("worktrees");
+    init_scratch_git_repo(&repo);
+    init_scratch_git_repo(&other_repo);
+
+    let prep =
+        prepare_task_worktree(&repo, &wt_root, "tj/", "main", "t-1a2b3c", "Inspect").unwrap();
+    let subdir = prep.path.join("nested/dir");
+    fs::create_dir_all(&subdir).unwrap();
+
+    let from_subdir = inspect_git_checkout(&subdir).expect("linked worktree subdir should inspect");
+    assert_eq!(
+        fs::canonicalize(&from_subdir.toplevel).unwrap(),
+        fs::canonicalize(&prep.path).unwrap()
+    );
+    assert!(from_subdir.is_linked_worktree);
+    assert_eq!(from_subdir.branch.as_deref(), Some(prep.branch.as_str()));
+    assert_eq!(Some(from_subdir.common_dir.clone()), git_common_dir(&repo));
+    assert_ne!(Some(from_subdir.common_dir), git_common_dir(&other_repo));
+
+    let _ = fs::remove_dir_all(&tmp);
 }

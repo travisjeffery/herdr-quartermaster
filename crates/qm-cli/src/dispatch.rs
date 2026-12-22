@@ -2,13 +2,16 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use qm_herdr::{
-    ensure_agy_trusted_workspace_for_agent, prepare_task_worktree, start_and_deliver_prompt,
-    HerdrBackend, HerdrError, LaunchFailureStage, OpenPaneRequest, ReadinessPolicy,
+    canonical_or_clean_path, ensure_agy_trusted_workspace_for_agent, git_common_dir,
+    inspect_git_checkout, list_git_worktrees, prepare_task_worktree, start_and_deliver_prompt,
+    HerdrBackend, HerdrError, LaunchFailureStage, OpenPaneRequest, PaneFenceProbe, ReadinessPolicy,
     StartAgentRequest, WorktreePrep, DEFAULT_AGENT_START_TIMEOUT_MS,
 };
 use qm_store::{
-    agent_name_for_task, resolve_repo_path, short_title, validate_agent_kind, validate_claim_ttl,
-    ClaimTaskInput, ConfigError, DispatchMode, DispatchRecord, DomainError, QmConfig,
+    agent_name_for_task, branch_for_task, clean_posix_path, detect_foreign_task_id,
+    extract_model_from_argv, is_branch_for_task, is_verify_agent_name_for_task, resolve_repo_path,
+    short_title, validate_agent_kind, validate_claim_ttl, AttachFenceState, ClaimTaskInput,
+    ConfigError, DispatchMode, DispatchRecord, DomainError, QmConfig, RecordDispatchAttachInput,
     RecordDispatchFailureInput, RecordDispatchInput, Store, StoreError, UnclaimTaskInput,
     WriteStore, QM_WORKER_TASK_ENV,
 };
@@ -116,6 +119,23 @@ pub struct DispatchRequest {
     pub notes_limit: i64,
 }
 
+/// Parameters for `quartermaster-rs dispatch <id> --attach <pane_id>`.
+#[derive(Debug, Clone)]
+pub struct AttachDispatchRequest {
+    pub task_id: String,
+    pub pane_id: String,
+    pub agent_kind: Option<String>,
+    pub model: Option<String>,
+    pub mode: DispatchMode,
+    pub focus: bool,
+    pub actor: Option<String>,
+    pub ttl_seconds: Option<i64>,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Structured output returned by `quartermaster-rs dispatch <id>`.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct DispatchOutput {
@@ -138,6 +158,12 @@ pub struct DispatchOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_id: Option<String>,
     pub focused: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub attached: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attach_event_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fence: Option<AttachFenceState>,
 }
 
 /// Structured output returned by `quartermaster-rs focus <id>`.
@@ -601,6 +627,9 @@ async fn launch_claimed_task(
         claim_fencing: record.claim_fencing,
         event_id: Some(record.event_id),
         focused: ctx.focus,
+        attached: false,
+        attach_event_id: None,
+        fence: None,
     })
 }
 
@@ -653,7 +682,579 @@ fn already_running_output(
             .unwrap_or(current_fencing),
         event_id: recorded.map(|d| d.event_id),
         focused,
+        attached: false,
+        attach_event_id: None,
+        fence: None,
     }
+}
+
+/// Orchestrates `dispatch <id> --attach <pane_id>`:
+///
+/// Binds an existing Herdr pane and its worktree to the caller's claim for
+/// `<id>` (reusing an active claim held by the same actor with its exact
+/// fencing token, or acquiring a fresh claim if unclaimed after a failed
+/// dispatch) and writes the same `task.dispatched` record a clean dispatch
+/// writes, plus a linked `task.dispatch_attached` event and `DISPATCH:` note
+/// capturing the bound pane identity and `QUARTERMASTER_TASK` fence state.
+pub async fn execute_dispatch_attach(
+    writer: &WriteStore,
+    cfg: &QmConfig,
+    worktree_root: &Path,
+    herdr: &dyn HerdrBackend,
+    req: &AttachDispatchRequest,
+) -> Result<DispatchOutput, CliError> {
+    let pane_id = req.pane_id.trim();
+    if pane_id.is_empty() {
+        return Err(DomainError::InvalidInput(
+            "--attach requires a non-empty Herdr pane ID".to_string(),
+        )
+        .into());
+    }
+    if let Some(ttl) = req.ttl_seconds {
+        validate_claim_ttl(ttl)?;
+    }
+
+    let explicit_agent_kind = match req
+        .agent_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(validate_agent_kind(raw)?),
+        None => None,
+    };
+
+    let task = writer.task_detail(&req.task_id, 0).await?;
+    if task.status == "closed" {
+        return Err(StoreError::InvalidTransition(format!(
+            "cannot attach dispatch to closed task {}",
+            task.id
+        ))
+        .into());
+    }
+
+    // Verify the named pane exists in Herdr and gather its workspace, agent,
+    // cwd, and live process fence probe.
+    let Some(pane) = herdr.inspect_pane(pane_id).await? else {
+        return Err(HerdrError::InvalidInput(format!(
+            "cannot attach task {} to pane {pane_id}: pane does not exist in Herdr",
+            task.id
+        ))
+        .into());
+    };
+    if let Some(ref restore_err) = pane.restore_error {
+        return Err(HerdrError::InvalidInput(format!(
+            "cannot attach task {} to pane {}: pane is unavailable ({restore_err})",
+            task.id, pane.pane_id
+        ))
+        .into());
+    }
+    if pane.workspace_id.trim().is_empty() {
+        return Err(HerdrError::Protocol(format!(
+            "cannot attach task {} to pane {}: Herdr reported no workspace_id",
+            task.id, pane.pane_id
+        ))
+        .into());
+    }
+
+    // Verify requested `--agent` matches the pane's live agent when both are known.
+    let pane_agent_kind = match pane
+        .agent_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(validate_agent_kind(raw)?),
+        None => None,
+    };
+    if let (Some(ref requested), Some(ref live)) = (&explicit_agent_kind, &pane_agent_kind) {
+        if requested != live {
+            return Err(HerdrError::InvalidInput(format!(
+                "cannot attach task {} to pane {}: pane is running agent {:?}, which does not match requested --agent {:?}",
+                task.id, pane.pane_id, live, requested
+            ))
+            .into());
+        }
+    }
+    let agent_kind = match explicit_agent_kind.or(pane_agent_kind) {
+        Some(kind) => kind,
+        None => validate_agent_kind(&cfg.default_worker_agent())?,
+    };
+
+    let actor = match req
+        .actor
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(explicit) => explicit.to_string(),
+        None => match req.mode {
+            DispatchMode::Work => agent_kind.clone(),
+            DispatchMode::Verify => format!("verifier:{agent_kind}"),
+        },
+    };
+
+    // Verify store eligibility (not closed, not held, not blocked, not claimed by
+    // another actor) before performing any further checks or writes.
+    let preflight = writer.preflight_dispatch(&task.id, &actor, None).await?;
+
+    // Evaluate live process QUARTERMASTER_TASK fence state; refuse immediately
+    // if the pane explicitly carries a DIFFERENT task's fence.
+    let fence = match &pane.env_probe {
+        PaneFenceProbe::Observed {
+            value: Some(env_task),
+            pid,
+            process,
+        } => {
+            if env_task != &task.id {
+                return Err(HerdrError::InvalidInput(format!(
+                    "cannot attach task {} to pane {}: pane environment carries {QM_WORKER_TASK_ENV}={env_task}, which belongs to a different task",
+                    task.id, pane.pane_id
+                ))
+                .into());
+            }
+            AttachFenceState::armed(
+                *pid,
+                format!(
+                    "{QM_WORKER_TASK_ENV}={} verified in pane {} ({}{})",
+                    task.id,
+                    pane.pane_id,
+                    process,
+                    format_pid_suffix(*pid)
+                ),
+            )
+        }
+        PaneFenceProbe::Observed {
+            value: None,
+            pid,
+            process,
+        } => AttachFenceState::unarmed(
+            *pid,
+            format!(
+                "{QM_WORKER_TASK_ENV} could not be armed on already-running pane {}: not set in {}{} environment",
+                pane.pane_id,
+                process,
+                format_pid_suffix(*pid)
+            ),
+        ),
+        PaneFenceProbe::Unavailable { reason } => AttachFenceState::unverified(format!(
+            "{QM_WORKER_TASK_ENV} could not be armed or verified on already-running pane {}: {reason}",
+            pane.pane_id
+        )),
+    };
+
+    // Verify agent name does not belong to a different agent/task.
+    let expected_agent_name = agent_name_for_task(&task.id);
+    let agent_name = match pane
+        .agent_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(live_name) => {
+            let matches_task = live_name == expected_agent_name
+                || (req.mode == DispatchMode::Verify
+                    && is_verify_agent_name_for_task(live_name, &task.id));
+            if !matches_task {
+                return Err(HerdrError::InvalidInput(format!(
+                    "cannot attach task {} to pane {}: pane agent name {:?} belongs to a different agent/task (expected {:?})",
+                    task.id, pane.pane_id, live_name, expected_agent_name
+                ))
+                .into());
+            }
+            live_name.to_string()
+        }
+        None => expected_agent_name,
+    };
+
+    // Verify workspace label does not identify a different task.
+    if let Some(ws_label) = pane
+        .workspace_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(other_id) = detect_foreign_task_id(ws_label, &task.id, cfg.branch_prefix()) {
+            return Err(HerdrError::InvalidInput(format!(
+                "cannot attach task {} to pane {}: workspace {} label {:?} belongs to different task {other_id}",
+                task.id, pane.pane_id, pane.workspace_id, ws_label
+            ))
+            .into());
+        }
+    }
+
+    // Resolve pane working directory and git worktree/branch metadata.
+    let raw_cwd = pane
+        .foreground_cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| pane.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .or_else(|| {
+            pane.workspace_worktree_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .ok_or_else(|| {
+            HerdrError::InvalidInput(format!(
+                "cannot attach task {} to pane {}: Herdr pane reports no working directory",
+                task.id, pane.pane_id
+            ))
+        })?;
+    if raw_cwd.ends_with(" (deleted)") {
+        return Err(HerdrError::InvalidInput(format!(
+            "cannot attach task {} to pane {}: pane working directory {:?} is deleted",
+            task.id, pane.pane_id, raw_cwd
+        ))
+        .into());
+    }
+
+    let git_info = inspect_git_checkout(Path::new(raw_cwd));
+    let worktree_path = if let Some(ref gi) = git_info {
+        clean_posix_path(&gi.toplevel.to_string_lossy())
+    } else if let Some(wtp) = pane
+        .workspace_worktree_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let clean_raw = clean_posix_path(raw_cwd);
+        let clean_wtp = clean_posix_path(wtp);
+        if path_is_same_or_under(&clean_raw, &clean_wtp) {
+            clean_wtp
+        } else {
+            clean_raw
+        }
+    } else {
+        clean_posix_path(raw_cwd)
+    };
+    let wt_canon = canonical_or_clean_path(Path::new(&worktree_path));
+
+    let latest_failure = writer.latest_dispatch_failure(&task.id).await?;
+    let branch = git_info
+        .as_ref()
+        .and_then(|gi| gi.branch.clone())
+        .or_else(|| {
+            latest_failure
+                .as_ref()
+                .filter(|f| {
+                    !f.worktree_path.is_empty()
+                        && canonical_or_clean_path(Path::new(&f.worktree_path)) == wt_canon
+                        && !f.branch.trim().is_empty()
+                })
+                .map(|f| f.branch.clone())
+        })
+        .or_else(|| {
+            preflight
+                .latest_dispatch
+                .as_ref()
+                .filter(|d| {
+                    !d.worktree_path.is_empty()
+                        && canonical_or_clean_path(Path::new(&d.worktree_path)) == wt_canon
+                        && !d.branch.trim().is_empty()
+                })
+                .map(|d| d.branch.clone())
+        })
+        .unwrap_or_default();
+
+    // Reject worktree/cwd or branch that plainly names a different task.
+    let wt_basename = Path::new(&worktree_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if let Some(other_id) = detect_foreign_task_id(wt_basename, &task.id, cfg.branch_prefix()) {
+        return Err(HerdrError::InvalidInput(format!(
+            "cannot attach task {} to pane {}: pane worktree {worktree_path} belongs to different task {other_id}",
+            task.id, pane.pane_id
+        ))
+        .into());
+    }
+    let raw_basename = Path::new(raw_cwd)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if raw_basename != wt_basename {
+        if let Some(other_id) = detect_foreign_task_id(raw_basename, &task.id, cfg.branch_prefix())
+        {
+            return Err(HerdrError::InvalidInput(format!(
+                "cannot attach task {} to pane {}: pane cwd {raw_cwd} belongs to different task {other_id}",
+                task.id, pane.pane_id
+            ))
+            .into());
+        }
+    }
+    if !branch.is_empty() {
+        if let Some(other_id) = detect_foreign_task_id(&branch, &task.id, cfg.branch_prefix()) {
+            return Err(HerdrError::InvalidInput(format!(
+                "cannot attach task {} to pane {}: checked-out branch {:?} in {worktree_path} belongs to different task {other_id}",
+                task.id, pane.pane_id, branch
+            ))
+            .into());
+        }
+    }
+
+    // Verify worktree belongs to this task's configured repository and does not
+    // conflict with an existing worktree already created for this task.
+    if task.repo.is_some() || cfg.repo.is_some() {
+        let (repo_label, repo_path) = resolve_repo_path(cfg, task.repo.as_deref())?;
+        let repo_canon = canonical_or_clean_path(&repo_path);
+        let repo_dir_name = Path::new(&repo_canon)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+
+        if let Some(ws_root) = pane
+            .workspace_repo_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if canonical_or_clean_path(Path::new(ws_root)) != repo_canon {
+                return Err(HerdrError::InvalidInput(format!(
+                    "cannot attach task {} to pane {}: pane workspace repository {ws_root} does not match task repo {repo_label} ({})",
+                    task.id,
+                    pane.pane_id,
+                    repo_path.display()
+                ))
+                .into());
+            }
+        }
+
+        if let Some(repo_common) = git_common_dir(&repo_path) {
+            let repo_common_canon = canonical_or_clean_path(&repo_common);
+            if let Some(ref gi) = git_info {
+                if canonical_or_clean_path(&gi.common_dir) != repo_common_canon {
+                    return Err(HerdrError::InvalidInput(format!(
+                        "cannot attach task {} to pane {}: pane worktree {worktree_path} belongs to a different git repository than task repo {repo_label} ({})",
+                        task.id,
+                        pane.pane_id,
+                        repo_path.display()
+                    ))
+                    .into());
+                }
+            } else if Path::new(&worktree_path).is_dir() {
+                return Err(HerdrError::InvalidInput(format!(
+                    "cannot attach task {} to pane {}: pane cwd {worktree_path} is not a git worktree of task repo {repo_label} ({})",
+                    task.id,
+                    pane.pane_id,
+                    repo_path.display()
+                ))
+                .into());
+            }
+
+            if let Ok(existing_wts) = list_git_worktrees(&repo_path) {
+                let expected_branch = branch_for_task(cfg.branch_prefix(), &task.id, &task.title);
+                let expected_target_canon =
+                    qm_herdr::worktree_target_path(worktree_root, &repo_path, &expected_branch)
+                        .ok()
+                        .map(|p| canonical_or_clean_path(&p));
+                let task_existing_wt = existing_wts.into_iter().find(|wt| {
+                    if wt.is_bare || wt.is_prunable || !wt.path.is_dir() {
+                        return false;
+                    }
+                    let existing_canon = canonical_or_clean_path(&wt.path);
+                    if existing_canon == repo_canon {
+                        return false;
+                    }
+                    let branch_matches = wt.branch.as_deref().is_some_and(|b| {
+                        is_branch_for_task(cfg.branch_prefix(), &task.id, &task.title, b)
+                    });
+                    let path_matches = expected_target_canon
+                        .as_deref()
+                        .is_some_and(|exp| exp == existing_canon);
+                    branch_matches || path_matches
+                });
+                if let Some(existing_wt) = task_existing_wt {
+                    let existing_canon = canonical_or_clean_path(&existing_wt.path);
+                    if existing_canon != wt_canon {
+                        return Err(HerdrError::InvalidInput(format!(
+                            "cannot attach task {} to pane {}: task {} already has worktree {}, which does not match pane cwd {worktree_path}",
+                            task.id,
+                            pane.pane_id,
+                            task.id,
+                            existing_wt.path.display()
+                        ))
+                        .into());
+                    }
+                }
+            }
+        }
+
+        if git_info.is_none() {
+            let wt_root_canon = canonical_or_clean_path(worktree_root);
+            let under_wt_root = path_is_same_or_under(&wt_canon, &wt_root_canon);
+            let under_repo = path_is_same_or_under(&wt_canon, &repo_canon);
+            if !under_wt_root && !under_repo {
+                return Err(HerdrError::InvalidInput(format!(
+                    "cannot attach task {} to pane {}: pane cwd {worktree_path} is outside task repo {repo_label} ({}) and worktree root {}",
+                    task.id,
+                    pane.pane_id,
+                    repo_path.display(),
+                    worktree_root.display()
+                ))
+                .into());
+            }
+            if under_wt_root {
+                if let Some(rel) = wt_canon
+                    .strip_prefix(&wt_root_canon)
+                    .map(|s| s.trim_start_matches('/'))
+                    .filter(|s| !s.is_empty())
+                {
+                    let mut segs = rel.split('/');
+                    if let (Some(first), Some(_second)) = (segs.next(), segs.next()) {
+                        if !repo_dir_name.is_empty()
+                            && first != repo_dir_name
+                            && first != repo_label
+                        {
+                            return Err(HerdrError::InvalidInput(format!(
+                                "cannot attach task {} to pane {}: pane worktree {worktree_path} belongs to repository {:?}, not task repo {repo_label:?}",
+                                task.id, pane.pane_id, first
+                            ))
+                            .into());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(ref prev_fail) = latest_failure {
+        if !prev_fail.worktree_path.trim().is_empty() {
+            let prev_canon = canonical_or_clean_path(Path::new(&prev_fail.worktree_path));
+            let prev_exists = git_info.is_none() || Path::new(&prev_fail.worktree_path).is_dir();
+            if prev_canon != wt_canon
+                && prev_exists
+                && !path_mentions_task(wt_basename, &task.id, cfg.branch_prefix())
+            {
+                return Err(HerdrError::InvalidInput(format!(
+                    "cannot attach task {} to pane {}: task {} has existing worktree {} from prior dispatch attempt, which does not match pane cwd {worktree_path}",
+                    task.id, pane.pane_id, task.id, prev_fail.worktree_path
+                ))
+                .into());
+            }
+        }
+    }
+
+    // Refuse if another non-closed task already owns this pane or worktree.
+    if let Some(conflict) = writer
+        .find_conflicting_active_dispatch(&task.id, &pane.pane_id, &worktree_path)
+        .await?
+    {
+        let reason = if conflict.dispatch.pane_id == pane.pane_id {
+            format!(
+                "cannot attach task {} to pane {}: pane {} is already bound to active task {}",
+                task.id, pane.pane_id, pane.pane_id, conflict.task_id
+            )
+        } else {
+            format!(
+                "cannot attach task {} to pane {}: worktree {worktree_path} is already bound to active task {}",
+                task.id, pane.pane_id, conflict.task_id
+            )
+        };
+        return Err(StoreError::Conflict(reason).into());
+    }
+
+    let model = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| extract_model_from_argv(&agent_kind, &pane.foreground_argv))
+        .or_else(|| {
+            latest_failure
+                .as_ref()
+                .filter(|f| {
+                    f.pane_id == pane.pane_id
+                        || (!f.worktree_path.is_empty()
+                            && canonical_or_clean_path(Path::new(&f.worktree_path)) == wt_canon)
+                })
+                .and_then(|f| f.model.clone())
+        });
+
+    let res = writer
+        .attach_dispatch(&RecordDispatchAttachInput {
+            dispatch: RecordDispatchInput {
+                task_id: task.id.clone(),
+                actor,
+                agent_name,
+                agent_kind,
+                model,
+                mode: req.mode,
+                workspace_id: pane.workspace_id.clone(),
+                pane_id: pane.pane_id.clone(),
+                tab_id: pane.tab_id.clone(),
+                worktree_path,
+                branch,
+                claim_fencing: 0, // Populated atomically by attach_dispatch.
+                now: None,
+            },
+            ttl_seconds: req.ttl_seconds,
+            fence,
+        })
+        .await?;
+
+    if req.focus {
+        herdr
+            .focus_dispatch(
+                &res.dispatch.workspace_id,
+                &res.dispatch.pane_id,
+                &res.dispatch.agent_name,
+            )
+            .await?;
+    }
+
+    Ok(DispatchOutput {
+        task_id: res.dispatch.task_id,
+        already_running: false,
+        mode: res.dispatch.mode,
+        agent_name: res.dispatch.agent_name,
+        agent_kind: res.dispatch.agent_kind,
+        model: res.dispatch.model,
+        workspace_id: res.dispatch.workspace_id,
+        pane_id: res.dispatch.pane_id,
+        tab_id: res.dispatch.tab_id,
+        worktree_path: res.dispatch.worktree_path,
+        worktree_reused: true,
+        workspace_reused: true,
+        branch: res.dispatch.branch,
+        claim_fencing: res.dispatch.claim_fencing,
+        event_id: Some(res.dispatch.event_id),
+        focused: req.focus,
+        attached: true,
+        attach_event_id: Some(res.attach_event_id),
+        fence: Some(res.fence),
+    })
+}
+
+fn format_pid_suffix(pid: Option<u32>) -> String {
+    pid.map(|p| format!(" pid {p}")).unwrap_or_default()
+}
+
+fn path_is_same_or_under(path: &str, root: &str) -> bool {
+    if path == root {
+        return true;
+    }
+    let root_prefix = root.trim_end_matches('/');
+    path.strip_prefix(root_prefix)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn path_mentions_task(basename: &str, task_id: &str, branch_prefix: &str) -> bool {
+    let lower = basename.to_ascii_lowercase();
+    let expected = agent_name_for_task(task_id);
+    if lower == expected || lower.starts_with(&format!("{expected}-")) {
+        return true;
+    }
+    let clean_prefix = qm_store::sanitize_slug(branch_prefix);
+    if !clean_prefix.is_empty() {
+        let prefixed = format!("{clean_prefix}-{expected}");
+        if lower == prefixed || lower.starts_with(&format!("{prefixed}-")) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Resolves a task to its recorded dispatch and (unless `report_only` is true)
@@ -703,23 +1304,27 @@ pub async fn execute_focus(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use qm_herdr::{AgentInfo, AgentReadiness, BoxFuture, OpenedPane, RunningAgent, StartedAgent};
+    use qm_herdr::{
+        AgentInfo, AgentReadiness, BoxFuture, InspectedPane, OpenedPane, PaneFenceProbe,
+        RunningAgent, StartedAgent,
+    };
     use qm_store::{
-        clean_posix_path, AgentSection, CatchupData, ClaimTaskInput, ConnectConfig,
-        CreateTaskInput, NeedsYouTask, OperatorCloseInput, SetHoldInput, SiblingActivityItem,
-        DEFAULT_PG_DB, DEFAULT_PG_SOCKET, DEFAULT_PG_USER, DISPATCH_FAILED_NOTE_PREFIX,
-        EVENT_TASK_DISPATCHED, EVENT_TASK_DISPATCH_FAILED,
+        clean_posix_path, AgentSection, AttachFenceStatus, CatchupData, ClaimTaskInput,
+        ConnectConfig, CreateTaskInput, NeedsYouTask, OperatorCloseInput, SetHoldInput,
+        SiblingActivityItem, DEFAULT_PG_DB, DEFAULT_PG_SOCKET, DEFAULT_PG_USER,
+        DISPATCH_FAILED_NOTE_PREFIX, EVENT_TASK_DISPATCHED, EVENT_TASK_DISPATCH_ATTACHED,
+        EVENT_TASK_DISPATCH_FAILED,
     };
     use tokio_postgres::{Config as PgConfig, NoTls};
 
     use super::*;
-    use crate::render::render_catchup;
+    use crate::render::{render_catchup, render_dispatch_output};
 
     const DISPATCH_UNIT_DB: &str = "quartermaster_v1_dispatch_unit_test";
     const CREATE_DB_LOCK_KEY: i64 = 0x514d_5631_4442_0001;
@@ -728,6 +1333,7 @@ mod tests {
     #[derive(Default)]
     struct FakeHerdrState {
         running: BTreeMap<String, RunningAgent>,
+        inspected_panes: BTreeMap<String, InspectedPane>,
         open_requests: Vec<OpenPaneRequest>,
         start_requests: Vec<StartAgentRequest>,
         prompts: Vec<(String, String)>,
@@ -936,6 +1542,20 @@ mod tests {
             ));
             let target = format!("agent:{agent_name}");
             Box::pin(async move { Ok(target) })
+        }
+
+        fn inspect_pane<'a>(
+            &'a self,
+            pane_id: &'a str,
+        ) -> BoxFuture<'a, Result<Option<InspectedPane>, HerdrError>> {
+            let found = self
+                .state
+                .lock()
+                .unwrap()
+                .inspected_panes
+                .get(pane_id)
+                .cloned();
+            Box::pin(async move { Ok(found) })
         }
     }
 
@@ -2134,6 +2754,609 @@ mod tests {
         let detail_3 = store.task_detail(&agy_task_3.id, 10).await.unwrap();
         assert_eq!(detail_3.status, "open");
         assert!(detail_3.claim.claimed_by.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = admin
+            .execute("SELECT pg_advisory_unlock($1)", &[&DISPATCH_UNIT_LOCK_KEY])
+            .await;
+    }
+
+    #[tokio::test]
+    async fn dispatch_attach_recovers_failed_and_manual_claims_verifies_fence_and_refuses_mismatches(
+    ) {
+        let Some((store, writer, admin, _driver)) = setup_unit_store(
+            "dispatch_attach_recovers_failed_and_manual_claims_verifies_fence_and_refuses_mismatches",
+        )
+        .await
+        else {
+            return;
+        };
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp =
+            std::env::temp_dir().join(format!("qm-dispatch-attach-{}-{nanos}", std::process::id()));
+        let fake_repo = tmp.join("demo");
+        let wt_root = tmp.join("worktrees");
+        fs::create_dir_all(&fake_repo).unwrap();
+        fs::create_dir_all(&wt_root).unwrap();
+
+        let mut cfg = QmConfig {
+            worker_agent: Some("claude".to_string()),
+            branch_prefix: Some("tj/".to_string()),
+            ..Default::default()
+        };
+        cfg.repos
+            .insert("demo".to_string(), fake_repo.to_string_lossy().to_string());
+
+        let fast_policy = ReadinessPolicy {
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(20),
+            timeout: Duration::from_millis(60),
+        };
+
+        let herdr = FakeHerdr::default();
+        let worktrees = FakeWorktrees {
+            root: wt_root.clone(),
+            calls: Mutex::new(Vec::new()),
+        };
+
+        // 1. Clean baseline dispatch to compare record shape against.
+        let clean_task = writer
+            .create_task(&CreateTaskInput {
+                title: "Clean baseline task".to_string(),
+                repo: Some("demo".to_string()),
+                actor: "tj".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let clean_out = execute_dispatch_with_policy(
+            &writer,
+            &cfg,
+            &wt_root,
+            &herdr,
+            &worktrees,
+            &DispatchRequest {
+                task_id: clean_task.id.clone(),
+                agent_kind: Some("claude".to_string()),
+                model: Some("model-x".to_string()),
+                mode: DispatchMode::Work,
+                focus: false,
+                actor: None,
+                ttl_seconds: None,
+                notes_limit: 20,
+            },
+            fast_policy,
+        )
+        .await
+        .unwrap();
+        let clean_focus = execute_focus(&store, &herdr, &clean_task.id, true)
+            .await
+            .unwrap();
+        assert!(clean_focus.dispatched);
+        let clean_out_json = serde_json::to_value(&clean_out).unwrap();
+        assert!(
+            clean_out_json.get("attached").is_none()
+                && clean_out_json.get("attach_event_id").is_none()
+                && clean_out_json.get("fence").is_none(),
+            "clean dispatch JSON output must remain unchanged: {clean_out_json}"
+        );
+
+        // 2. Simulate a failed dispatch (readiness never ready -> needs_me + unclaimed,
+        //    focus reports dispatched: false), then attach to the existing pane.
+        let failed_task = writer
+            .create_task(&CreateTaskInput {
+                title: "Recover after failed dispatch".to_string(),
+                acceptance_criteria: "- Attach produces clean dispatch shape\n".to_string(),
+                repo: Some("demo".to_string()),
+                actor: "tj".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        herdr.state.lock().unwrap().readiness_never_ready = true;
+        let _ = execute_dispatch_with_policy(
+            &writer,
+            &cfg,
+            &wt_root,
+            &herdr,
+            &worktrees,
+            &DispatchRequest {
+                task_id: failed_task.id.clone(),
+                agent_kind: Some("claude".to_string()),
+                model: Some("model-x".to_string()),
+                mode: DispatchMode::Work,
+                focus: false,
+                actor: None,
+                ttl_seconds: None,
+                notes_limit: 20,
+            },
+            fast_policy,
+        )
+        .await
+        .expect_err("simulated failed dispatch must fail");
+        herdr.state.lock().unwrap().readiness_never_ready = false;
+
+        let before_attach_focus = execute_focus(&store, &herdr, &failed_task.id, true)
+            .await
+            .unwrap();
+        assert!(!before_attach_focus.dispatched);
+
+        let failed_wt = wt_root.join(&failed_task.id);
+        herdr.state.lock().unwrap().inspected_panes.insert(
+            "w2:p1".to_string(),
+            InspectedPane {
+                pane_id: "w2:p1".to_string(),
+                workspace_id: "w2".to_string(),
+                tab_id: Some("w2:t1".to_string()),
+                workspace_label: Some(failed_task.id.clone()),
+                workspace_worktree_path: Some(failed_wt.to_string_lossy().to_string()),
+                workspace_repo_root: None,
+                cwd: Some(failed_wt.to_string_lossy().to_string()),
+                foreground_cwd: Some(failed_wt.to_string_lossy().to_string()),
+                agent_name: Some(failed_task.id.clone()),
+                agent_kind: Some("claude".to_string()),
+                agent_status: Some("idle".to_string()),
+                foreground_argv: vec![
+                    "claude".to_string(),
+                    "--model".to_string(),
+                    "model-x".to_string(),
+                ],
+                shell_pid: Some(1001),
+                foreground_pid: Some(1002),
+                env_probe: PaneFenceProbe::Observed {
+                    value: Some(failed_task.id.clone()),
+                    pid: Some(1002),
+                    process: "claude".to_string(),
+                },
+                restore_error: None,
+            },
+        );
+
+        let attached_out = execute_dispatch_attach(
+            &writer,
+            &cfg,
+            &wt_root,
+            &herdr,
+            &AttachDispatchRequest {
+                task_id: failed_task.id.clone(),
+                pane_id: "w2:p1".to_string(),
+                agent_kind: None,
+                model: None,
+                mode: DispatchMode::Work,
+                focus: true,
+                actor: None,
+                ttl_seconds: None,
+            },
+        )
+        .await
+        .expect("attach after simulated failed dispatch must succeed");
+        assert!(attached_out.attached);
+        assert!(attached_out.focused);
+        assert_eq!(attached_out.claim_fencing, 2);
+        assert_eq!(attached_out.pane_id, "w2:p1");
+        assert_eq!(attached_out.workspace_id, "w2");
+        assert_eq!(attached_out.model.as_deref(), Some("model-x"));
+        assert_eq!(attached_out.branch, format!("tj/{}", failed_task.id));
+        let fence = attached_out.fence.as_ref().expect("fence state");
+        assert_eq!(fence.status, AttachFenceStatus::Armed);
+        assert!(fence.armed);
+
+        // focus --json now reports dispatched: true with identical dispatch shape to clean dispatch.
+        let after_attach_focus = execute_focus(&store, &herdr, &failed_task.id, true)
+            .await
+            .unwrap();
+        assert!(after_attach_focus.dispatched);
+        let clean_disp_val = serde_json::to_value(clean_focus.dispatch.as_ref().unwrap()).unwrap();
+        let attach_disp_val =
+            serde_json::to_value(after_attach_focus.dispatch.as_ref().unwrap()).unwrap();
+        let clean_disp_keys: BTreeSet<&str> = clean_disp_val
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let attach_disp_keys: BTreeSet<&str> = attach_disp_val
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(attach_disp_keys, clean_disp_keys);
+
+        let clean_ev = store
+            .list_events(0, Some("task"), Some(&clean_task.id), 50)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|e| e.kind == EVENT_TASK_DISPATCHED)
+            .unwrap();
+        let attach_evs = store
+            .list_events(0, Some("task"), Some(&failed_task.id), 50)
+            .await
+            .unwrap();
+        let attach_disp_ev = attach_evs
+            .iter()
+            .find(|e| e.kind == EVENT_TASK_DISPATCHED)
+            .unwrap();
+        let clean_ev_keys: BTreeSet<&str> = clean_ev
+            .payload
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let attach_ev_keys: BTreeSet<&str> = attach_disp_ev
+            .payload
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(attach_ev_keys, clean_ev_keys);
+        assert!(attach_evs.iter().any(|e| {
+            e.kind == EVENT_TASK_DISPATCH_ATTACHED
+                && e.payload["pane_id"] == "w2:p1"
+                && e.payload["fence_armed"] == true
+        }));
+
+        // 3. Bare manual claim + already-running pane WITHOUT QUARTERMASTER_TASK:
+        //    preserves exact claim fencing, states unarmed explicitly in output AND task record.
+        let manual_task = writer
+            .create_task(&CreateTaskInput {
+                title: "Manual claim without fence".to_string(),
+                repo: Some("demo".to_string()),
+                actor: "tj".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        writer
+            .claim_task(&ClaimTaskInput {
+                task_id: manual_task.id.clone(),
+                actor: "agy".to_string(),
+                ttl_seconds: None,
+                now: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            !execute_focus(&store, &herdr, &manual_task.id, true)
+                .await
+                .unwrap()
+                .dispatched
+        );
+
+        let manual_wt = wt_root.join(&manual_task.id);
+        herdr.state.lock().unwrap().inspected_panes.insert(
+            "w3:p1".to_string(),
+            InspectedPane {
+                pane_id: "w3:p1".to_string(),
+                workspace_id: "w3".to_string(),
+                tab_id: Some("w3:t1".to_string()),
+                workspace_label: None,
+                workspace_worktree_path: Some(manual_wt.to_string_lossy().to_string()),
+                workspace_repo_root: None,
+                cwd: Some(manual_wt.to_string_lossy().to_string()),
+                foreground_cwd: Some(manual_wt.to_string_lossy().to_string()),
+                agent_name: None,
+                agent_kind: Some("agy".to_string()),
+                agent_status: Some("working".to_string()),
+                foreground_argv: vec!["agy".to_string()],
+                shell_pid: Some(2001),
+                foreground_pid: Some(2002),
+                env_probe: PaneFenceProbe::Observed {
+                    value: None,
+                    pid: Some(2002),
+                    process: "agy".to_string(),
+                },
+                restore_error: None,
+            },
+        );
+        let manual_out = execute_dispatch_attach(
+            &writer,
+            &cfg,
+            &wt_root,
+            &herdr,
+            &AttachDispatchRequest {
+                task_id: manual_task.id.clone(),
+                pane_id: "w3:p1".to_string(),
+                agent_kind: None,
+                model: None,
+                mode: DispatchMode::Work,
+                focus: false,
+                actor: None,
+                ttl_seconds: None,
+            },
+        )
+        .await
+        .expect("attach to manually claimed task must succeed");
+        assert_eq!(manual_out.claim_fencing, 1);
+        assert_eq!(manual_out.agent_kind, "agy");
+        let manual_fence = manual_out.fence.as_ref().unwrap();
+        assert_eq!(manual_fence.status, AttachFenceStatus::Unarmed);
+        assert!(!manual_fence.armed);
+
+        let rendered_manual = render_dispatch_output(&manual_out);
+        assert!(rendered_manual.contains("Attached"));
+        assert!(rendered_manual.contains("WARNING:"));
+        assert!(rendered_manual.contains("QUARTERMASTER_TASK could not be armed"));
+
+        let manual_detail = store.task_detail(&manual_task.id, 10).await.unwrap();
+        assert!(manual_detail.notes.iter().any(|n| {
+            n.body.contains("pane=w3:p1")
+                && n.body.contains("fence=unarmed")
+                && n.body.contains("QUARTERMASTER_TASK could not be armed")
+        }));
+        assert!(
+            execute_focus(&store, &herdr, &manual_task.id, true)
+                .await
+                .unwrap()
+                .dispatched
+        );
+
+        // 4. Refusals: missing pane, mismatched worktree (different task / outside root /
+        //    already bound), wrong env task, wrong agent name, conflicting --agent.
+        let target = writer
+            .create_task(&CreateTaskInput {
+                title: "Refusal checks".to_string(),
+                repo: Some("demo".to_string()),
+                actor: "tj".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Missing pane
+        let err_missing = execute_dispatch_attach(
+            &writer,
+            &cfg,
+            &wt_root,
+            &herdr,
+            &AttachDispatchRequest {
+                task_id: target.id.clone(),
+                pane_id: "w999:p1".to_string(),
+                agent_kind: None,
+                model: None,
+                mode: DispatchMode::Work,
+                focus: false,
+                actor: None,
+                ttl_seconds: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_missing.to_string().contains("does not exist"),
+            "unexpected missing pane error: {err_missing}"
+        );
+
+        // Mismatched worktree naming a different task ID
+        let foreign_wt = wt_root.join("t-other1-different-task");
+        herdr.state.lock().unwrap().inspected_panes.insert(
+            "w10:p1".to_string(),
+            InspectedPane {
+                pane_id: "w10:p1".to_string(),
+                workspace_id: "w10".to_string(),
+                tab_id: Some("w10:t1".to_string()),
+                cwd: Some(foreign_wt.to_string_lossy().to_string()),
+                agent_kind: Some("claude".to_string()),
+                env_probe: PaneFenceProbe::Unavailable {
+                    reason: "test".to_string(),
+                },
+                ..Default::default()
+            },
+        );
+        let err_foreign_wt = execute_dispatch_attach(
+            &writer,
+            &cfg,
+            &wt_root,
+            &herdr,
+            &AttachDispatchRequest {
+                task_id: target.id.clone(),
+                pane_id: "w10:p1".to_string(),
+                agent_kind: None,
+                model: None,
+                mode: DispatchMode::Work,
+                focus: false,
+                actor: None,
+                ttl_seconds: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_foreign_wt.to_string().contains("t-other1"),
+            "expected foreign task ID refusal, got: {err_foreign_wt}"
+        );
+
+        // Pane cwd outside task repo and worktree root
+        herdr.state.lock().unwrap().inspected_panes.insert(
+            "w11:p1".to_string(),
+            InspectedPane {
+                pane_id: "w11:p1".to_string(),
+                workspace_id: "w11".to_string(),
+                cwd: Some("/var/tmp/unrelated-project".to_string()),
+                agent_kind: Some("claude".to_string()),
+                env_probe: PaneFenceProbe::Unavailable {
+                    reason: "test".to_string(),
+                },
+                ..Default::default()
+            },
+        );
+        let err_outside = execute_dispatch_attach(
+            &writer,
+            &cfg,
+            &wt_root,
+            &herdr,
+            &AttachDispatchRequest {
+                task_id: target.id.clone(),
+                pane_id: "w11:p1".to_string(),
+                agent_kind: None,
+                model: None,
+                mode: DispatchMode::Work,
+                focus: false,
+                actor: None,
+                ttl_seconds: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_outside.to_string().contains("outside"),
+            "expected outside repo/worktree root refusal, got: {err_outside}"
+        );
+
+        // Pane carrying a different task's QUARTERMASTER_TASK env var
+        let target_wt = wt_root.join(&target.id);
+        herdr.state.lock().unwrap().inspected_panes.insert(
+            "w12:p1".to_string(),
+            InspectedPane {
+                pane_id: "w12:p1".to_string(),
+                workspace_id: "w12".to_string(),
+                cwd: Some(target_wt.to_string_lossy().to_string()),
+                agent_kind: Some("claude".to_string()),
+                env_probe: PaneFenceProbe::Observed {
+                    value: Some(clean_task.id.clone()),
+                    pid: Some(3001),
+                    process: "claude".to_string(),
+                },
+                ..Default::default()
+            },
+        );
+        let err_env = execute_dispatch_attach(
+            &writer,
+            &cfg,
+            &wt_root,
+            &herdr,
+            &AttachDispatchRequest {
+                task_id: target.id.clone(),
+                pane_id: "w12:p1".to_string(),
+                agent_kind: None,
+                model: None,
+                mode: DispatchMode::Work,
+                focus: false,
+                actor: None,
+                ttl_seconds: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_env.to_string().contains("QUARTERMASTER_TASK"),
+            "expected env fence task mismatch refusal, got: {err_env}"
+        );
+
+        // Pane named for a different agent/task
+        herdr.state.lock().unwrap().inspected_panes.insert(
+            "w13:p1".to_string(),
+            InspectedPane {
+                pane_id: "w13:p1".to_string(),
+                workspace_id: "w13".to_string(),
+                cwd: Some(target_wt.to_string_lossy().to_string()),
+                agent_name: Some("other-session".to_string()),
+                agent_kind: Some("claude".to_string()),
+                env_probe: PaneFenceProbe::Unavailable {
+                    reason: "test".to_string(),
+                },
+                ..Default::default()
+            },
+        );
+        let err_name = execute_dispatch_attach(
+            &writer,
+            &cfg,
+            &wt_root,
+            &herdr,
+            &AttachDispatchRequest {
+                task_id: target.id.clone(),
+                pane_id: "w13:p1".to_string(),
+                agent_kind: None,
+                model: None,
+                mode: DispatchMode::Work,
+                focus: false,
+                actor: None,
+                ttl_seconds: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_name.to_string().contains("other-session"),
+            "expected agent name mismatch refusal, got: {err_name}"
+        );
+
+        // Conflicting --agent vs pane's live agent
+        herdr.state.lock().unwrap().inspected_panes.insert(
+            "w14:p1".to_string(),
+            InspectedPane {
+                pane_id: "w14:p1".to_string(),
+                workspace_id: "w14".to_string(),
+                cwd: Some(target_wt.to_string_lossy().to_string()),
+                agent_kind: Some("agy".to_string()),
+                env_probe: PaneFenceProbe::Unavailable {
+                    reason: "test".to_string(),
+                },
+                ..Default::default()
+            },
+        );
+        let err_kind = execute_dispatch_attach(
+            &writer,
+            &cfg,
+            &wt_root,
+            &herdr,
+            &AttachDispatchRequest {
+                task_id: target.id.clone(),
+                pane_id: "w14:p1".to_string(),
+                agent_kind: Some("codex".to_string()),
+                model: None,
+                mode: DispatchMode::Work,
+                focus: false,
+                actor: None,
+                ttl_seconds: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_kind
+                .to_string()
+                .contains("does not match requested --agent"),
+            "expected agent kind mismatch refusal, got: {err_kind}"
+        );
+
+        // Already bound pane (w3:p1 belongs to manual_task)
+        let err_bound = execute_dispatch_attach(
+            &writer,
+            &cfg,
+            &wt_root,
+            &herdr,
+            &AttachDispatchRequest {
+                task_id: target.id.clone(),
+                pane_id: "w3:p1".to_string(),
+                agent_kind: None,
+                model: None,
+                mode: DispatchMode::Work,
+                focus: false,
+                actor: None,
+                ttl_seconds: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_bound.to_string().contains(&manual_task.id),
+            "expected already-bound pane refusal, got: {err_bound}"
+        );
+
+        // Confirm zero store mutations landed on `target` after all refusals.
+        let target_detail = store.task_detail(&target.id, 10).await.unwrap();
+        assert_eq!(target_detail.status, "open");
+        assert!(target_detail.claim.claimed_by.is_empty());
+        assert_eq!(target_detail.claim.fencing, 0);
+        assert!(target_detail.latest_dispatch.is_none());
 
         let _ = fs::remove_dir_all(&tmp);
         let _ = admin

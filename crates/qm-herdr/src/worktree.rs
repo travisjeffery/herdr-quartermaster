@@ -25,6 +25,67 @@ pub struct WorktreePrep {
     pub reused: bool,
 }
 
+/// Read-only inspection of an existing local git checkout/worktree directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitCheckoutInfo {
+    pub toplevel: PathBuf,
+    pub common_dir: PathBuf,
+    pub branch: Option<String>,
+    pub is_linked_worktree: bool,
+}
+
+/// Inspects `path` (if it exists and lies inside a git checkout/worktree) to
+/// resolve its top-level checkout directory, canonical git common directory,
+/// current branch (when not detached), and whether it is a linked worktree.
+pub fn inspect_git_checkout(path: &Path) -> Option<GitCheckoutInfo> {
+    if !path.is_dir() {
+        return None;
+    }
+    let toplevel_raw = run_git(path, &["rev-parse", "--show-toplevel"]).ok()?;
+    let toplevel_str = toplevel_raw.trim();
+    if toplevel_str.is_empty() {
+        return None;
+    }
+    let toplevel = fs::canonicalize(toplevel_str).unwrap_or_else(|_| PathBuf::from(toplevel_str));
+
+    let common_raw = run_git(&toplevel, &["rev-parse", "--git-common-dir"]).ok()?;
+    let common_path = resolve_git_path(&toplevel, common_raw.trim());
+    let git_dir_raw = run_git(&toplevel, &["rev-parse", "--git-dir"]).ok()?;
+    let git_dir_path = resolve_git_path(&toplevel, git_dir_raw.trim());
+    let is_linked_worktree =
+        canonical_or_clean_path(&git_dir_path) != canonical_or_clean_path(&common_path);
+
+    let branch = run_git(&toplevel, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "HEAD");
+
+    Some(GitCheckoutInfo {
+        toplevel,
+        common_dir: common_path,
+        branch,
+        is_linked_worktree,
+    })
+}
+
+/// Resolves the canonical git common directory for `repo_path`, if it is a git
+/// repository or worktree.
+pub fn git_common_dir(repo_path: &Path) -> Option<PathBuf> {
+    inspect_git_checkout(repo_path).map(|info| info.common_dir)
+}
+
+/// Canonicalizes `path` when possible, otherwise applies lexical POSIX path
+/// cleaning so paths can be compared deterministically across symlinks.
+pub fn canonical_or_clean_path(path: &Path) -> String {
+    canonical_or_clean(path)
+}
+
+fn resolve_git_path(base: &Path, raw: &str) -> PathBuf {
+    let p = PathBuf::from(raw);
+    let joined = if p.is_absolute() { p } else { base.join(p) };
+    fs::canonicalize(&joined).unwrap_or(joined)
+}
+
 /// Computes `<worktree_root>/<repo_dir_name>/<sanitized_branch>`, matching the
 /// desktop's `/data/worktrees/<repo>/<name>` layout.
 pub fn worktree_target_path(

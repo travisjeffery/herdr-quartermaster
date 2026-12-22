@@ -3,11 +3,11 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
-use qm_core::clean_posix_path;
+use qm_core::{clean_posix_path, QM_WORKER_TASK_ENV};
 
 use crate::client::{HerdrSocketClient, DEFAULT_AGENT_START_TIMEOUT_MS};
 use crate::error::HerdrError;
-use crate::protocol::{AgentInfo, AgentReadiness, StartedAgent};
+use crate::protocol::{AgentInfo, AgentReadiness, PaneProcessInfo, StartedAgent};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -97,6 +97,53 @@ pub struct LaunchDeliveryError {
     pub stage: LaunchFailureStage,
     pub attempts: u32,
     pub error: HerdrError,
+}
+
+/// Result of probing `QUARTERMASTER_TASK` in an existing Herdr pane's live
+/// process environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaneFenceProbe {
+    /// Successfully inspected the pane's live process environment for
+    /// `QUARTERMASTER_TASK`. `value` is `Some(task_id)` when set and non-empty,
+    /// or `None` when absent/empty.
+    Observed {
+        value: Option<String>,
+        pid: Option<u32>,
+        process: String,
+    },
+    /// Could not inspect the pane's live process environment (e.g. remote
+    /// Herdr, non-Linux platform, missing `pane.process_info`, or unreadable `/proc`).
+    Unavailable { reason: String },
+}
+
+impl Default for PaneFenceProbe {
+    fn default() -> Self {
+        Self::Unavailable {
+            reason: "pane process environment was not inspected".to_string(),
+        }
+    }
+}
+
+/// Snapshot of an existing Herdr pane returned by [`HerdrBackend::inspect_pane`]
+/// for `dispatch --attach` validation and fence verification.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InspectedPane {
+    pub pane_id: String,
+    pub workspace_id: String,
+    pub tab_id: Option<String>,
+    pub workspace_label: Option<String>,
+    pub workspace_worktree_path: Option<String>,
+    pub workspace_repo_root: Option<String>,
+    pub cwd: Option<String>,
+    pub foreground_cwd: Option<String>,
+    pub agent_name: Option<String>,
+    pub agent_kind: Option<String>,
+    pub agent_status: Option<String>,
+    pub foreground_argv: Vec<String>,
+    pub shell_pid: Option<u32>,
+    pub foreground_pid: Option<u32>,
+    pub env_probe: PaneFenceProbe,
+    pub restore_error: Option<String>,
 }
 
 /// Summary of an already-running worker agent observed in Herdr.
@@ -200,6 +247,15 @@ pub trait HerdrBackend: Send + Sync {
         text: &'a str,
     ) -> BoxFuture<'a, Result<(), HerdrError>> {
         self.prompt_agent(target, text)
+    }
+
+    /// Inspects an existing Herdr pane by ID for `dispatch --attach`. Returns
+    /// `Ok(None)` when the named pane does not exist in Herdr.
+    fn inspect_pane<'a>(
+        &'a self,
+        _pane_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<InspectedPane>, HerdrError>> {
+        Box::pin(async { Ok(None) })
     }
 }
 
@@ -687,5 +743,322 @@ impl HerdrBackend for SocketHerdrBackend {
                 .focus_dispatch(workspace_id, pane_id, agent_name)
                 .await
         })
+    }
+
+    fn inspect_pane<'a>(
+        &'a self,
+        pane_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<InspectedPane>, HerdrError>> {
+        Box::pin(async move {
+            let target = pane_id.trim();
+            if target.is_empty() {
+                return Ok(None);
+            }
+
+            let pane = match self.client.pane_get(target).await {
+                Ok(p) => p,
+                Err(HerdrError::Rpc { ref code, .. }) if code == "pane_not_found" => {
+                    return Ok(None);
+                }
+                Err(HerdrError::Rpc { ref code, .. })
+                    if code == "unknown_method" || code == "method_not_found" =>
+                {
+                    let panes = self.client.pane_list(None).await?;
+                    match panes.into_iter().find(|p| p.pane_id == target) {
+                        Some(p) => p,
+                        None => return Ok(None),
+                    }
+                }
+                Err(err) => return Err(err),
+            };
+
+            let agent = match self.client.agent_list().await {
+                Ok(list) => list.into_iter().find(|a| a.pane_id == pane.pane_id),
+                Err(HerdrError::Rpc { ref code, .. })
+                    if code == "unknown_method" || code == "method_not_found" =>
+                {
+                    None
+                }
+                Err(err) => return Err(err),
+            };
+
+            let workspace = if pane.workspace_id.trim().is_empty() {
+                None
+            } else {
+                match self.client.workspace_get(&pane.workspace_id).await {
+                    Ok(ws) => Some(ws),
+                    Err(HerdrError::Rpc { ref code, .. }) if code == "workspace_not_found" => None,
+                    Err(HerdrError::Rpc { ref code, .. })
+                        if code == "unknown_method" || code == "method_not_found" =>
+                    {
+                        self.client.workspace_list().await.ok().and_then(|list| {
+                            list.into_iter()
+                                .find(|w| w.workspace_id == pane.workspace_id)
+                        })
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+
+            let (foreground_argv, shell_pid, foreground_pid, process_cwd, env_probe) =
+                match self.client.pane_process_info(&pane.pane_id).await {
+                    Ok(pinfo) => {
+                        let primary_fg = primary_foreground_process(&pinfo);
+                        let argv = primary_fg.map(|p| p.argv.clone()).unwrap_or_default();
+                        let fg_pid = primary_fg.map(|p| p.pid).filter(|&pid| pid > 0);
+                        let proc_cwd = primary_fg
+                            .and_then(|p| p.cwd.clone())
+                            .filter(|s| !s.trim().is_empty());
+                        let probe = probe_pane_fence_env(&pinfo);
+                        (argv, pinfo.shell_pid, fg_pid, proc_cwd, probe)
+                    }
+                    Err(HerdrError::Rpc { ref code, .. })
+                        if code == "unknown_method" || code == "method_not_found" =>
+                    {
+                        (
+                            Vec::new(),
+                            None,
+                            None,
+                            None,
+                            PaneFenceProbe::Unavailable {
+                                reason: "herdr server does not support pane.process_info"
+                                    .to_string(),
+                            },
+                        )
+                    }
+                    Err(err) => (
+                        Vec::new(),
+                        None,
+                        None,
+                        None,
+                        PaneFenceProbe::Unavailable {
+                            reason: format!("pane.process_info unavailable: {err}"),
+                        },
+                    ),
+                };
+
+            let workspace_id = if !pane.workspace_id.trim().is_empty() {
+                pane.workspace_id
+            } else {
+                agent
+                    .as_ref()
+                    .map(|a| a.workspace_id.clone())
+                    .unwrap_or_default()
+            };
+            let tab_id = non_empty_string(&pane.tab_id)
+                .or_else(|| agent.as_ref().and_then(|a| non_empty_string(&a.tab_id)));
+            let workspace_label = workspace.as_ref().and_then(|w| non_empty_string(&w.label));
+            let workspace_worktree_path = workspace
+                .as_ref()
+                .and_then(|w| w.worktree.as_ref())
+                .and_then(|wt| non_empty_string(&wt.checkout_path));
+            let workspace_repo_root = workspace
+                .as_ref()
+                .and_then(|w| w.worktree.as_ref())
+                .and_then(|wt| non_empty_string(&wt.repo_root));
+
+            let cwd = pane.cwd.as_deref().and_then(non_empty_string).or_else(|| {
+                agent
+                    .as_ref()
+                    .and_then(|a| a.cwd.as_deref())
+                    .and_then(non_empty_string)
+            });
+            let foreground_cwd = pane
+                .foreground_cwd
+                .as_deref()
+                .and_then(non_empty_string)
+                .or(process_cwd);
+
+            let agent_name = agent
+                .as_ref()
+                .and_then(|a| a.name.as_deref())
+                .and_then(non_empty_string);
+            let agent_kind = agent
+                .as_ref()
+                .and_then(|a| a.agent.as_deref())
+                .and_then(non_empty_string)
+                .or_else(|| pane.agent.as_deref().and_then(non_empty_string));
+            let agent_status = agent
+                .as_ref()
+                .and_then(|a| non_empty_string(&a.agent_status))
+                .or_else(|| non_empty_string(&pane.agent_status));
+
+            Ok(Some(InspectedPane {
+                pane_id: pane.pane_id,
+                workspace_id,
+                tab_id,
+                workspace_label,
+                workspace_worktree_path,
+                workspace_repo_root,
+                cwd,
+                foreground_cwd,
+                agent_name,
+                agent_kind,
+                agent_status,
+                foreground_argv,
+                shell_pid,
+                foreground_pid,
+                env_probe,
+                restore_error: pane.restore_error.as_deref().and_then(non_empty_string),
+            }))
+        })
+    }
+}
+
+fn non_empty_string(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn primary_foreground_process(
+    pinfo: &PaneProcessInfo,
+) -> Option<&crate::protocol::PaneProcessEntry> {
+    if let Some(pgid) = pinfo.foreground_process_group_id {
+        if let Some(found) = pinfo.foreground_processes.iter().find(|p| p.pid == pgid) {
+            return Some(found);
+        }
+    }
+    pinfo.foreground_processes.first()
+}
+
+/// Parses a single environment variable value from a Linux `/proc/<pid>/environ`
+/// NUL-delimited byte buffer, inspecting only `key` and ignoring all other entries.
+pub fn parse_env_var_from_proc_environ(bytes: &[u8], key: &str) -> Option<String> {
+    let prefix = format!("{key}=");
+    let prefix_bytes = prefix.as_bytes();
+    for entry in bytes.split(|&b| b == 0) {
+        if let Some(val) = entry.strip_prefix(prefix_bytes) {
+            let decoded = String::from_utf8_lossy(val);
+            let trimmed = decoded.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+            return None;
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_env_var(pid: u32, key: &str) -> Result<Option<String>, String> {
+    let path = format!("/proc/{pid}/environ");
+    let raw = std::fs::read(&path).map_err(|err| format!("cannot read {path}: {err}"))?;
+    Ok(parse_env_var_from_proc_environ(&raw, key))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_proc_env_var(_pid: u32, _key: &str) -> Result<Option<String>, String> {
+    Err("process environment inspection is only supported on Linux".to_string())
+}
+
+fn probe_pane_fence_env(pinfo: &PaneProcessInfo) -> PaneFenceProbe {
+    let fg_candidates: Vec<(u32, String)> = {
+        let mut out = Vec::new();
+        if let Some(primary) = primary_foreground_process(pinfo) {
+            if primary.pid > 0 {
+                let name = if primary.name.trim().is_empty() {
+                    "process".to_string()
+                } else {
+                    primary.name.trim().to_string()
+                };
+                out.push((primary.pid, name));
+            }
+        }
+        for proc_entry in &pinfo.foreground_processes {
+            if proc_entry.pid > 0 && !out.iter().any(|(pid, _)| *pid == proc_entry.pid) {
+                let name = if proc_entry.name.trim().is_empty() {
+                    "process".to_string()
+                } else {
+                    proc_entry.name.trim().to_string()
+                };
+                out.push((proc_entry.pid, name));
+            }
+        }
+        out
+    };
+
+    if !fg_candidates.is_empty() {
+        let mut first_observed_absent: Option<(u32, String)> = None;
+        let mut last_err: Option<String> = None;
+        for (pid, name) in fg_candidates {
+            match read_proc_env_var(pid, QM_WORKER_TASK_ENV) {
+                Ok(Some(val)) => {
+                    return PaneFenceProbe::Observed {
+                        value: Some(val),
+                        pid: Some(pid),
+                        process: name,
+                    };
+                }
+                Ok(None) => {
+                    if first_observed_absent.is_none() {
+                        first_observed_absent = Some((pid, name));
+                    }
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+        if let Some((pid, name)) = first_observed_absent {
+            return PaneFenceProbe::Observed {
+                value: None,
+                pid: Some(pid),
+                process: name,
+            };
+        }
+        return PaneFenceProbe::Unavailable {
+            reason: last_err.unwrap_or_else(|| "unable to inspect foreground process".to_string()),
+        };
+    }
+
+    if let Some(shell_pid) = pinfo.shell_pid.filter(|&pid| pid > 0) {
+        return match read_proc_env_var(shell_pid, QM_WORKER_TASK_ENV) {
+            Ok(value) => PaneFenceProbe::Observed {
+                value,
+                pid: Some(shell_pid),
+                process: "shell".to_string(),
+            },
+            Err(reason) => PaneFenceProbe::Unavailable { reason },
+        };
+    }
+
+    PaneFenceProbe::Unavailable {
+        reason: "pane process_info reported no shell or foreground pid".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_quartermaster_task_from_proc_environ_without_leaking_other_vars() {
+        let buf = b"PATH=/usr/bin\0QUARTERMASTER_TASK=t-abc123\0SECRET_TOKEN=hidden\0";
+        assert_eq!(
+            parse_env_var_from_proc_environ(buf, QM_WORKER_TASK_ENV).as_deref(),
+            Some("t-abc123")
+        );
+
+        let absent = b"PATH=/usr/bin\0HOME=/home/tj\0";
+        assert_eq!(
+            parse_env_var_from_proc_environ(absent, QM_WORKER_TASK_ENV),
+            None
+        );
+
+        let empty = b"QUARTERMASTER_TASK=   \0PATH=/usr/bin\0";
+        assert_eq!(
+            parse_env_var_from_proc_environ(empty, QM_WORKER_TASK_ENV),
+            None
+        );
+
+        let prefix_trap = b"OTHER_QUARTERMASTER_TASK=t-wrong1\0QUARTERMASTER_TASK_EXTRA=t-wrong2\0";
+        assert_eq!(
+            parse_env_var_from_proc_environ(prefix_trap, QM_WORKER_TASK_ENV),
+            None
+        );
     }
 }
