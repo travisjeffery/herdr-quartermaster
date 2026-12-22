@@ -1799,7 +1799,18 @@ pub fn render_dispatch_brief(
 
 pub fn render_dispatch_output(out_data: &DispatchOutput) -> String {
     let mut out = String::new();
-    if out_data.already_running {
+    if out_data.attached {
+        let focus_note = if out_data.focused { " (focused)" } else { "" };
+        let _ = writeln!(
+            out,
+            "Attached {} ({}, {} as {}, fencing {}){focus_note}",
+            out_data.task_id,
+            out_data.mode.as_str(),
+            out_data.agent_kind,
+            out_data.agent_name,
+            out_data.claim_fencing
+        );
+    } else if out_data.already_running {
         let focus_note = if out_data.focused { " (focused)" } else { "" };
         let _ = writeln!(
             out,
@@ -1825,7 +1836,7 @@ pub fn render_dispatch_output(out_data: &DispatchOutput) -> String {
         let _ = writeln!(out, "  tab:       {tab}");
     }
     if !out_data.worktree_path.is_empty() {
-        let reused = if out_data.worktree_reused {
+        let reused = if out_data.worktree_reused && !out_data.attached {
             " (reused)"
         } else {
             ""
@@ -1840,6 +1851,26 @@ pub fn render_dispatch_output(out_data: &DispatchOutput) -> String {
     }
     if let Some(ev) = &out_data.event_id {
         let _ = writeln!(out, "  event:     {ev}");
+    }
+    if let Some(attach_ev) = &out_data.attach_event_id {
+        let _ = writeln!(out, "  attach:    {attach_ev}");
+    }
+    if let Some(fence) = &out_data.fence {
+        if fence.armed {
+            let _ = writeln!(
+                out,
+                "  fence:     {} ({})",
+                fence.status.as_str(),
+                single_line(&fence.detail)
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  fence:     {} — WARNING: {}",
+                fence.status.as_str(),
+                single_line(&fence.detail)
+            );
+        }
     }
     out
 }

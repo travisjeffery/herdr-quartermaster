@@ -33,8 +33,9 @@ pub use close::{
     VERDICT_KIND_VERIFIED, VERIFY_NOTE_PREFIX,
 };
 pub use config::{
-    agent_name_for_task, branch_for_task, is_branch_for_task, reviewer_agent_name_for_task,
-    sanitize_slug, sanitize_worktree_branch, set_model_arg, short_title, split_schedule_acceptance,
+    agent_name_for_task, branch_for_task, detect_foreign_task_id, extract_model_from_argv,
+    is_branch_for_task, is_verify_agent_name_for_task, reviewer_agent_name_for_task, sanitize_slug,
+    sanitize_worktree_branch, set_model_arg, short_title, split_schedule_acceptance,
     validate_agent_kind, AgentSection, ConfigCheck, ProfileEntry, ProfileGroup, QmConfig,
     RoleSection, ScheduleConfig, StoreSection, WorktreesSection, DEFAULT_BASE_BRANCH,
     DEFAULT_WORKER_AGENT,
@@ -83,12 +84,13 @@ pub use models::{
     VALID_DEP_TYPES, VALID_TASK_KINDS, VALID_TASK_STATUSES,
 };
 pub use prime::{
-    format_dispatch_failed_note, format_dispatch_note, sort_prime_dependencies, ActiveDispatch,
-    DispatchFailureRecord, DispatchMode, DispatchRecord, PrimeData, PrimeDependency,
-    RecordDispatchFailureInput, RecordDispatchInput, TaskRelationSummary, VerifyPrimeData,
-    WorkerIdentity, DEFAULT_PRIME_CHILDREN_LIMIT, DEFAULT_PRIME_NOTES_LIMIT,
-    DISPATCH_FAILED_NOTE_PREFIX, DISPATCH_NOTE_PREFIX, EVENT_TASK_DISPATCHED,
-    EVENT_TASK_DISPATCH_FAILED,
+    format_dispatch_attach_note, format_dispatch_failed_note, format_dispatch_note,
+    sort_prime_dependencies, ActiveDispatch, AttachDispatchResult, AttachFenceState,
+    AttachFenceStatus, DispatchFailureRecord, DispatchMode, DispatchRecord, PrimeData,
+    PrimeDependency, RecordDispatchAttachInput, RecordDispatchFailureInput, RecordDispatchInput,
+    TaskRelationSummary, VerifyPrimeData, WorkerIdentity, DEFAULT_PRIME_CHILDREN_LIMIT,
+    DEFAULT_PRIME_NOTES_LIMIT, DISPATCH_FAILED_NOTE_PREFIX, DISPATCH_NOTE_PREFIX,
+    EVENT_TASK_DISPATCHED, EVENT_TASK_DISPATCH_ATTACHED, EVENT_TASK_DISPATCH_FAILED,
 };
 pub use review::{
     format_review_question_note, format_review_request_note, format_review_verdict_note,

@@ -14,6 +14,11 @@ use crate::review::ReviewLoop;
 /// Canonical `qm.events` kind recorded whenever a task is dispatched into Herdr.
 pub const EVENT_TASK_DISPATCHED: &str = "task.dispatched";
 
+/// Canonical `qm.events` kind recorded when an existing Herdr pane/worktree is
+/// bound via `dispatch --attach`, linking the `task.dispatched` event with the
+/// observed pane identity and `QUARTERMASTER_TASK` fence verification state.
+pub const EVENT_TASK_DISPATCH_ATTACHED: &str = "task.dispatch_attached";
+
 /// Canonical `qm.events` kind recorded when dispatch opens a pane but fails to
 /// achieve readiness or deliver the prime brief after bounded retries.
 pub const EVENT_TASK_DISPATCH_FAILED: &str = "task.dispatch_failed";
@@ -119,6 +124,93 @@ pub struct DispatchFailureRecord {
     pub note_seq: i32,
     pub status: String,
     pub failed_at: String,
+}
+
+/// Verification status of `QUARTERMASTER_TASK` (the Phase 3 worker attestation
+/// fence) on an existing Herdr pane bound via `dispatch --attach`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachFenceStatus {
+    /// `QUARTERMASTER_TASK=<task_id>` was observed in the pane's live process environment.
+    Armed,
+    /// `QUARTERMASTER_TASK` is not set in the already-running pane's environment
+    /// and could not be armed retroactively.
+    Unarmed,
+    /// The pane's process environment could not be inspected, so `QUARTERMASTER_TASK`
+    /// could not be armed or verified on the already-running pane.
+    Unverified,
+}
+
+impl AttachFenceStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Armed => "armed",
+            Self::Unarmed => "unarmed",
+            Self::Unverified => "unverified",
+        }
+    }
+}
+
+/// Recorded attestation-fence verification state for an attached dispatch.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttachFenceState {
+    pub status: AttachFenceStatus,
+    pub armed: bool,
+    pub env_var: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_pid: Option<u32>,
+    pub detail: String,
+}
+
+impl AttachFenceState {
+    pub fn armed(verified_pid: Option<u32>, detail: impl Into<String>) -> Self {
+        Self {
+            status: AttachFenceStatus::Armed,
+            armed: true,
+            env_var: QM_WORKER_TASK_ENV.to_string(),
+            verified_pid,
+            detail: detail.into(),
+        }
+    }
+
+    pub fn unarmed(verified_pid: Option<u32>, detail: impl Into<String>) -> Self {
+        Self {
+            status: AttachFenceStatus::Unarmed,
+            armed: false,
+            env_var: QM_WORKER_TASK_ENV.to_string(),
+            verified_pid,
+            detail: detail.into(),
+        }
+    }
+
+    pub fn unverified(detail: impl Into<String>) -> Self {
+        Self {
+            status: AttachFenceStatus::Unverified,
+            armed: false,
+            env_var: QM_WORKER_TASK_ENV.to_string(),
+            verified_pid: None,
+            detail: detail.into(),
+        }
+    }
+}
+
+/// Store input for atomically binding an existing Herdr pane/worktree to a task
+/// claim (`dispatch --attach`).
+#[derive(Debug, Clone)]
+pub struct RecordDispatchAttachInput {
+    pub dispatch: RecordDispatchInput,
+    pub ttl_seconds: Option<i64>,
+    pub fence: AttachFenceState,
+}
+
+/// Durable receipt returned after atomically attaching an existing pane/worktree
+/// to a task claim.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttachDispatchResult {
+    pub dispatch: DispatchRecord,
+    pub attach_event_id: String,
+    pub fence: AttachFenceState,
+    pub acquired_new_claim: bool,
 }
 
 /// Non-closed dispatched task surfaced in `catchup`.
@@ -360,6 +452,51 @@ pub fn format_dispatch_note(input: &RecordDispatchInput) -> String {
     )
 }
 
+/// Formats the `DISPATCH:` note written to `qm.task_notes` when an existing
+/// Herdr pane and worktree are bound via `dispatch --attach`. Records the exact
+/// pane identity and fence state (stating explicitly when `QUARTERMASTER_TASK`
+/// could not be armed on the already-running pane) on a single line with zero
+/// `PR:`/`RUN:`/`RAN:` evidence pointers so `evaluation_context_digest` is never
+/// perturbed.
+pub fn format_dispatch_attach_note(
+    dispatch: &RecordDispatchInput,
+    fence: &AttachFenceState,
+) -> String {
+    let model_part = dispatch
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|m| format!(" model={m}"))
+        .unwrap_or_default();
+    let tab_part = dispatch
+        .tab_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|t| format!(" tab={t}"))
+        .unwrap_or_default();
+    let detail_part = one_line(&fence.detail);
+    let fence_suffix = if detail_part.is_empty() {
+        format!("fence={}", fence.status.as_str())
+    } else {
+        format!("fence={} ({detail_part})", fence.status.as_str())
+    };
+    format!(
+        "{DISPATCH_NOTE_PREFIX} attached {} ({}){} as {} workspace={} pane={}{} worktree={} branch={} fencing={} {fence_suffix}",
+        one_line(&dispatch.agent_kind),
+        dispatch.mode.as_str(),
+        model_part,
+        one_line(&dispatch.agent_name),
+        one_line(&dispatch.workspace_id),
+        one_line(&dispatch.pane_id),
+        tab_part,
+        one_line(&dispatch.worktree_path),
+        one_line(&dispatch.branch),
+        dispatch.claim_fencing,
+    )
+}
+
 /// Formats the `DISPATCH FAILED:` note written to `qm.task_notes` when
 /// readiness or prime delivery fails after bounded retries. States plainly that
 /// prime was never delivered and keeps a single line without `RAN:` prefixes so
@@ -548,5 +685,72 @@ mod tests {
         assert!(ptrs.pr_urls.is_empty());
         assert!(ptrs.run_urls.is_empty());
         assert!(ptrs.ran_lines.is_empty());
+    }
+
+    #[test]
+    fn dispatch_attach_note_records_pane_and_fence_without_evidence_pointers() {
+        assert_eq!(EVENT_TASK_DISPATCH_ATTACHED, "task.dispatch_attached");
+        let dispatch = RecordDispatchInput {
+            task_id: "t-abc123".to_string(),
+            actor: "agy".to_string(),
+            agent_name: "t-abc123".to_string(),
+            agent_kind: "agy".to_string(),
+            model: Some("model-x".to_string()),
+            mode: DispatchMode::Work,
+            workspace_id: "w1RF".to_string(),
+            pane_id: "w1RF:p1".to_string(),
+            tab_id: Some("w1RF:t1".to_string()),
+            worktree_path: "/data/worktrees/herdr-quartermaster/t-abc123".to_string(),
+            branch: "tj/fix-attach".to_string(),
+            claim_fencing: 3,
+            now: None,
+        };
+
+        let armed = format_dispatch_attach_note(
+            &dispatch,
+            &AttachFenceState::armed(
+                Some(4242),
+                "QUARTERMASTER_TASK=t-abc123 verified in pane w1RF:p1 (agy pid 4242)",
+            ),
+        );
+        assert!(armed.starts_with(DISPATCH_NOTE_PREFIX));
+        assert!(armed.contains("attached agy (work)"));
+        assert!(armed.contains("pane=w1RF:p1"));
+        assert!(armed.contains("fencing=3"));
+        assert!(armed.contains("fence=armed"));
+        assert!(!armed.contains('\n'));
+
+        let unarmed = format_dispatch_attach_note(
+            &dispatch,
+            &AttachFenceState::unarmed(
+                Some(4242),
+                "QUARTERMASTER_TASK could not be armed on already-running pane w1RF:p1\nRAN: stays single line",
+            ),
+        );
+        assert!(unarmed.starts_with(DISPATCH_NOTE_PREFIX));
+        assert!(unarmed.contains("fence=unarmed"));
+        assert!(unarmed.contains("QUARTERMASTER_TASK could not be armed"));
+        assert!(!unarmed.contains('\n'));
+
+        let unverified = format_dispatch_attach_note(
+            &dispatch,
+            &AttachFenceState::unverified(
+                "QUARTERMASTER_TASK could not be armed or verified on already-running pane w1RF:p1",
+            ),
+        );
+        assert!(unverified.contains("fence=unverified"));
+
+        for (idx, body) in [armed, unarmed, unverified].into_iter().enumerate() {
+            let ptrs = extract_evidence_pointers(&[TaskNote {
+                id: idx as i64 + 10,
+                seq: idx as i32 + 1,
+                actor: "agy".to_string(),
+                body,
+                created_at: "2026-12-22T00:00:00Z".to_string(),
+            }]);
+            assert!(ptrs.pr_urls.is_empty());
+            assert!(ptrs.run_urls.is_empty());
+            assert!(ptrs.ran_lines.is_empty());
+        }
     }
 }

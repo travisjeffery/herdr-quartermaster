@@ -16,14 +16,16 @@ pub use client::{HerdrSocketClient, DEFAULT_AGENT_START_TIMEOUT_MS, DEFAULT_RPC_
 pub use error::HerdrError;
 pub use protocol::{
     evaluate_agent_readiness, resolve_socket_path, AgentInfo, AgentReadiness, OpenedTab,
-    OpenedWorkspace, PaneInfo, StartedAgent, TabInfo, WorkspaceInfo, WorkspaceWorktreeInfo,
-    WorktreeInfo, HERDR_SESSION_ENV, HERDR_SOCKET_PATH_ENV, RPC_CLIENT_ID,
+    OpenedWorkspace, PaneInfo, PaneProcessEntry, PaneProcessInfo, StartedAgent, TabInfo,
+    WorkspaceInfo, WorkspaceWorktreeInfo, WorktreeInfo, HERDR_SESSION_ENV, HERDR_SOCKET_PATH_ENV,
+    RPC_CLIENT_ID,
 };
 pub use runner::{
-    start_and_deliver_prompt, BoxFuture, HerdrBackend, LaunchDeliveryError, LaunchFailureStage,
-    OpenPaneRequest, OpenedPane, ReadinessPolicy, RunningAgent, SocketHerdrBackend,
-    StartAgentRequest, DEFAULT_READY_INITIAL_BACKOFF, DEFAULT_READY_MAX_BACKOFF,
-    DEFAULT_READY_TIMEOUT, QM_DISPATCH_READY_BACKOFF_MS_ENV, QM_DISPATCH_READY_TIMEOUT_MS_ENV,
+    parse_env_var_from_proc_environ, start_and_deliver_prompt, BoxFuture, HerdrBackend,
+    InspectedPane, LaunchDeliveryError, LaunchFailureStage, OpenPaneRequest, OpenedPane,
+    PaneFenceProbe, ReadinessPolicy, RunningAgent, SocketHerdrBackend, StartAgentRequest,
+    DEFAULT_READY_INITIAL_BACKOFF, DEFAULT_READY_MAX_BACKOFF, DEFAULT_READY_TIMEOUT,
+    QM_DISPATCH_READY_BACKOFF_MS_ENV, QM_DISPATCH_READY_TIMEOUT_MS_ENV,
 };
 pub use trust::{
     ensure_agy_trusted_workspace, ensure_agy_trusted_workspace_for_agent, is_agy_agent_kind,
@@ -31,6 +33,7 @@ pub use trust::{
     AGY_TRUSTED_WORKSPACES_KEY, QM_AGY_SETTINGS_PATH_ENV,
 };
 pub use worktree::{
-    list_git_worktrees, parse_worktree_porcelain, prepare_task_worktree, worktree_target_path,
+    canonical_or_clean_path, git_common_dir, inspect_git_checkout, list_git_worktrees,
+    parse_worktree_porcelain, prepare_task_worktree, worktree_target_path, GitCheckoutInfo,
     GitWorktree, WorktreePrep,
 };

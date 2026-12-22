@@ -160,7 +160,7 @@ pub struct TabInfo {
     pub focused: bool,
 }
 
-/// Pane entry returned by `pane.list`, `workspace.create`, and `tab.create`.
+/// Pane entry returned by `pane.list`, `pane.get`, `workspace.create`, and `tab.create`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PaneInfo {
     #[serde(default)]
@@ -172,9 +172,49 @@ pub struct PaneInfo {
     #[serde(default)]
     pub agent: Option<String>,
     #[serde(default)]
+    pub agent_status: String,
+    #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
+    pub foreground_cwd: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub restore_error: Option<String>,
+    #[serde(default)]
     pub focused: bool,
+}
+
+/// Foreground process entry returned inside `pane.process_info`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PaneProcessEntry {
+    #[serde(default)]
+    pub pid: u32,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub cmdline: String,
+    #[serde(default)]
+    pub argv: Vec<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+}
+
+/// Process summary returned by Herdr's `pane.process_info`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PaneProcessInfo {
+    #[serde(default)]
+    pub pane_id: String,
+    #[serde(default)]
+    pub shell_pid: Option<u32>,
+    #[serde(default)]
+    pub foreground_process_group_id: Option<u32>,
+    #[serde(default)]
+    pub foreground_processes: Vec<PaneProcessEntry>,
+    #[serde(default)]
+    pub tty: Option<String>,
 }
 
 /// Worktree entry returned by `worktree.list`, `worktree.create`, and `worktree.open`.

@@ -17,7 +17,10 @@ use std::process::ExitCode;
 use std::time::SystemTime;
 
 use clap::{Parser, Subcommand};
-use dispatch::{execute_dispatch, execute_focus, CliError, DispatchRequest, GitWorktreePreparer};
+use dispatch::{
+    execute_dispatch, execute_dispatch_attach, execute_focus, AttachDispatchRequest, CliError,
+    DispatchRequest, GitWorktreePreparer,
+};
 use messages::{
     execute_answer_message, execute_ask_question, execute_broadcast, execute_claim_file,
     execute_handoff, execute_pickup_handoff, execute_propose_interface, execute_release_file_claim,
@@ -293,6 +296,9 @@ enum Command {
     Dispatch {
         /// Task identifier
         id: String,
+        /// Bind an existing Herdr pane and worktree to this task's claim instead of starting a new pane
+        #[arg(long = "attach", value_name = "PANE_ID")]
+        attach: Option<String>,
         /// Agent kind (claude, codex, muse, pi, agy, ...; defaults to config worker_agent)
         #[arg(long = "agent", visible_alias = "kind")]
         agent: Option<String>,
@@ -1621,6 +1627,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
 
         Command::Dispatch {
             id,
+            attach,
             agent,
             model,
             verify,
@@ -1640,29 +1647,50 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             let worktree_root = resolve_worktree_root(&cfg)?;
             let writer = connect_writer_for_cli().await?;
             let herdr = SocketHerdrBackend::from_env(cfg.herdr_socket.as_deref());
-            let worktrees = GitWorktreePreparer;
-            let out = execute_dispatch(
-                &writer,
-                &cfg,
-                &worktree_root,
-                &herdr,
-                &worktrees,
-                &DispatchRequest {
-                    task_id: id,
-                    agent_kind: agent,
-                    model,
-                    mode: if verify {
-                        DispatchMode::Verify
-                    } else {
-                        DispatchMode::Work
+            let mode = if verify {
+                DispatchMode::Verify
+            } else {
+                DispatchMode::Work
+            };
+            let out = if let Some(pane_id) = attach {
+                execute_dispatch_attach(
+                    &writer,
+                    &cfg,
+                    &worktree_root,
+                    &herdr,
+                    &AttachDispatchRequest {
+                        task_id: id,
+                        pane_id,
+                        agent_kind: agent,
+                        model,
+                        mode,
+                        focus,
+                        actor,
+                        ttl_seconds,
                     },
-                    focus,
-                    actor,
-                    ttl_seconds,
-                    notes_limit,
-                },
-            )
-            .await?;
+                )
+                .await?
+            } else {
+                let worktrees = GitWorktreePreparer;
+                execute_dispatch(
+                    &writer,
+                    &cfg,
+                    &worktree_root,
+                    &herdr,
+                    &worktrees,
+                    &DispatchRequest {
+                        task_id: id,
+                        agent_kind: agent,
+                        model,
+                        mode,
+                        focus,
+                        actor,
+                        ttl_seconds,
+                        notes_limit,
+                    },
+                )
+                .await?
+            };
 
             if as_json {
                 print_json(&out)?;

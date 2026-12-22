@@ -178,6 +178,7 @@ fn write_commands_attempt_live_db_without_guard_refusal() {
         &["close", "t-123456", "--attest", "/nonexistent/attest.json"][..],
         &["close", "t-123456", "--weak", "too vague"][..],
         &["dispatch", "t-123456"][..],
+        &["dispatch", "t-123456", "--attach", "w1:p1"][..],
         &["review", "start", "t-123456", "--no-dispatch"][..],
         &[
             "review",
@@ -3277,5 +3278,738 @@ directory = "{wt}"
 
     if let Err(msg) = res {
         panic!("dispatch_agy_folder_trust_seeding_end_to_end_via_cli failed: {msg}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dispatch_attach_recovery_end_to_end_via_cli() {
+    use std::collections::BTreeSet;
+
+    let Some((host, user)) = scratch_socket_or_skip("dispatch_attach_recovery_end_to_end_via_cli")
+    else {
+        return;
+    };
+    if !ensure_database(&host, &user, DEFAULT_CLI_TEST_DB)
+        .await
+        .expect("ensure cli test database")
+    {
+        eprintln!("skipping dispatch_attach_recovery_end_to_end_via_cli: cannot connect to {host}");
+        return;
+    }
+
+    let mut pg_cfg = PgConfig::new();
+    pg_cfg.host(&host);
+    pg_cfg.dbname(DEFAULT_CLI_TEST_DB);
+    pg_cfg.user(&user);
+    let (admin, conn) = pg_cfg.connect(NoTls).await.expect("connect cli admin");
+    let _driver = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    admin
+        .execute("SELECT pg_advisory_lock($1)", &[&CLI_TEST_LOCK_KEY])
+        .await
+        .expect("acquire cli test lock");
+    admin
+        .batch_execute("DROP SCHEMA IF EXISTS qm CASCADE")
+        .await
+        .expect("reset qm schema");
+
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let tmp = make_temp_dir("dispatch-attach-e2e");
+    let repo_dir = tmp.join("sample-repo");
+    let other_repo_dir = tmp.join("other-repo");
+    let wt_root = tmp.join("worktrees");
+    init_scratch_git_repo(&repo_dir);
+    init_scratch_git_repo(&other_repo_dir);
+
+    let cfg_path = tmp.join("config.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"
+repo = "{repo}"
+worker_agent = "claude"
+branch_prefix = "tj/"
+base_branch = "main"
+
+[repos]
+sample-repo = "{repo}"
+other-repo = "{other}"
+
+[worktrees]
+directory = "{wt}"
+"#,
+            repo = repo_dir.display(),
+            other = other_repo_dir.display(),
+            wt = wt_root.display(),
+        ),
+    )
+    .unwrap();
+
+    #[derive(Default)]
+    struct AttachFakeHerdr {
+        next_ws: usize,
+        never_ready: bool,
+        agents: BTreeMap<String, Value>,
+        panes: BTreeMap<String, Value>,
+        workspaces: BTreeMap<String, Value>,
+        process_info: BTreeMap<String, Value>,
+    }
+
+    let sock_path = tmp.join("fake-herdr-attach.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind fake herdr socket");
+    let state = Arc::new(Mutex::new(AttachFakeHerdr::default()));
+    let state_srv = Arc::clone(&state);
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let st = Arc::clone(&state_srv);
+            tokio::spawn(async move {
+                let (reader, mut writer) = stream.into_split();
+                let mut buf_reader = BufReader::new(reader);
+                let mut line = String::new();
+                if buf_reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                    return;
+                };
+                let id = req["id"].as_str().unwrap_or("").to_string();
+                let method = req["method"].as_str().unwrap_or("").to_string();
+                let params = req["params"].clone();
+
+                let resp = {
+                    let mut guard = st.lock().unwrap();
+                    match method.as_str() {
+                        "agent.list" => json!({
+                            "id": id,
+                            "result": {
+                                "type": "agent_list",
+                                "agents": guard.agents.values().cloned().collect::<Vec<_>>()
+                            }
+                        }),
+                        "workspace.list" => json!({
+                            "id": id,
+                            "result": {
+                                "type": "workspace_list",
+                                "workspaces": guard.workspaces.values().cloned().collect::<Vec<_>>()
+                            }
+                        }),
+                        "workspace.get" => {
+                            let ws_id = params["workspace_id"].as_str().unwrap_or("");
+                            if let Some(ws) = guard.workspaces.get(ws_id).cloned() {
+                                json!({ "id": id, "result": { "type": "workspace_info", "workspace": ws } })
+                            } else {
+                                json!({ "id": id, "error": { "code": "workspace_not_found", "message": "not found" } })
+                            }
+                        }
+                        "pane.get" => {
+                            let pid = params["pane_id"].as_str().unwrap_or("");
+                            if let Some(pane) = guard.panes.get(pid).cloned() {
+                                json!({ "id": id, "result": { "type": "pane_info", "pane": pane } })
+                            } else {
+                                json!({ "id": id, "error": { "code": "pane_not_found", "message": "pane does not exist" } })
+                            }
+                        }
+                        "pane.process_info" => {
+                            let pid = params["pane_id"].as_str().unwrap_or("");
+                            if let Some(pinfo) = guard.process_info.get(pid).cloned() {
+                                json!({ "id": id, "result": { "type": "pane_process_info", "process_info": pinfo } })
+                            } else {
+                                json!({ "id": id, "error": { "code": "unknown_method", "message": "no process info" } })
+                            }
+                        }
+                        "workspace.create" => {
+                            guard.next_ws += 1;
+                            let n = guard.next_ws;
+                            let ws_id = format!("w{n}");
+                            let tab_id = format!("{ws_id}:t1");
+                            let pane_id = format!("{ws_id}:p1");
+                            let cwd = params["cwd"].as_str().unwrap_or("").to_string();
+                            let label = params["label"].as_str().unwrap_or("").to_string();
+                            let ws_info = json!({
+                                "workspace_id": ws_id,
+                                "label": label,
+                                "focused": false,
+                                "pane_count": 1,
+                                "tab_count": 1,
+                                "active_tab_id": tab_id,
+                                "worktree": null
+                            });
+                            let pane_info = json!({
+                                "pane_id": pane_id,
+                                "workspace_id": ws_id,
+                                "tab_id": tab_id,
+                                "cwd": cwd,
+                                "foreground_cwd": cwd,
+                                "focused": false
+                            });
+                            guard.workspaces.insert(ws_id.clone(), ws_info.clone());
+                            guard.panes.insert(pane_id.clone(), pane_info.clone());
+                            json!({
+                                "id": id,
+                                "result": {
+                                    "workspace": ws_info,
+                                    "tab": { "tab_id": tab_id, "workspace_id": ws_id, "label": label },
+                                    "root_pane": pane_info
+                                }
+                            })
+                        }
+                        "agent.start" => {
+                            let name = params["name"].as_str().unwrap_or("").to_string();
+                            let kind = params["kind"].as_str().unwrap_or("").to_string();
+                            let pane_id = params["pane_id"].as_str().unwrap_or("").to_string();
+                            let ws_id = pane_id.split(':').next().unwrap_or("w1").to_string();
+                            let cwd = guard
+                                .panes
+                                .get(&pane_id)
+                                .and_then(|p| p["cwd"].as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let never_ready = guard.never_ready;
+                            if let Some(pane) = guard.panes.get_mut(&pane_id) {
+                                pane["agent"] = json!(kind);
+                                pane["agent_status"] =
+                                    json!(if never_ready { "blocked" } else { "idle" });
+                            }
+                            let agent = json!({
+                                "name": name,
+                                "agent": kind,
+                                "agent_status": if guard.never_ready { "blocked" } else { "idle" },
+                                "pane_id": pane_id,
+                                "tab_id": format!("{ws_id}:t1"),
+                                "workspace_id": ws_id,
+                                "cwd": cwd,
+                                "interactive_ready": !guard.never_ready
+                            });
+                            guard.agents.insert(name, agent.clone());
+                            json!({
+                                "id": id,
+                                "result": {
+                                    "agent": agent,
+                                    "argv": params.get("args").cloned().unwrap_or_else(|| json!([]))
+                                }
+                            })
+                        }
+                        "agent.get" => {
+                            let target = params["target"].as_str().unwrap_or("");
+                            if let Some(agent) = guard.agents.get(target).cloned() {
+                                json!({ "id": id, "result": { "agent": agent } })
+                            } else {
+                                json!({ "id": id, "error": { "code": "agent_not_found", "message": "not found" } })
+                            }
+                        }
+                        "agent.prompt" => {
+                            let target = params["target"].as_str().unwrap_or("");
+                            json!({ "id": id, "result": { "agent": { "name": target, "agent_status": "working" } } })
+                        }
+                        _ => json!({ "id": id, "result": {} }),
+                    }
+                };
+                let mut out = serde_json::to_vec(&resp).unwrap();
+                out.push(b'\n');
+                let _ = writer.write_all(&out).await;
+                let _ = writer.flush().await;
+            });
+        }
+    });
+
+    let run_cli = |args: &[&str]| {
+        Command::new(bin_path())
+            .args(args)
+            .env("QM_PG_SOCKET", &host)
+            .env("QM_PG_DB", DEFAULT_CLI_TEST_DB)
+            .env("QM_PG_USER", &user)
+            .env("QM_CONFIG", &cfg_path)
+            .env("QM_WORKTREES_DIR", &wt_root)
+            .env("HERDR_SOCKET_PATH", &sock_path)
+            .env("QM_DISPATCH_READY_TIMEOUT_MS", "80")
+            .env("QM_DISPATCH_READY_BACKOFF_MS", "15")
+            .env_remove("HERDR_SESSION")
+            .env_remove("QUARTERMASTER_TASK")
+            .output()
+            .expect("spawn quartermaster-rs")
+    };
+
+    let mut _child_guards: Vec<ChildGuard> = Vec::new();
+
+    let res: Result<(), String> = (|| {
+        if !run_cli(&["init"]).status.success() {
+            return Err("init failed".to_string());
+        }
+
+        // 1. Clean baseline dispatch to compare shape against.
+        let t_clean: Value = serde_json::from_slice(
+            &run_cli(&[
+                "create",
+                "Clean baseline CLI task",
+                "--repo",
+                "sample-repo",
+                "--json",
+            ])
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        let t_clean_id = t_clean["id"]
+            .as_str()
+            .ok_or("missing t_clean_id")?
+            .to_string();
+        let d_clean = run_cli(&[
+            "dispatch",
+            &t_clean_id,
+            "--agent",
+            "claude",
+            "--model",
+            "model-x",
+            "--json",
+        ]);
+        if !d_clean.status.success() {
+            return Err(format!(
+                "clean dispatch failed: {}",
+                String::from_utf8_lossy(&d_clean.stderr)
+            ));
+        }
+        let clean_focus: Value =
+            serde_json::from_slice(&run_cli(&["focus", &t_clean_id, "--json"]).stdout)
+                .map_err(|e| e.to_string())?;
+        let clean_events: Vec<Value> = serde_json::from_slice(
+            &run_cli(&[
+                "events",
+                "--entity-type",
+                "task",
+                "--entity-id",
+                &t_clean_id,
+                "--json",
+            ])
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        let clean_disp_ev = clean_events
+            .iter()
+            .find(|e| e["kind"] == "task.dispatched")
+            .ok_or("missing clean task.dispatched")?;
+
+        // 2. Simulated failed dispatch -> needs_me + dispatched: false -> attach recovery
+        //    against a real armed child process -> focus --json now reports dispatched: true
+        //    with exact clean-dispatch record shape.
+        let t_fail: Value = serde_json::from_slice(
+            &run_cli(&[
+                "create",
+                "Simulated failed dispatch task",
+                "--repo",
+                "sample-repo",
+                "--json",
+            ])
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        let t_fail_id = t_fail["id"]
+            .as_str()
+            .ok_or("missing t_fail_id")?
+            .to_string();
+        state.lock().unwrap().never_ready = true;
+        let fail_run = run_cli(&[
+            "dispatch", &t_fail_id, "--agent", "claude", "--model", "model-x",
+        ]);
+        if fail_run.status.success() {
+            return Err("simulated failed dispatch unexpectedly succeeded".to_string());
+        }
+        state.lock().unwrap().never_ready = false;
+
+        let focus_before: Value =
+            serde_json::from_slice(&run_cli(&["focus", &t_fail_id, "--json"]).stdout)
+                .map_err(|e| e.to_string())?;
+        if focus_before["dispatched"] != false {
+            return Err(format!(
+                "expected dispatched=false after failed dispatch, got: {focus_before}"
+            ));
+        }
+
+        // Spawn a real armed subprocess carrying QUARTERMASTER_TASK=<t_fail_id> so
+        // SocketHerdrBackend's /proc/<pid>/environ check is exercised end-to-end.
+        let armed_child = ChildGuard(
+            Command::new("sleep")
+                .arg("30")
+                .env("QUARTERMASTER_TASK", &t_fail_id)
+                .spawn()
+                .map_err(|e| format!("spawn armed helper: {e}"))?,
+        );
+        let armed_pid = armed_child.0.id();
+        _child_guards.push(armed_child);
+        {
+            let mut guard = state.lock().unwrap();
+            let cwd = guard.panes["w2:p1"]["cwd"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            guard.process_info.insert(
+                "w2:p1".to_string(),
+                json!({
+                    "pane_id": "w2:p1",
+                    "shell_pid": armed_pid,
+                    "foreground_process_group_id": armed_pid,
+                    "foreground_processes": [{
+                        "pid": armed_pid,
+                        "name": "claude",
+                        "cmdline": "claude --model model-x",
+                        "argv": ["claude", "--model", "model-x"],
+                        "cwd": cwd
+                    }]
+                }),
+            );
+        }
+
+        let attach_fail = run_cli(&["dispatch", &t_fail_id, "--attach", "w2:p1", "--json"]);
+        if !attach_fail.status.success() {
+            return Err(format!(
+                "dispatch --attach after failed dispatch failed: {}",
+                String::from_utf8_lossy(&attach_fail.stderr)
+            ));
+        }
+        let attach_fail_json: Value =
+            serde_json::from_slice(&attach_fail.stdout).map_err(|e| e.to_string())?;
+        if attach_fail_json["attached"] != true
+            || attach_fail_json["claim_fencing"] != 2
+            || attach_fail_json["pane_id"] != "w2:p1"
+            || attach_fail_json["model"] != "model-x"
+        {
+            return Err(format!("unexpected attach json: {attach_fail_json}"));
+        }
+        #[cfg(target_os = "linux")]
+        if attach_fail_json["fence"]["status"] != "armed"
+            || attach_fail_json["fence"]["armed"] != true
+        {
+            return Err(format!(
+                "expected verified armed fence on Linux: {attach_fail_json}"
+            ));
+        }
+
+        let focus_after: Value =
+            serde_json::from_slice(&run_cli(&["focus", &t_fail_id, "--json"]).stdout)
+                .map_err(|e| e.to_string())?;
+        if focus_after["dispatched"] != true
+            || focus_after["dispatch"]["pane_id"] != "w2:p1"
+            || focus_after["dispatch"]["workspace_id"] != "w2"
+            || focus_after["dispatch"]["claim_fencing"] != 2
+        {
+            return Err(format!(
+                "focus --json did not report attached dispatch: {focus_after}"
+            ));
+        }
+        let clean_disp_keys: BTreeSet<&str> = clean_focus["dispatch"]
+            .as_object()
+            .ok_or("clean dispatch object")?
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let attach_disp_keys: BTreeSet<&str> = focus_after["dispatch"]
+            .as_object()
+            .ok_or("attach dispatch object")?
+            .keys()
+            .map(String::as_str)
+            .collect();
+        if clean_disp_keys != attach_disp_keys {
+            return Err(format!(
+                "dispatch record shape mismatch: clean={clean_disp_keys:?} attach={attach_disp_keys:?}"
+            ));
+        }
+
+        let fail_events: Vec<Value> = serde_json::from_slice(
+            &run_cli(&[
+                "events",
+                "--entity-type",
+                "task",
+                "--entity-id",
+                &t_fail_id,
+                "--json",
+            ])
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        let attach_disp_ev = fail_events
+            .iter()
+            .find(|e| e["kind"] == "task.dispatched")
+            .ok_or("missing attached task.dispatched")?;
+        let clean_ev_keys: BTreeSet<&str> = clean_disp_ev["payload"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let attach_ev_keys: BTreeSet<&str> = attach_disp_ev["payload"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        if clean_ev_keys != attach_ev_keys {
+            return Err(format!(
+                "task.dispatched payload keys mismatch: clean={clean_ev_keys:?} attach={attach_ev_keys:?}"
+            ));
+        }
+
+        // 3. Bare manual claim recovery on an already-running pane WITHOUT QUARTERMASTER_TASK
+        //    (and with a worker-created neutral `tj/manual-recovery` branch inside the worktree):
+        //    preserves claim fencing=1, records unarmed fence explicitly in output & task record.
+        let t_manual: Value = serde_json::from_slice(
+            &run_cli(&[
+                "create",
+                "Manual recovery task",
+                "--repo",
+                "sample-repo",
+                "--json",
+            ])
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        let t_manual_id = t_manual["id"]
+            .as_str()
+            .ok_or("missing t_manual_id")?
+            .to_string();
+        if !run_cli(&["claim", &t_manual_id, "--actor", "claude"])
+            .status
+            .success()
+        {
+            return Err("manual claim failed".to_string());
+        }
+        let manual_wt = qm_herdr::prepare_task_worktree(
+            &repo_dir,
+            &wt_root,
+            "tj/",
+            "main",
+            &t_manual_id,
+            "Manual recovery task",
+        )
+        .map_err(|e| e.to_string())?;
+        // Switch the worktree onto a neutral `tj/` PR branch (matching real personal-repo workflow).
+        let co = Command::new("git")
+            .arg("-C")
+            .arg(&manual_wt.path)
+            .args(["checkout", "-b", "tj/manual-recovery"])
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !co.status.success() {
+            return Err(format!(
+                "git checkout failed: {}",
+                String::from_utf8_lossy(&co.stderr)
+            ));
+        }
+
+        let unarmed_child = ChildGuard(
+            Command::new("sleep")
+                .arg("30")
+                .env_remove("QUARTERMASTER_TASK")
+                .spawn()
+                .map_err(|e| format!("spawn unarmed helper: {e}"))?,
+        );
+        let unarmed_pid = unarmed_child.0.id();
+        _child_guards.push(unarmed_child);
+        {
+            let mut guard = state.lock().unwrap();
+            let wt_str = manual_wt.path.to_string_lossy().to_string();
+            guard.workspaces.insert(
+                "w5".to_string(),
+                json!({
+                    "workspace_id": "w5",
+                    "label": t_manual_id,
+                    "focused": false,
+                    "pane_count": 1,
+                    "tab_count": 1,
+                    "active_tab_id": "w5:t1",
+                    "worktree": null
+                }),
+            );
+            guard.panes.insert(
+                "w5:p1".to_string(),
+                json!({
+                    "pane_id": "w5:p1",
+                    "workspace_id": "w5",
+                    "tab_id": "w5:t1",
+                    "agent": "claude",
+                    "agent_status": "working",
+                    "cwd": wt_str,
+                    "foreground_cwd": wt_str,
+                    "focused": false
+                }),
+            );
+            guard.process_info.insert(
+                "w5:p1".to_string(),
+                json!({
+                    "pane_id": "w5:p1",
+                    "shell_pid": unarmed_pid,
+                    "foreground_process_group_id": unarmed_pid,
+                    "foreground_processes": [{
+                        "pid": unarmed_pid,
+                        "name": "claude",
+                        "cmdline": "claude",
+                        "argv": ["claude"],
+                        "cwd": wt_str
+                    }]
+                }),
+            );
+        }
+
+        let manual_attach = run_cli(&["dispatch", &t_manual_id, "--attach", "w5:p1"]);
+        if !manual_attach.status.success() {
+            return Err(format!(
+                "manual attach failed: {}",
+                String::from_utf8_lossy(&manual_attach.stderr)
+            ));
+        }
+        let manual_stdout = String::from_utf8_lossy(&manual_attach.stdout);
+        if !manual_stdout.contains("Attached")
+            || !manual_stdout.contains("WARNING:")
+            || !manual_stdout.contains("QUARTERMASTER_TASK could not be armed")
+        {
+            return Err(format!(
+                "expected explicit unarmed fence warning in attach output, got:\n{manual_stdout}"
+            ));
+        }
+
+        let manual_focus: Value =
+            serde_json::from_slice(&run_cli(&["focus", &t_manual_id, "--json"]).stdout)
+                .map_err(|e| e.to_string())?;
+        if manual_focus["dispatched"] != true
+            || manual_focus["dispatch"]["pane_id"] != "w5:p1"
+            || manual_focus["dispatch"]["claim_fencing"] != 1
+            || manual_focus["dispatch"]["branch"] != "tj/manual-recovery"
+        {
+            return Err(format!("unexpected manual focus json: {manual_focus}"));
+        }
+
+        let manual_detail: Value =
+            serde_json::from_slice(&run_cli(&["task", &t_manual_id, "--json"]).stdout)
+                .map_err(|e| e.to_string())?;
+        let has_fence_note = manual_detail["notes"].as_array().is_some_and(|notes| {
+            notes.iter().any(|n| {
+                n["body"].as_str().is_some_and(|b| {
+                    b.contains("pane=w5:p1")
+                        && b.contains("fence=unarmed")
+                        && b.contains("QUARTERMASTER_TASK could not be armed")
+                })
+            })
+        });
+        if !has_fence_note {
+            return Err(format!(
+                "missing explicit unarmed fence note on task record: {manual_detail}"
+            ));
+        }
+
+        // 4. Refusals: missing pane and mismatched worktree (different task's worktree
+        //    AND different repository) both refuse cleanly with non-zero exit.
+        let t_refuse: Value = serde_json::from_slice(
+            &run_cli(&[
+                "create",
+                "Refusal CLI task",
+                "--repo",
+                "sample-repo",
+                "--json",
+            ])
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        let t_refuse_id = t_refuse["id"]
+            .as_str()
+            .ok_or("missing t_refuse_id")?
+            .to_string();
+
+        let missing_out = run_cli(&["dispatch", &t_refuse_id, "--attach", "w404:p1"]);
+        if missing_out.status.success() {
+            return Err("attach to missing pane unexpectedly succeeded".to_string());
+        }
+        let missing_err = String::from_utf8_lossy(&missing_out.stderr);
+        if !missing_err.contains("does not exist") {
+            return Err(format!(
+                "expected clear missing-pane error, got: {missing_err}"
+            ));
+        }
+
+        // Pane pointing at a different task's git worktree.
+        let other_task_wt = qm_herdr::prepare_task_worktree(
+            &repo_dir,
+            &wt_root,
+            "tj/",
+            "main",
+            "t-other9",
+            "Different task worktree",
+        )
+        .map_err(|e| e.to_string())?;
+        {
+            let mut guard = state.lock().unwrap();
+            let other_str = other_task_wt.path.to_string_lossy().to_string();
+            guard.panes.insert(
+                "w8:p1".to_string(),
+                json!({
+                    "pane_id": "w8:p1",
+                    "workspace_id": "w8",
+                    "tab_id": "w8:t1",
+                    "agent": "claude",
+                    "cwd": other_str,
+                    "foreground_cwd": other_str,
+                    "focused": false
+                }),
+            );
+        }
+        let mismatch_out = run_cli(&["dispatch", &t_refuse_id, "--attach", "w8:p1"]);
+        if mismatch_out.status.success() {
+            return Err("attach to different task worktree unexpectedly succeeded".to_string());
+        }
+        let mismatch_err = String::from_utf8_lossy(&mismatch_out.stderr);
+        if !mismatch_err.contains("t-other9") {
+            return Err(format!(
+                "expected foreign task ID mismatch error, got: {mismatch_err}"
+            ));
+        }
+
+        // Pane pointing at a completely different git repository.
+        {
+            let mut guard = state.lock().unwrap();
+            let other_repo_str = other_repo_dir.to_string_lossy().to_string();
+            guard.panes.insert(
+                "w9:p1".to_string(),
+                json!({
+                    "pane_id": "w9:p1",
+                    "workspace_id": "w9",
+                    "tab_id": "w9:t1",
+                    "agent": "claude",
+                    "cwd": other_repo_str,
+                    "foreground_cwd": other_repo_str,
+                    "focused": false
+                }),
+            );
+        }
+        let repo_mismatch = run_cli(&["dispatch", &t_refuse_id, "--attach", "w9:p1"]);
+        if repo_mismatch.status.success() {
+            return Err("attach to different git repo unexpectedly succeeded".to_string());
+        }
+        let repo_err = String::from_utf8_lossy(&repo_mismatch.stderr);
+        if !repo_err.contains("different git repository") {
+            return Err(format!("expected repo mismatch error, got: {repo_err}"));
+        }
+
+        Ok(())
+    })();
+
+    drop(_child_guards);
+    server_task.abort();
+    let _ = fs::remove_dir_all(&tmp);
+    let _ = admin
+        .execute("SELECT pg_advisory_unlock($1)", &[&CLI_TEST_LOCK_KEY])
+        .await;
+
+    if let Err(msg) = res {
+        panic!("dispatch_attach_recovery_end_to_end_via_cli failed: {msg}");
     }
 }

@@ -1,14 +1,15 @@
 use std::time::{Duration, SystemTime};
 
 use qm_core::{
-    advisory_lock_id, criteria_digest, enumerate_criteria, evaluation_context_digest,
-    extract_evidence_pointers, format_dispatch_failed_note, format_dispatch_note,
-    format_system_time_rfc3339, require_task_id, sort_prime_dependencies, truncate_to_micros,
-    validate_claim_ttl, ActiveDispatch, ClaimTaskInput, DispatchFailureRecord, DispatchMode,
-    DispatchRecord, DomainError, PrimeData, PrimeDependency, RecordDispatchFailureInput,
+    advisory_lock_id, clean_posix_path, criteria_digest, enumerate_criteria,
+    evaluation_context_digest, extract_evidence_pointers, format_dispatch_attach_note,
+    format_dispatch_failed_note, format_dispatch_note, format_system_time_rfc3339, require_task_id,
+    sort_prime_dependencies, truncate_to_micros, validate_claim_ttl, ActiveDispatch,
+    AttachDispatchResult, ClaimTaskInput, DispatchFailureRecord, DispatchMode, DispatchRecord,
+    DomainError, PrimeData, PrimeDependency, RecordDispatchAttachInput, RecordDispatchFailureInput,
     RecordDispatchInput, TaskClaim, TaskDetail, TaskHold, TaskNote, TaskRelationSummary,
     WorkerIdentity, DEFAULT_PRIME_CHILDREN_LIMIT, DEP_BLOCKS, EVENT_TASK_DISPATCHED,
-    EVENT_TASK_DISPATCH_FAILED,
+    EVENT_TASK_DISPATCH_ATTACHED, EVENT_TASK_DISPATCH_FAILED,
 };
 use serde_json::{json, Value};
 use tokio_postgres::{IsolationLevel, Transaction};
@@ -36,6 +37,22 @@ pub struct DispatchClaimResult {
     /// True when this dispatch acquired a fresh claim (incrementing `claim_fencing`),
     /// so a downstream launch failure can safely roll back with `unclaim_task`.
     pub acquired_new_claim: bool,
+}
+
+/// Summary extracted from a task's latest `task.dispatch_failed` event so
+/// `dispatch --attach` can correlate recovery with a prior failed dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchFailureSummary {
+    pub event_id: String,
+    pub agent_name: String,
+    pub agent_kind: String,
+    pub model: Option<String>,
+    pub workspace_id: String,
+    pub pane_id: String,
+    pub tab_id: Option<String>,
+    pub worktree_path: String,
+    pub branch: String,
+    pub claim_fencing: i64,
 }
 
 impl Store {
@@ -316,18 +333,18 @@ impl WriteStore {
             )));
         }
 
-        let payload = json!({
-            "agent_name": agent_name,
-            "agent_kind": agent_kind,
-            "model": input.model.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-            "mode": input.mode,
-            "workspace_id": workspace_id,
-            "pane_id": pane_id,
-            "tab_id": input.tab_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-            "worktree_path": worktree_path,
-            "branch": branch,
-            "claim_fencing": input.claim_fencing,
-        });
+        let payload = build_dispatch_event_payload(
+            agent_name,
+            agent_kind,
+            input.model.as_deref(),
+            input.mode,
+            workspace_id,
+            pane_id,
+            input.tab_id.as_deref(),
+            worktree_path,
+            branch,
+            input.claim_fencing,
+        );
 
         let event_id = append_event_tx(
             &tx,
@@ -424,6 +441,501 @@ impl WriteStore {
             worktree_path: worktree_path.to_string(),
             branch: branch.to_string(),
             claim_fencing: input.claim_fencing,
+        })
+    }
+
+    /// Resolves the latest `task.dispatch_failed` event summary for `task_id`,
+    /// if any, so `dispatch --attach` can correlate recovery with a failed launch.
+    pub async fn latest_dispatch_failure(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<DispatchFailureSummary>, StoreError> {
+        let task_id = require_task_id(task_id, "task id")?;
+        let mut client = self.get_conn().await?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "begin latest_dispatch_failure transaction",
+                source,
+            })?;
+        let row = tx
+            .query_opt(
+                "SELECT event_id, payload::text \
+                 FROM qm.events \
+                 WHERE entity_type = 'task' \
+                   AND entity_id = $1 \
+                   AND kind = $2 \
+                 ORDER BY seq DESC \
+                 LIMIT 1",
+                &[&task_id, &EVENT_TASK_DISPATCH_FAILED],
+            )
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "read latest task.dispatch_failed event",
+                source,
+            })?;
+        tx.commit().await.map_err(|source| StoreError::Query {
+            context: "commit latest_dispatch_failure transaction",
+            source,
+        })?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let event_id: String = row.get(0);
+        let raw_payload: String = row.get(1);
+        let payload: Value = serde_json::from_str(&raw_payload).map_err(|err| {
+            DomainError::InvalidInput(format!("corrupt task.dispatch_failed payload json: {err}"))
+        })?;
+        Ok(Some(DispatchFailureSummary {
+            event_id,
+            agent_name: payload["agent_name"].as_str().unwrap_or("").to_string(),
+            agent_kind: payload["agent_kind"].as_str().unwrap_or("").to_string(),
+            model: payload["model"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            workspace_id: payload["workspace_id"].as_str().unwrap_or("").to_string(),
+            pane_id: payload["pane_id"].as_str().unwrap_or("").to_string(),
+            tab_id: payload["tab_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            worktree_path: payload["worktree_path"].as_str().unwrap_or("").to_string(),
+            branch: payload["branch"].as_str().unwrap_or("").to_string(),
+            claim_fencing: payload["claim_fencing"].as_i64().unwrap_or(0),
+        }))
+    }
+
+    /// Checks whether any OTHER non-closed task's latest dispatch is already
+    /// bound to `pane_id` or `worktree_path`.
+    pub async fn find_conflicting_active_dispatch(
+        &self,
+        task_id: &str,
+        pane_id: &str,
+        worktree_path: &str,
+    ) -> Result<Option<ActiveDispatch>, StoreError> {
+        let task_id = require_task_id(task_id, "task id")?;
+        let mut client = self.get_conn().await?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "begin find_conflicting_active_dispatch transaction",
+                source,
+            })?;
+        let conflict =
+            find_conflicting_active_dispatch_tx(&tx, &task_id, pane_id, worktree_path).await?;
+        tx.commit().await.map_err(|source| StoreError::Query {
+            context: "commit find_conflicting_active_dispatch transaction",
+            source,
+        })?;
+        Ok(conflict)
+    }
+
+    /// Atomically binds an existing Herdr pane and worktree to a task claim
+    /// (`dispatch --attach`):
+    ///
+    /// - Verifies dispatch eligibility (`FOR UPDATE`) and ensures no other
+    ///   non-closed task is already bound to the same pane or worktree.
+    /// - Preserves an existing active claim held by `actor` (keeping its exact
+    ///   `claim_fencing`, and preserving its TTL unless `ttl_seconds` is passed)
+    ///   or acquires a fresh claim (bumping `claim_fencing` monotonically and
+    ///   moving `open` or `needs_me` -> `in_progress`).
+    /// - Writes a `task.dispatched` event with the exact same shape and fields
+    ///   as a clean dispatch, tied to the claim's fencing token.
+    /// - Writes a linked `task.dispatch_attached` event and a single-line
+    ///   `DISPATCH:` note recording the bound pane identity and fence state
+    ///   (without introducing evidence pointers that alter `context_digest`).
+    pub async fn attach_dispatch(
+        &self,
+        input: &RecordDispatchAttachInput,
+    ) -> Result<AttachDispatchResult, StoreError> {
+        let d = &input.dispatch;
+        let task_id = require_task_id(&d.task_id, "task id")?;
+        let actor = d.actor.trim();
+        let agent_name = d.agent_name.trim();
+        let agent_kind = d.agent_kind.trim();
+        let workspace_id = d.workspace_id.trim();
+        let pane_id = d.pane_id.trim();
+        let worktree_path = d.worktree_path.trim();
+        let branch = d.branch.trim();
+        if actor.is_empty() {
+            return Err(DomainError::InvalidInput("attach actor is required".to_string()).into());
+        }
+        if agent_name.is_empty()
+            || agent_kind.is_empty()
+            || workspace_id.is_empty()
+            || pane_id.is_empty()
+            || worktree_path.is_empty()
+        {
+            return Err(DomainError::InvalidInput(
+                "attach_dispatch requires non-empty agent_name, agent_kind, workspace_id, pane_id, and worktree_path"
+                    .to_string(),
+            )
+            .into());
+        }
+        if let Some(ttl) = input.ttl_seconds {
+            validate_claim_ttl(ttl)?;
+        }
+
+        let now = truncate_to_micros(d.now.unwrap_or_else(SystemTime::now));
+        let dispatched_at = format_system_time_rfc3339(now);
+        let requested_expires_at = input
+            .ttl_seconds
+            .map(|secs| truncate_to_micros(now + Duration::from_secs(secs as u64)));
+
+        let mut client = self.get_conn().await?;
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "begin attach_dispatch transaction",
+                source,
+            })?;
+
+        // Match add_note / record_dispatch lock ordering: task_notes advisory lock first.
+        let lock_id = advisory_lock_id("task_notes", &task_id);
+        tx.execute("SELECT pg_advisory_xact_lock($1)", &[&lock_id])
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "acquire task_notes advisory lock for dispatch attach",
+                source,
+            })?;
+
+        let state = check_dispatch_eligibility_tx(&tx, &task_id, actor, now, true).await?;
+
+        if let Some(conflict) =
+            find_conflicting_active_dispatch_tx(&tx, &task_id, pane_id, worktree_path).await?
+        {
+            tx.rollback().await.ok();
+            let reason = if conflict.dispatch.pane_id == pane_id {
+                format!(
+                    "cannot attach task {task_id} to pane {pane_id}: pane {pane_id} is already bound to active task {}",
+                    conflict.task_id
+                )
+            } else {
+                format!(
+                    "cannot attach task {task_id} to pane {pane_id}: worktree {worktree_path} is already bound to active task {}",
+                    conflict.task_id
+                )
+            };
+            return Err(StoreError::Conflict(reason));
+        }
+
+        let acquired_new_claim = !(state.is_actively_claimed && state.current_holder == actor);
+        let claim_fencing = if acquired_new_claim {
+            state.current_fencing + 1
+        } else {
+            state.current_fencing
+        };
+        let new_status = if state.current_status == "open" || state.current_status == "needs_me" {
+            "in_progress"
+        } else {
+            state.current_status.as_str()
+        };
+
+        if acquired_new_claim {
+            tx.execute(
+                "UPDATE qm.tasks \
+                 SET claimed_by = $2, claim_fencing = $3, claimed_at = $4, \
+                     claim_expires_at = $5, status = $6, updated_at = $4 \
+                 WHERE id = $1",
+                &[
+                    &task_id,
+                    &actor,
+                    &claim_fencing,
+                    &now,
+                    &requested_expires_at,
+                    &new_status,
+                ],
+            )
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "update task claim for dispatch attach",
+                source,
+            })?;
+
+            if state.current_status == "needs_me" && new_status == "in_progress" {
+                append_event_tx(
+                    &tx,
+                    "task.status_changed",
+                    "task",
+                    &task_id,
+                    actor,
+                    &json!({
+                        "from": state.current_status,
+                        "to": new_status,
+                        "reason": "dispatch_attach",
+                    }),
+                    now,
+                )
+                .await?;
+            }
+
+            append_event_tx(
+                &tx,
+                "task.claimed",
+                "task",
+                &task_id,
+                actor,
+                &json!({
+                    "claimed_by": actor,
+                    "fencing": claim_fencing,
+                    "expires_at": requested_expires_at.map(format_system_time_rfc3339),
+                    "previous_holder": if state.current_holder.is_empty() { Value::Null } else { Value::String(state.current_holder.clone()) },
+                    "previous_status": state.current_status,
+                    "status": new_status,
+                    "source": "dispatch",
+                }),
+                now,
+            )
+            .await?;
+        } else {
+            // Preserve the caller's existing claim fencing (and existing TTL unless
+            // an explicit --ttl override was supplied).
+            if let Some(exp) = requested_expires_at {
+                tx.execute(
+                    "UPDATE qm.tasks \
+                     SET claim_expires_at = $2, status = $3, updated_at = $4 \
+                     WHERE id = $1",
+                    &[&task_id, &Some(exp), &new_status, &now],
+                )
+                .await
+                .map_err(|source| StoreError::Query {
+                    context: "refresh existing claim TTL for dispatch attach",
+                    source,
+                })?;
+                if state.current_status != new_status {
+                    append_event_tx(
+                        &tx,
+                        "task.status_changed",
+                        "task",
+                        &task_id,
+                        actor,
+                        &json!({
+                            "from": state.current_status,
+                            "to": new_status,
+                            "reason": "dispatch_attach",
+                        }),
+                        now,
+                    )
+                    .await?;
+                }
+                append_event_tx(
+                    &tx,
+                    "task.claimed",
+                    "task",
+                    &task_id,
+                    actor,
+                    &json!({
+                        "claimed_by": actor,
+                        "fencing": claim_fencing,
+                        "expires_at": Some(format_system_time_rfc3339(exp)),
+                        "previous_holder": actor,
+                        "previous_status": state.current_status,
+                        "status": new_status,
+                        "source": "dispatch",
+                    }),
+                    now,
+                )
+                .await?;
+            } else if state.current_status != new_status {
+                tx.execute(
+                    "UPDATE qm.tasks SET status = $2, updated_at = $3 WHERE id = $1",
+                    &[&task_id, &new_status, &now],
+                )
+                .await
+                .map_err(|source| StoreError::Query {
+                    context: "move task in_progress on dispatch attach",
+                    source,
+                })?;
+                append_event_tx(
+                    &tx,
+                    "task.status_changed",
+                    "task",
+                    &task_id,
+                    actor,
+                    &json!({
+                        "from": state.current_status,
+                        "to": new_status,
+                        "reason": "dispatch_attach",
+                    }),
+                    now,
+                )
+                .await?;
+            }
+        }
+
+        let model_clean = d
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let tab_clean = d
+            .tab_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        // Emit `task.dispatched` with the exact same payload shape and fields as
+        // a clean dispatch, tied to the bound claim's fencing token.
+        let dispatch_payload = build_dispatch_event_payload(
+            agent_name,
+            agent_kind,
+            model_clean.as_deref(),
+            d.mode,
+            workspace_id,
+            pane_id,
+            tab_clean.as_deref(),
+            worktree_path,
+            branch,
+            claim_fencing,
+        );
+        let event_id = append_event_tx(
+            &tx,
+            EVENT_TASK_DISPATCHED,
+            "task",
+            &task_id,
+            actor,
+            &dispatch_payload,
+            now,
+        )
+        .await?;
+
+        // Emit linked `task.dispatch_attached` audit event capturing pane identity
+        // and explicit `QUARTERMASTER_TASK` fence verification state.
+        let attach_payload = json!({
+            "dispatch_event_id": event_id,
+            "agent_name": agent_name,
+            "agent_kind": agent_kind,
+            "model": model_clean,
+            "mode": d.mode,
+            "workspace_id": workspace_id,
+            "pane_id": pane_id,
+            "tab_id": tab_clean,
+            "worktree_path": worktree_path,
+            "branch": branch,
+            "claim_fencing": claim_fencing,
+            "fence_state": input.fence.status,
+            "fence_armed": input.fence.armed,
+            "fence_var": input.fence.env_var,
+            "fence_verified_pid": input.fence.verified_pid,
+            "fence_detail": input.fence.detail,
+        });
+        let attach_event_id = append_event_tx(
+            &tx,
+            EVENT_TASK_DISPATCH_ATTACHED,
+            "task",
+            &task_id,
+            actor,
+            &attach_payload,
+            now,
+        )
+        .await?;
+
+        let finalized_dispatch_input = RecordDispatchInput {
+            task_id: task_id.clone(),
+            actor: actor.to_string(),
+            agent_name: agent_name.to_string(),
+            agent_kind: agent_kind.to_string(),
+            model: model_clean.clone(),
+            mode: d.mode,
+            workspace_id: workspace_id.to_string(),
+            pane_id: pane_id.to_string(),
+            tab_id: tab_clean.clone(),
+            worktree_path: worktree_path.to_string(),
+            branch: branch.to_string(),
+            claim_fencing,
+            now: Some(now),
+        };
+        let note_body = format_dispatch_attach_note(&finalized_dispatch_input, &input.fence);
+        let next_seq: i32 = tx
+            .query_one(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM qm.task_notes WHERE task_id = $1",
+                &[&task_id],
+            )
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "compute next note seq for dispatch attach",
+                source,
+            })?
+            .get(0);
+
+        let note_row = tx
+            .query_one(
+                "INSERT INTO qm.task_notes (task_id, seq, actor, body, created_at) \
+                 VALUES ($1, $2, $3, $4, $5) \
+                 RETURNING id, seq",
+                &[&task_id, &next_seq, &actor, &note_body, &now],
+            )
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "insert dispatch attach task note",
+                source,
+            })?;
+        let note_id: i64 = note_row.get(0);
+        let note_seq: i32 = note_row.get(1);
+
+        append_event_tx(
+            &tx,
+            "task.note_added",
+            "task",
+            &task_id,
+            actor,
+            &json!({
+                "note_id": note_id,
+                "seq": note_seq,
+            }),
+            now,
+        )
+        .await?;
+
+        let _ = settle_overdue_messages_tx(&tx, Some(&[task_id.as_str()]), now).await?;
+
+        tx.execute(
+            "UPDATE qm.tasks SET updated_at = $2 WHERE id = $1",
+            &[&task_id, &now],
+        )
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "touch task updated_at after dispatch attach",
+            source,
+        })?;
+
+        tx.commit().await.map_err(|source| StoreError::Query {
+            context: "commit attach_dispatch transaction",
+            source,
+        })?;
+
+        Ok(AttachDispatchResult {
+            dispatch: DispatchRecord {
+                task_id,
+                event_id,
+                dispatched_at,
+                actor: actor.to_string(),
+                agent_name: agent_name.to_string(),
+                agent_kind: agent_kind.to_string(),
+                model: model_clean,
+                mode: d.mode,
+                workspace_id: workspace_id.to_string(),
+                pane_id: pane_id.to_string(),
+                tab_id: tab_clean,
+                worktree_path: worktree_path.to_string(),
+                branch: branch.to_string(),
+                claim_fencing,
+            },
+            attach_event_id,
+            fence: input.fence.clone(),
+            acquired_new_claim,
         })
     }
 
@@ -1246,4 +1758,58 @@ fn decode_dispatch_record(
         branch: payload["branch"].as_str().unwrap_or("").to_string(),
         claim_fencing: payload["claim_fencing"].as_i64().unwrap_or(0),
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_dispatch_event_payload(
+    agent_name: &str,
+    agent_kind: &str,
+    model: Option<&str>,
+    mode: DispatchMode,
+    workspace_id: &str,
+    pane_id: &str,
+    tab_id: Option<&str>,
+    worktree_path: &str,
+    branch: &str,
+    claim_fencing: i64,
+) -> Value {
+    json!({
+        "agent_name": agent_name,
+        "agent_kind": agent_kind,
+        "model": model.map(str::trim).filter(|s| !s.is_empty()),
+        "mode": mode,
+        "workspace_id": workspace_id,
+        "pane_id": pane_id,
+        "tab_id": tab_id.map(str::trim).filter(|s| !s.is_empty()),
+        "worktree_path": worktree_path,
+        "branch": branch,
+        "claim_fencing": claim_fencing,
+    })
+}
+
+async fn find_conflicting_active_dispatch_tx(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    pane_id: &str,
+    worktree_path: &str,
+) -> Result<Option<ActiveDispatch>, StoreError> {
+    let want_pane = pane_id.trim();
+    let want_wt = clean_posix_path(worktree_path.trim());
+    let active = load_active_dispatches_tx(tx).await?;
+    for item in active {
+        if item.task_id == task_id {
+            continue;
+        }
+        if !want_pane.is_empty() && item.dispatch.pane_id == want_pane {
+            return Ok(Some(item));
+        }
+        if !want_wt.is_empty()
+            && want_wt != "."
+            && !item.dispatch.worktree_path.trim().is_empty()
+            && clean_posix_path(item.dispatch.worktree_path.trim()) == want_wt
+        {
+            return Ok(Some(item));
+        }
+    }
+    Ok(None)
 }
