@@ -5,6 +5,7 @@
 //! No Postgres, tokio, or filesystem I/O lives here; `qm-store` and
 //! `qm-herdr` are the I/O edges that depend on `qm-core`.
 
+pub mod close;
 pub mod config;
 pub mod envelope;
 pub mod error;
@@ -12,6 +13,21 @@ pub mod ids;
 pub mod models;
 pub mod time;
 
+pub use close::{
+    criteria_digest, enumerate_criteria, evaluate_criteria, evaluation_context_digest,
+    extract_evidence_pointers, format_attested_note, format_failed_note, format_unverifiable_note,
+    format_verified_note, format_weak_note, parse_attestation_json, parse_evaluation_json,
+    validate_attest_caller_context, validate_attestation, validate_weak_criteria, AttestCloseInput,
+    AttestationInput, AttestedCriterion, AttestedCriterionInput, BlockedCriterion, CloseOutcome,
+    CloseResult, CriteriaSet, CriterionEvaluation, CriterionStatus, EvaluateCloseInput,
+    EvaluationInput, EvaluationOutcome, EvaluationRecord, EvidencePointers, FailedCriterion,
+    OperatorCloseInput, PassedCriterion, PendingAttestation, TaskEvaluationEntry,
+    TaskVerificationState, ValidatedEvaluation, WeakCriteriaCloseInput, WeakCriteriaInput,
+    DERIVED_GOAL_CRITERION, EVENT_TASK_CLOSED, EVENT_VERIFY_FAILED, EVENT_VERIFY_UNVERIFIABLE,
+    EVENT_VERIFY_WEAK, MAX_CLOSE_INPUT_BYTES, QM_WORKER_TASK_ENV, VALID_VERDICT_KINDS,
+    VERDICT_KIND_ATTESTED, VERDICT_KIND_LEGACY_IMPORT, VERDICT_KIND_OPERATOR,
+    VERDICT_KIND_VERIFIED, VERIFY_NOTE_PREFIX,
+};
 pub use config::{ConfigCheck, ProfileEntry, ProfileGroup, QmConfig, StoreSection};
 pub use envelope::{canonical_sha256, sha256_hex, VersionedEnvelope, ENVELOPE_VERSION};
 pub use error::DomainError;

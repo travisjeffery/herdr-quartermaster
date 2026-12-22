@@ -1,8 +1,10 @@
 use std::fmt::Write as _;
 
 use qm_store::{
-    CatchupData, ConfigCheck, Event, ImportReport, Lease, LeaseResult, ScheduleEntry, SchemaStatus,
-    TableCounts, TaskDetail, TaskHold, TaskNote, TaskSummary, LEASE_STATE_HELD,
+    CatchupData, CloseOutcome, CloseResult, ConfigCheck, CriterionStatus, EvaluationOutcome, Event,
+    ImportReport, Lease, LeaseResult, ScheduleEntry, SchemaStatus, TableCounts, TaskDetail,
+    TaskHold, TaskNote, TaskSummary, TaskVerificationState, LEASE_STATE_HELD,
+    VERDICT_KIND_ATTESTED,
 };
 use serde::Serialize;
 
@@ -209,11 +211,56 @@ pub fn render_task_detail(task: &TaskDetail) -> String {
     if let Some(closed_at) = &task.closed_at {
         let _ = writeln!(out, "Closed:   {closed_at}");
     }
-    if let Some(verdict_id) = &task.close_verdict_id {
+    if let Some(verdict) = &task.close_verdict {
+        let actor = non_empty_or(&verdict.actor, "unknown");
+        let _ = writeln!(
+            out,
+            "Verdict:  {} ({}, by {}, {})",
+            verdict.id,
+            close_kind_label(&verdict.kind),
+            actor,
+            verdict.verified_at
+        );
+    } else if let Some(verdict_id) = &task.close_verdict_id {
         let _ = writeln!(out, "Verdict:  {verdict_id}");
     }
     if !task.close_reason.is_empty() {
         let _ = writeln!(out, "Reason:   {}", single_line(&task.close_reason));
+    }
+    if let Some(pa) = &task.pending_attestation {
+        let _ = writeln!(
+            out,
+            "Verify:   awaiting attestation ({} blocked, {} passed; {})",
+            pa.blocked_criteria.len(),
+            pa.passed_criteria.len(),
+            pa.event_id
+        );
+        for b in &pa.blocked_criteria {
+            let _ = writeln!(
+                out,
+                "          ? {} [blocked: {}]",
+                single_line(&b.criterion),
+                single_line(&b.blocked_by)
+            );
+        }
+    } else if let Some(ev) = &task.latest_evaluation {
+        let actor = non_empty_or(&ev.actor, "verifier");
+        let suffix = match ev.record.outcome {
+            EvaluationOutcome::Unverifiable if ev.record.awaiting_attestation => {
+                " (stale: criteria or evidence pointers changed)"
+            }
+            EvaluationOutcome::Unverifiable => " (standing failure holds)",
+            _ => "",
+        };
+        let _ = writeln!(
+            out,
+            "Verify:   {}{} (by {}, {}, {})",
+            evaluation_outcome_label(ev.record.outcome),
+            suffix,
+            actor,
+            ev.created_at,
+            ev.event_id
+        );
     }
 
     if !task.labels.is_empty() {
@@ -359,13 +406,21 @@ pub fn render_catchup(data: &CatchupData) -> String {
             .map(|t| t.id.len())
             .max()
             .unwrap_or(2);
+        let kind_w = data
+            .recently_closed
+            .iter()
+            .map(|t| format_close_kind_tag(t.close_verdict_kind.as_deref()).len())
+            .max()
+            .unwrap_or(3);
         for task in &data.recently_closed {
             let closed = task.closed_at.as_deref().unwrap_or("-");
+            let kind_tag = format_close_kind_tag(task.close_verdict_kind.as_deref());
             let _ = writeln!(
                 out,
-                "  {:<27}  {:<id_w$}  {}",
+                "  {:<27}  {:<id_w$}  {:<kind_w$}  {}",
                 closed,
                 task.id,
+                kind_tag,
                 single_line(&task.title)
             );
         }
@@ -763,6 +818,368 @@ pub fn render_leases(leases: &[Lease]) -> String {
         out.push_str(&render_lease_line(l));
     }
     out
+}
+
+pub fn render_close_result(res: &CloseResult) -> String {
+    let mut out = String::new();
+    match res.outcome {
+        CloseOutcome::Verified => {
+            if let Some(v) = &res.verdict {
+                let _ = writeln!(
+                    out,
+                    "Closed {} (verified, verdict {}, by {})",
+                    res.task_id,
+                    v.id,
+                    non_empty_or(&v.actor, "verifier")
+                );
+                if !v.reason.trim().is_empty() {
+                    let _ = writeln!(out, "  reason: {}", single_line(&v.reason));
+                }
+                if let Some(items) = v.evidence.get("criteria").and_then(|c| c.as_array()) {
+                    for item in items {
+                        let crit = item["criterion"].as_str().unwrap_or("");
+                        let ev = item["evidence"].as_str().unwrap_or("");
+                        let src = item["source"].as_str().unwrap_or("");
+                        let _ = writeln!(
+                            out,
+                            "  ✓ {} — {} [{}]",
+                            single_line(crit),
+                            single_line(ev),
+                            single_line(src)
+                        );
+                    }
+                }
+            } else {
+                let _ = writeln!(out, "Closed {} (verified)", res.task_id);
+            }
+        }
+        CloseOutcome::Attested => {
+            if let Some(v) = &res.verdict {
+                let _ = writeln!(
+                    out,
+                    "Closed {} (closed on attestation, verdict {}, by {})",
+                    res.task_id,
+                    v.id,
+                    non_empty_or(&v.actor, "coordinator")
+                );
+                if !v.reason.trim().is_empty() {
+                    let _ = writeln!(out, "  reason: {}", single_line(&v.reason));
+                }
+                if let Some(items) = v
+                    .evidence
+                    .get("attested_criteria")
+                    .and_then(|c| c.as_array())
+                {
+                    for item in items {
+                        let crit = item["criterion"].as_str().unwrap_or("");
+                        let ev = item["evidence"].as_str().unwrap_or("");
+                        let src = item["source"].as_str().unwrap_or("");
+                        let _ = writeln!(
+                            out,
+                            "  ✓ (attested) {} — {} [{}]",
+                            single_line(crit),
+                            single_line(ev),
+                            single_line(src)
+                        );
+                    }
+                }
+                if let Some(passed) = v.evidence.get("passed_criteria").and_then(|c| c.as_array()) {
+                    if !passed.is_empty() {
+                        let _ = writeln!(
+                            out,
+                            "  previously verified-passed: {} criterion(ia)",
+                            passed.len()
+                        );
+                    }
+                }
+            } else {
+                let _ = writeln!(out, "Closed {} (closed on attestation)", res.task_id);
+            }
+        }
+        CloseOutcome::Operator => {
+            if let Some(v) = &res.verdict {
+                let _ = writeln!(
+                    out,
+                    "Closed {} (operator, verdict {}, by {}): {}",
+                    res.task_id,
+                    v.id,
+                    non_empty_or(&v.actor, "operator"),
+                    single_line(&v.reason)
+                );
+            } else {
+                let _ = writeln!(out, "Closed {} (operator)", res.task_id);
+            }
+        }
+        CloseOutcome::Failed => {
+            let _ = writeln!(
+                out,
+                "Close refused for {}: verification failed (status={}, event={})",
+                res.task_id,
+                res.status,
+                res.event_id.as_deref().unwrap_or("-")
+            );
+            if let Some(eval) = &res.evaluation {
+                for c in &eval.criteria {
+                    match c.status {
+                        CriterionStatus::Failed => {
+                            let _ = writeln!(
+                                out,
+                                "  ✗ {} — {} [{}]",
+                                single_line(&c.criterion),
+                                single_line(&c.evidence),
+                                single_line(&c.source)
+                            );
+                        }
+                        CriterionStatus::Passed => {
+                            let _ = writeln!(
+                                out,
+                                "  ✓ {} — {} [{}]",
+                                single_line(&c.criterion),
+                                single_line(&c.evidence),
+                                single_line(&c.source)
+                            );
+                        }
+                        CriterionStatus::Blocked => {
+                            let _ = writeln!(
+                                out,
+                                "  ? {} [blocked: {}]",
+                                single_line(&c.criterion),
+                                single_line(&c.blocked_by)
+                            );
+                        }
+                    }
+                }
+                if let Some(weak) = &eval.weak {
+                    let _ = writeln!(out, "  weak criteria: {}", single_line(&weak.why));
+                    for s in &weak.suggest {
+                        let _ = writeln!(out, "    suggest: {}", single_line(s));
+                    }
+                }
+            }
+        }
+        CloseOutcome::Unverifiable => {
+            let awaiting = res.pending_attestation.is_some();
+            let state_label = if awaiting {
+                "awaiting attestation"
+            } else {
+                "standing failure holds (attestation not armed)"
+            };
+            let _ = writeln!(
+                out,
+                "Close refused for {}: unverifiable — {} (status={}, event={})",
+                res.task_id,
+                state_label,
+                res.status,
+                res.event_id.as_deref().unwrap_or("-")
+            );
+            if let Some(eval) = &res.evaluation {
+                if !eval.passed_criteria.is_empty() {
+                    let _ = writeln!(out, "  passed (credited):");
+                    for p in &eval.passed_criteria {
+                        let _ = writeln!(
+                            out,
+                            "    ✓ {} — {} [{}]",
+                            single_line(&p.criterion),
+                            single_line(&p.evidence),
+                            single_line(&p.source)
+                        );
+                    }
+                }
+                if !eval.blocked_criteria.is_empty() {
+                    let _ = writeln!(out, "  blocked:");
+                    for b in &eval.blocked_criteria {
+                        let _ = writeln!(
+                            out,
+                            "    ? {} [blocked: {}]",
+                            single_line(&b.criterion),
+                            single_line(&b.blocked_by)
+                        );
+                    }
+                }
+            }
+        }
+        CloseOutcome::Weak => {
+            let _ = writeln!(
+                out,
+                "Close refused for {}: weak acceptance criteria (status={}, event={})",
+                res.task_id,
+                res.status,
+                res.event_id.as_deref().unwrap_or("-")
+            );
+            if let Some(weak) = res.evaluation.as_ref().and_then(|e| e.weak.as_ref()) {
+                let _ = writeln!(out, "  why: {}", single_line(&weak.why));
+                if !weak.suggest.is_empty() {
+                    let _ = writeln!(out, "  suggested criteria:");
+                    for s in &weak.suggest {
+                        let _ = writeln!(out, "    - {}", single_line(s));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn render_verification_state(state: &TaskVerificationState) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "{}  (status={})", state.task_id, state.status);
+
+    let derived_tag = if state.criteria.derived {
+        " [derived]"
+    } else {
+        ""
+    };
+    let _ = writeln!(
+        out,
+        "\nCriteria ({}){derived_tag}:",
+        state.criteria.criteria.len()
+    );
+    for c in &state.criteria.criteria {
+        let _ = writeln!(out, "  - {}", single_line(c));
+    }
+
+    if let Some(pa) = &state.pending_attestation {
+        let _ = writeln!(
+            out,
+            "\nPending attestation ({}, recorded {}):",
+            pa.event_id, pa.recorded_at
+        );
+        if !pa.passed_criteria.is_empty() {
+            let _ = writeln!(out, "  Passed (credited):");
+            for p in &pa.passed_criteria {
+                let _ = writeln!(
+                    out,
+                    "    ✓ {} — {} [{}]",
+                    single_line(&p.criterion),
+                    single_line(&p.evidence),
+                    single_line(&p.source)
+                );
+            }
+        }
+        let _ = writeln!(out, "  Blocked (requires attestation):");
+        for b in &pa.blocked_criteria {
+            let _ = writeln!(
+                out,
+                "    ? {} [blocked: {}]",
+                single_line(&b.criterion),
+                single_line(&b.blocked_by)
+            );
+        }
+    }
+
+    let _ = writeln!(out, "\nClose verdicts ({}):", state.verdicts.len());
+    if state.verdicts.is_empty() {
+        let _ = writeln!(out, "  (none)");
+    } else {
+        for v in &state.verdicts {
+            let active = state.close_verdict.as_ref().is_some_and(|cv| cv.id == v.id);
+            let active_tag = if active { " [active]" } else { "" };
+            let _ = writeln!(
+                out,
+                "  {}  {}  by={}  {}{active_tag}",
+                v.id,
+                close_kind_label(&v.kind),
+                non_empty_or(&v.actor, "-"),
+                v.verified_at
+            );
+            if !v.reason.trim().is_empty() {
+                let _ = writeln!(out, "    reason: {}", single_line(&v.reason));
+            }
+            if v.kind == VERDICT_KIND_ATTESTED {
+                if let Some(items) = v
+                    .evidence
+                    .get("attested_criteria")
+                    .and_then(|c| c.as_array())
+                {
+                    for item in items {
+                        let _ = writeln!(
+                            out,
+                            "    ✓ (attested) {} — {} [{}]",
+                            single_line(item["criterion"].as_str().unwrap_or("")),
+                            single_line(item["evidence"].as_str().unwrap_or("")),
+                            single_line(item["source"].as_str().unwrap_or(""))
+                        );
+                    }
+                }
+            } else if let Some(items) = v.evidence.get("criteria").and_then(|c| c.as_array()) {
+                for item in items {
+                    let _ = writeln!(
+                        out,
+                        "    ✓ {} — {} [{}]",
+                        single_line(item["criterion"].as_str().unwrap_or("")),
+                        single_line(item["evidence"].as_str().unwrap_or("")),
+                        single_line(item["source"].as_str().unwrap_or(""))
+                    );
+                }
+            }
+        }
+    }
+
+    let _ = writeln!(
+        out,
+        "\nEvaluation history ({}, newest first):",
+        state.evaluation_history.len()
+    );
+    if state.evaluation_history.is_empty() {
+        let _ = writeln!(out, "  (none)");
+    } else {
+        for ev in &state.evaluation_history {
+            let _ = writeln!(
+                out,
+                "  #{}  {}  {}  by={}  {}",
+                ev.seq,
+                ev.created_at,
+                evaluation_outcome_label(ev.record.outcome),
+                non_empty_or(&ev.actor, "-"),
+                ev.event_id
+            );
+            if let Some(weak) = &ev.record.weak {
+                let _ = writeln!(out, "    weak: {}", single_line(&weak.why));
+            }
+            for f in &ev.record.failed_criteria {
+                let _ = writeln!(
+                    out,
+                    "    ✗ {} — {} [{}]",
+                    single_line(&f.criterion),
+                    single_line(&f.evidence),
+                    single_line(&f.source)
+                );
+            }
+            for b in &ev.record.blocked_criteria {
+                let _ = writeln!(
+                    out,
+                    "    ? {} [blocked: {}]",
+                    single_line(&b.criterion),
+                    single_line(&b.blocked_by)
+                );
+            }
+        }
+    }
+
+    out
+}
+
+fn close_kind_label(kind: &str) -> &str {
+    match kind {
+        VERDICT_KIND_ATTESTED => "closed on attestation",
+        other => other,
+    }
+}
+
+fn evaluation_outcome_label(outcome: EvaluationOutcome) -> &'static str {
+    match outcome {
+        EvaluationOutcome::Passed => "passed",
+        EvaluationOutcome::Failed => "failed",
+        EvaluationOutcome::Unverifiable => "unverifiable",
+        EvaluationOutcome::Weak => "weak",
+    }
+}
+
+fn format_close_kind_tag(kind: Option<&str>) -> String {
+    match kind {
+        Some(k) => format!("[{}]", close_kind_label(k)),
+        None => "[-]".to_string(),
+    }
 }
 
 fn non_empty_or<'a>(val: &'a str, fallback: &'a str) -> &'a str {
