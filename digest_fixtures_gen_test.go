@@ -198,7 +198,7 @@ func generateCompatCaseFixtures(t *testing.T) {
 			input:  `{"task":"t-hold-1","steps":[{"op":"task.hold","target":"t-hold-1","args":{"reason":"wait"}}]}`,
 		},
 		{
-			name:   "plan_step_op_bead_hold",
+			name:   "plan_step_op_legacy_hold",
 			isPlan: true,
 			input:  `{"bead":"t-hold-1","steps":[{"op":"bead.hold","target":"t-hold-1","args":{"reason":"wait"}}]}`,
 		},
@@ -289,7 +289,7 @@ func generateCompatCaseFixtures(t *testing.T) {
 	pairs := [][2]string{
 		{"plan_old_keys_only", "plan_new_keys_only"},
 		{"plan_authority_new_key", "plan_authority_old_key"},
-		{"plan_step_op_task_hold", "plan_step_op_bead_hold"},
+		{"plan_step_op_task_hold", "plan_step_op_legacy_hold"},
 	}
 	for _, pair := range pairs {
 		a, b := byName[pair[0]], byName[pair[1]]

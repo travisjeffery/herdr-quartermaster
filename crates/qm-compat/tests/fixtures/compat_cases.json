@@ -186,7 +186,7 @@
     "sha256": "ea49db242fcdf7b3ee099632db87e82a00f2caf11d5e844e9162879cfa80df25"
   },
   {
-    "name": "plan_step_op_bead_hold",
+    "name": "plan_step_op_legacy_hold",
     "input": {
       "bead": "t-hold-1",
       "steps": [
