@@ -8,22 +8,26 @@
 //! build-from-anywhere release flow. The differential and
 //! store-behaviour tests carry the safety instead.
 
-use tokio_postgres::{Client, Config, Error, NoTls};
+pub mod config;
+pub mod error;
+pub mod models;
+pub mod schedules;
+pub mod store;
+pub mod time;
 
-pub const DEFAULT_PG_SOCKET: &str = "/run/user/1000/qm-pg";
-pub const DEFAULT_PG_USER: &str = "tj";
-
-pub async fn connect(host: &str, user: &str, dbname: &str) -> Result<Client, Error> {
-    let mut cfg = Config::new();
-    cfg.host(host);
-    cfg.user(user);
-    cfg.dbname(dbname);
-
-    let (client, connection) = cfg.connect(NoTls).await?;
-    tokio::spawn(async move {
-        if let Err(err) = connection.await {
-            eprintln!("qm-store connection error: {err}");
-        }
-    });
-    Ok(client)
-}
+pub use config::{
+    check_config, default_config_path, default_schedules_dir, ConfigCheck, ProfileEntry,
+    ProfileGroup, QmConfig, StoreSection, QM_CONFIG_ENV, QM_SCHEDULES_DIR_ENV,
+};
+pub use error::{ConfigError, StoreError};
+pub use models::{
+    is_valid_task_status, CatchupData, ConfiguredSchedule, DigestCheckResult, DigestMismatch,
+    ExecutionPlanRow, NeedsYouTask, OpenDecision, ScheduleEntry, ScheduleRun, SchemaMigration,
+    SchemaStatus, TableCounts, TaskDependency, TaskDetail, TaskListFilter, TaskNote, TaskSummary,
+    EXPECTED_SCHEMA_VERSION, VALID_TASK_STATUSES,
+};
+pub use schedules::{discover_configured_schedules, merge_schedules};
+pub use store::{
+    validate_schema_status, verify_plan_rows, ConnectConfig, Store, DEFAULT_PG_DB,
+    DEFAULT_PG_SOCKET, DEFAULT_PG_USER, QM_PG_DB_ENV, QM_PG_SOCKET_ENV, QM_PG_USER_ENV,
+};
