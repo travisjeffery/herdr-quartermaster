@@ -1705,7 +1705,7 @@ pub(crate) async fn load_catchup_sibling_data_tx(
              LEFT JOIN qm.tasks t ON t.id = e.entity_id \
              WHERE e.entity_type = 'task' \
                AND ( \
-                   e.kind IN ('task.closed','task.verify_failed','review.verdict','review.escalated') \
+                   e.kind IN ('task.closed','task.verify_failed','task.dispatch_failed','review.verdict','review.escalated') \
                    OR (e.kind = 'task.status_changed' AND e.payload->>'to' IN ('blocked','needs_me')) \
                ) \
              ORDER BY e.seq DESC \
@@ -1862,6 +1862,16 @@ fn scan_activity_row(row: &Row) -> SiblingActivityItem {
                 .map(Vec::len)
                 .unwrap_or(0);
             format!("verification failed ({n} failed criterion(ia))")
+        }
+        "task.dispatch_failed" => {
+            let err = payload["error"].as_str().unwrap_or("").trim();
+            if err.is_empty() {
+                "dispatch failed: prime was never delivered".to_string()
+            } else {
+                let short_err: String = err.chars().take(160).collect();
+                let suffix = if err.chars().count() > 160 { "..." } else { "" };
+                format!("dispatch failed: prime was never delivered ({short_err}{suffix})")
+            }
         }
         "review.verdict" => {
             let outcome = payload["outcome"].as_str().unwrap_or("recorded");

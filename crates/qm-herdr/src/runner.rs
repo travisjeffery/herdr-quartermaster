@@ -1,14 +1,103 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::time::{Duration, Instant};
 
 use qm_core::clean_posix_path;
 
 use crate::client::{HerdrSocketClient, DEFAULT_AGENT_START_TIMEOUT_MS};
 use crate::error::HerdrError;
-use crate::protocol::StartedAgent;
+use crate::protocol::{AgentInfo, AgentReadiness, StartedAgent};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+pub const DEFAULT_READY_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
+pub const DEFAULT_READY_MAX_BACKOFF: Duration = Duration::from_secs(2);
+pub const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(30);
+pub const QM_DISPATCH_READY_TIMEOUT_MS_ENV: &str = "QM_DISPATCH_READY_TIMEOUT_MS";
+pub const QM_DISPATCH_READY_BACKOFF_MS_ENV: &str = "QM_DISPATCH_READY_BACKOFF_MS";
+
+/// Bounded backoff and overall timeout policy for waiting on Herdr pane
+/// readiness and retrying transient `agent_not_ready` launch/prompt errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadinessPolicy {
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+    pub timeout: Duration,
+}
+
+impl Default for ReadinessPolicy {
+    fn default() -> Self {
+        Self {
+            initial_backoff: DEFAULT_READY_INITIAL_BACKOFF,
+            max_backoff: DEFAULT_READY_MAX_BACKOFF,
+            timeout: DEFAULT_READY_TIMEOUT,
+        }
+    }
+}
+
+impl ReadinessPolicy {
+    /// Builds a [`ReadinessPolicy`] with optional overrides from
+    /// `QM_DISPATCH_READY_TIMEOUT_MS` and `QM_DISPATCH_READY_BACKOFF_MS`.
+    pub fn from_env() -> Self {
+        let mut policy = Self::default();
+        if let Some(ms) = parse_env_ms(QM_DISPATCH_READY_TIMEOUT_MS_ENV) {
+            policy.timeout = Duration::from_millis(ms.clamp(10, 300_000));
+        }
+        if let Some(ms) = parse_env_ms(QM_DISPATCH_READY_BACKOFF_MS_ENV) {
+            let clamped = Duration::from_millis(ms.clamp(1, 30_000));
+            policy.initial_backoff = clamped;
+            if policy.max_backoff < clamped {
+                policy.max_backoff = clamped;
+            }
+        }
+        if !policy.timeout.is_zero() {
+            if policy.initial_backoff > policy.timeout {
+                policy.initial_backoff = policy.timeout;
+            }
+            if policy.max_backoff > policy.timeout {
+                policy.max_backoff = policy.timeout;
+            }
+        }
+        policy
+    }
+}
+
+fn parse_env_ms(key: &str) -> Option<u64> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| v > 0)
+}
+
+/// Stage at which agent launch, readiness wait, or prime prompt delivery failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchFailureStage {
+    AgentStart,
+    Readiness,
+    PromptDelivery,
+}
+
+impl LaunchFailureStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AgentStart => "agent_start",
+            Self::Readiness => "readiness",
+            Self::PromptDelivery => "prompt_delivery",
+        }
+    }
+}
+
+/// Structured failure returned by [`start_and_deliver_prompt`] when the agent
+/// never becomes ready or prime delivery fails after bounded retries.
+#[derive(Debug)]
+pub struct LaunchDeliveryError {
+    pub stage: LaunchFailureStage,
+    pub attempts: u32,
+    pub error: HerdrError,
+}
 
 /// Summary of an already-running worker agent observed in Herdr.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,21 +171,326 @@ pub trait HerdrBackend: Send + Sync {
         pane_id: &'a str,
         agent_name: &'a str,
     ) -> BoxFuture<'a, Result<String, HerdrError>>;
+
+    /// Checks whether the started agent pane is interactive and ready to accept
+    /// a prompt (e.g. Herdr `interactive_ready == true`). Defaults to
+    /// [`AgentReadiness::Unsupported`] so existing test fakes stay compatible.
+    fn check_agent_readiness<'a>(
+        &'a self,
+        _agent_name: &'a str,
+        _pane_id: &'a str,
+    ) -> BoxFuture<'a, Result<AgentReadiness, HerdrError>> {
+        Box::pin(async { Ok(AgentReadiness::Unsupported) })
+    }
+
+    /// Single non-retrying `agent.start` attempt used by higher-level readiness
+    /// orchestration so callers do not stack duplicate retry loops.
+    fn start_agent_once<'a>(
+        &'a self,
+        req: &'a StartAgentRequest,
+    ) -> BoxFuture<'a, Result<StartedAgent, HerdrError>> {
+        self.start_agent(req)
+    }
+
+    /// Single non-retrying `agent.prompt` attempt used by higher-level readiness
+    /// orchestration and single-shot doorbells.
+    fn prompt_agent_once<'a>(
+        &'a self,
+        target: &'a str,
+        text: &'a str,
+    ) -> BoxFuture<'a, Result<(), HerdrError>> {
+        self.prompt_agent(target, text)
+    }
+}
+
+fn is_transient_not_ready(err: &HerdrError) -> bool {
+    err.is_rpc_code("agent_not_ready")
+}
+
+struct RetryBudget {
+    deadline: Instant,
+    initial_backoff: Duration,
+    backoff: Duration,
+    max_backoff: Duration,
+    attempts: u32,
+}
+
+impl RetryBudget {
+    fn new(policy: ReadinessPolicy) -> Self {
+        let initial_backoff = policy.initial_backoff.max(Duration::from_millis(1));
+        let max_backoff = policy.max_backoff.max(initial_backoff);
+        Self {
+            deadline: Instant::now() + policy.timeout,
+            initial_backoff,
+            backoff: initial_backoff,
+            max_backoff,
+            attempts: 0,
+        }
+    }
+
+    fn reset_backoff(&mut self) {
+        self.backoff = self.initial_backoff;
+    }
+
+    fn remaining(&self) -> Option<Duration> {
+        let now = Instant::now();
+        if now >= self.deadline {
+            None
+        } else {
+            Some(self.deadline.saturating_duration_since(now))
+        }
+    }
+
+    async fn sleep_or_exhausted(&mut self) -> bool {
+        let Some(rem) = self.remaining() else {
+            return false;
+        };
+        let sleep_for = self.backoff.min(rem);
+        if !sleep_for.is_zero() {
+            tokio::time::sleep(sleep_for).await;
+        }
+        self.backoff = (self.backoff * 2).min(self.max_backoff);
+        true
+    }
+}
+
+async fn wait_until_agent_ready(
+    herdr: &dyn HerdrBackend,
+    agent_name: &str,
+    pane_id: &str,
+    budget: &mut RetryBudget,
+) -> Result<(), LaunchDeliveryError> {
+    loop {
+        let not_ready_err = match herdr.check_agent_readiness(agent_name, pane_id).await {
+            Ok(AgentReadiness::Ready | AgentReadiness::Unsupported) => return Ok(()),
+            Ok(AgentReadiness::NotReady { reason }) => HerdrError::Rpc {
+                method: "agent.get".to_string(),
+                code: "agent_not_ready".to_string(),
+                message: reason,
+            },
+            Ok(AgentReadiness::NotFound) => HerdrError::Rpc {
+                method: "agent.get".to_string(),
+                code: "agent_not_ready".to_string(),
+                message: if pane_id.is_empty() {
+                    format!("agent {agent_name} is not ready yet")
+                } else {
+                    format!("agent {agent_name} in pane {pane_id} is not ready yet")
+                },
+            },
+            Err(err) if is_transient_not_ready(&err) => err,
+            Err(err) => {
+                return Err(LaunchDeliveryError {
+                    stage: LaunchFailureStage::Readiness,
+                    attempts: budget.attempts.max(1),
+                    error: err,
+                });
+            }
+        };
+
+        if !budget.sleep_or_exhausted().await {
+            return Err(LaunchDeliveryError {
+                stage: LaunchFailureStage::Readiness,
+                attempts: budget.attempts.max(1),
+                error: not_ready_err,
+            });
+        }
+        budget.attempts += 1;
+    }
+}
+
+async fn start_agent_until_ready(
+    herdr: &dyn HerdrBackend,
+    req: &StartAgentRequest,
+    budget: &mut RetryBudget,
+) -> Result<Option<StartedAgent>, LaunchDeliveryError> {
+    let mut observed_in_pane = false;
+
+    loop {
+        if observed_in_pane {
+            budget.attempts += 1;
+            let not_ready_err = match herdr
+                .check_agent_readiness(&req.agent_name, &req.pane_id)
+                .await
+            {
+                Ok(AgentReadiness::Ready | AgentReadiness::Unsupported) => return Ok(None),
+                Ok(AgentReadiness::NotFound) => {
+                    observed_in_pane = false;
+                    continue;
+                }
+                Ok(AgentReadiness::NotReady { reason }) => HerdrError::Rpc {
+                    method: "agent.get".to_string(),
+                    code: "agent_not_ready".to_string(),
+                    message: reason,
+                },
+                Err(err) if is_transient_not_ready(&err) => err,
+                Err(err) => {
+                    return Err(LaunchDeliveryError {
+                        stage: LaunchFailureStage::Readiness,
+                        attempts: budget.attempts,
+                        error: err,
+                    });
+                }
+            };
+
+            if !budget.sleep_or_exhausted().await {
+                return Err(LaunchDeliveryError {
+                    stage: LaunchFailureStage::Readiness,
+                    attempts: budget.attempts,
+                    error: not_ready_err,
+                });
+            }
+            continue;
+        }
+
+        budget.attempts += 1;
+        let mut attempt_req = req.clone();
+        if budget.attempts > 1 {
+            let rem_ms = budget
+                .remaining()
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let base_ms = if req.timeout_ms == 0 {
+                DEFAULT_AGENT_START_TIMEOUT_MS
+            } else {
+                req.timeout_ms
+            };
+            attempt_req.timeout_ms = rem_ms.clamp(3_001, base_ms.max(3_001));
+        }
+
+        match herdr.start_agent_once(&attempt_req).await {
+            Ok(started) => {
+                wait_until_agent_ready(herdr, &req.agent_name, &req.pane_id, budget).await?;
+                return Ok(Some(started));
+            }
+            Err(err) if is_transient_not_ready(&err) => {
+                if !budget.sleep_or_exhausted().await {
+                    return Err(LaunchDeliveryError {
+                        stage: LaunchFailureStage::AgentStart,
+                        attempts: budget.attempts,
+                        error: err,
+                    });
+                }
+
+                // Herdr may have already launched the agent in the pane while
+                // returning `agent_not_ready` (e.g. startup dialog); probe
+                // readiness before issuing a second `agent.start`.
+                match herdr
+                    .check_agent_readiness(&req.agent_name, &req.pane_id)
+                    .await
+                {
+                    Ok(AgentReadiness::Ready) => return Ok(None),
+                    Ok(AgentReadiness::NotReady { .. }) => {
+                        observed_in_pane = true;
+                    }
+                    Ok(AgentReadiness::NotFound | AgentReadiness::Unsupported) => {}
+                    Err(probe_err) if is_transient_not_ready(&probe_err) => {}
+                    Err(probe_err) => {
+                        return Err(LaunchDeliveryError {
+                            stage: LaunchFailureStage::Readiness,
+                            attempts: budget.attempts,
+                            error: probe_err,
+                        });
+                    }
+                }
+            }
+            Err(err) => {
+                return Err(LaunchDeliveryError {
+                    stage: LaunchFailureStage::AgentStart,
+                    attempts: budget.attempts,
+                    error: err,
+                });
+            }
+        }
+    }
+}
+
+async fn deliver_prompt_with_readiness(
+    herdr: &dyn HerdrBackend,
+    agent_name: &str,
+    pane_id: &str,
+    text: &str,
+    budget: &mut RetryBudget,
+) -> Result<(), LaunchDeliveryError> {
+    loop {
+        budget.attempts += 1;
+        match herdr.prompt_agent_once(agent_name, text).await {
+            Ok(()) => return Ok(()),
+            Err(err) if is_transient_not_ready(&err) => {
+                if !budget.sleep_or_exhausted().await {
+                    return Err(LaunchDeliveryError {
+                        stage: LaunchFailureStage::PromptDelivery,
+                        attempts: budget.attempts,
+                        error: err,
+                    });
+                }
+
+                wait_until_agent_ready(herdr, agent_name, pane_id, budget).await?;
+            }
+            Err(err) => {
+                return Err(LaunchDeliveryError {
+                    stage: LaunchFailureStage::PromptDelivery,
+                    attempts: budget.attempts,
+                    error: err,
+                });
+            }
+        }
+    }
+}
+
+/// Starts the worker agent, waits for pane interactive readiness, and delivers
+/// the initial prompt using a single overall bounded timeout and exponential
+/// backoff across transient `agent_not_ready` responses.
+pub async fn start_and_deliver_prompt(
+    herdr: &dyn HerdrBackend,
+    start_req: &StartAgentRequest,
+    prompt_text: &str,
+    policy: ReadinessPolicy,
+) -> Result<(), LaunchDeliveryError> {
+    let mut budget = RetryBudget::new(policy);
+
+    let _ = start_agent_until_ready(herdr, start_req, &mut budget).await?;
+
+    // Reset backoff for the prompt phase while preserving the shared overall deadline.
+    budget.reset_backoff();
+    deliver_prompt_with_readiness(
+        herdr,
+        &start_req.agent_name,
+        &start_req.pane_id,
+        prompt_text,
+        &mut budget,
+    )
+    .await
 }
 
 /// Production [`HerdrBackend`] talking directly over Herdr's Unix socket.
 #[derive(Debug, Clone)]
 pub struct SocketHerdrBackend {
     client: HerdrSocketClient,
+    readiness_policy: ReadinessPolicy,
 }
 
 impl SocketHerdrBackend {
     pub fn new(client: HerdrSocketClient) -> Self {
-        Self { client }
+        Self {
+            client,
+            readiness_policy: ReadinessPolicy::default(),
+        }
     }
 
     pub fn from_env(config_override: Option<&str>) -> Self {
-        Self::new(HerdrSocketClient::from_env(config_override))
+        Self {
+            client: HerdrSocketClient::from_env(config_override),
+            readiness_policy: ReadinessPolicy::from_env(),
+        }
+    }
+
+    pub fn with_readiness_policy(mut self, policy: ReadinessPolicy) -> Self {
+        self.readiness_policy = policy;
+        self
+    }
+
+    pub fn readiness_policy(&self) -> ReadinessPolicy {
+        self.readiness_policy
     }
 
     pub fn client(&self) -> &HerdrSocketClient {
@@ -185,7 +579,21 @@ impl HerdrBackend for SocketHerdrBackend {
         })
     }
 
-    fn start_agent<'a>(
+    fn check_agent_readiness<'a>(
+        &'a self,
+        agent_name: &'a str,
+        pane_id: &'a str,
+    ) -> BoxFuture<'a, Result<AgentReadiness, HerdrError>> {
+        Box::pin(async move {
+            let primary = self.client.agent_readiness(agent_name).await?;
+            if primary == AgentReadiness::NotFound && !pane_id.is_empty() && pane_id != agent_name {
+                return self.client.agent_readiness(pane_id).await;
+            }
+            Ok(primary)
+        })
+    }
+
+    fn start_agent_once<'a>(
         &'a self,
         req: &'a StartAgentRequest,
     ) -> BoxFuture<'a, Result<StartedAgent, HerdrError>> {
@@ -207,7 +615,7 @@ impl HerdrBackend for SocketHerdrBackend {
         })
     }
 
-    fn prompt_agent<'a>(
+    fn prompt_agent_once<'a>(
         &'a self,
         target: &'a str,
         text: &'a str,
@@ -215,6 +623,56 @@ impl HerdrBackend for SocketHerdrBackend {
         Box::pin(async move {
             let _ = self.client.agent_prompt(target, text).await?;
             Ok(())
+        })
+    }
+
+    fn start_agent<'a>(
+        &'a self,
+        req: &'a StartAgentRequest,
+    ) -> BoxFuture<'a, Result<StartedAgent, HerdrError>> {
+        Box::pin(async move {
+            let mut budget = RetryBudget::new(self.readiness_policy);
+
+            match start_agent_until_ready(self, req, &mut budget).await {
+                Ok(Some(started)) => Ok(started),
+                Ok(None) => {
+                    let agent = self
+                        .client
+                        .agent_get(&req.agent_name)
+                        .await
+                        .unwrap_or_else(|_| AgentInfo {
+                            name: Some(req.agent_name.clone()),
+                            agent: Some(req.kind.clone()),
+                            agent_status: "idle".to_string(),
+                            pane_id: req.pane_id.clone(),
+                            ..Default::default()
+                        });
+                    Ok(StartedAgent {
+                        agent,
+                        argv: req.args.clone(),
+                    })
+                }
+                Err(err) => Err(err.error),
+            }
+        })
+    }
+
+    fn prompt_agent<'a>(
+        &'a self,
+        target: &'a str,
+        text: &'a str,
+    ) -> BoxFuture<'a, Result<(), HerdrError>> {
+        Box::pin(async move {
+            let mut budget = RetryBudget::new(self.readiness_policy);
+
+            wait_until_agent_ready(self, target, "", &mut budget)
+                .await
+                .map_err(|e| e.error)?;
+
+            budget.reset_backoff();
+            deliver_prompt_with_readiness(self, target, "", text, &mut budget)
+                .await
+                .map_err(|e| e.error)
         })
     }
 

@@ -14,8 +14,15 @@ use crate::review::ReviewLoop;
 /// Canonical `qm.events` kind recorded whenever a task is dispatched into Herdr.
 pub const EVENT_TASK_DISPATCHED: &str = "task.dispatched";
 
+/// Canonical `qm.events` kind recorded when dispatch opens a pane but fails to
+/// achieve readiness or deliver the prime brief after bounded retries.
+pub const EVENT_TASK_DISPATCH_FAILED: &str = "task.dispatch_failed";
+
 /// Prefix used on system-generated dispatch notes (`qm.task_notes`).
 pub const DISPATCH_NOTE_PREFIX: &str = "DISPATCH:";
+
+/// Prefix used on system-generated dispatch failure notes (`qm.task_notes`).
+pub const DISPATCH_FAILED_NOTE_PREFIX: &str = "DISPATCH FAILED:";
 
 /// Default bound on recent notes rendered by `prime`.
 pub const DEFAULT_PRIME_NOTES_LIMIT: i64 = 20;
@@ -79,6 +86,39 @@ pub struct RecordDispatchInput {
     pub branch: String,
     pub claim_fencing: i64,
     pub now: Option<SystemTime>,
+}
+
+/// Store input for recording a loud dispatch failure when a worker pane never
+/// became ready or prime delivery failed after bounded retries.
+#[derive(Debug, Clone)]
+pub struct RecordDispatchFailureInput {
+    pub task_id: String,
+    pub actor: String,
+    pub agent_name: String,
+    pub agent_kind: String,
+    pub model: Option<String>,
+    pub mode: DispatchMode,
+    pub workspace_id: String,
+    pub pane_id: String,
+    pub tab_id: Option<String>,
+    pub worktree_path: String,
+    pub branch: String,
+    pub claim_fencing: i64,
+    pub stage: String,
+    pub attempts: u32,
+    pub error: String,
+    pub now: Option<SystemTime>,
+}
+
+/// Durable receipt returned after recording a loud dispatch failure.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DispatchFailureRecord {
+    pub task_id: String,
+    pub event_id: String,
+    pub note_id: i64,
+    pub note_seq: i32,
+    pub status: String,
+    pub failed_at: String,
 }
 
 /// Non-closed dispatched task surfaced in `catchup`.
@@ -320,6 +360,43 @@ pub fn format_dispatch_note(input: &RecordDispatchInput) -> String {
     )
 }
 
+/// Formats the `DISPATCH FAILED:` note written to `qm.task_notes` when
+/// readiness or prime delivery fails after bounded retries. States plainly that
+/// prime was never delivered and keeps a single line without `RAN:` prefixes so
+/// recording the failure never alters `evaluation_context_digest`.
+pub fn format_dispatch_failed_note(input: &RecordDispatchFailureInput) -> String {
+    let model_part = input
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|m| format!(" model={m}"))
+        .unwrap_or_default();
+    let tab_part = input
+        .tab_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|t| format!(" tab={t}"))
+        .unwrap_or_default();
+    format!(
+        "{DISPATCH_FAILED_NOTE_PREFIX} prime was never delivered for {} ({}){} as {} workspace={} pane={}{} worktree={} branch={} fencing={} after {} attempt(s) (stage={}): {}",
+        one_line(&input.agent_kind),
+        input.mode.as_str(),
+        model_part,
+        one_line(&input.agent_name),
+        one_line(&input.workspace_id),
+        one_line(&input.pane_id),
+        tab_part,
+        one_line(&input.worktree_path),
+        one_line(&input.branch),
+        input.claim_fencing,
+        input.attempts.max(1),
+        one_line(&input.stage),
+        one_line(&input.error),
+    )
+}
+
 fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -422,6 +499,47 @@ mod tests {
 
         let ptrs = extract_evidence_pointers(&[TaskNote {
             id: 1,
+            seq: 1,
+            actor: "claude".to_string(),
+            body: note_body,
+            created_at: "2026-12-22T00:00:00Z".to_string(),
+        }]);
+        assert!(ptrs.pr_urls.is_empty());
+        assert!(ptrs.run_urls.is_empty());
+        assert!(ptrs.ran_lines.is_empty());
+    }
+
+    #[test]
+    fn dispatch_failed_note_states_prime_never_delivered_and_adds_no_evidence_pointers() {
+        assert_eq!(EVENT_TASK_DISPATCH_FAILED, "task.dispatch_failed");
+        let note_body = format_dispatch_failed_note(&RecordDispatchFailureInput {
+            task_id: "t-abc123".to_string(),
+            actor: "claude".to_string(),
+            agent_name: "t-abc123".to_string(),
+            agent_kind: "claude".to_string(),
+            model: Some("model-x".to_string()),
+            mode: DispatchMode::Work,
+            workspace_id: "w1".to_string(),
+            pane_id: "w1:p1".to_string(),
+            tab_id: Some("w1:t1".to_string()),
+            worktree_path: "/data/worktrees/repo/t-abc123".to_string(),
+            branch: "tj/t-abc123-fix".to_string(),
+            claim_fencing: 1,
+            stage: "readiness".to_string(),
+            attempts: 4,
+            error: "agent_not_ready\nRAN: should stay single line".to_string(),
+            now: None,
+        });
+        assert!(note_body.starts_with(DISPATCH_FAILED_NOTE_PREFIX));
+        assert!(note_body.contains("prime was never delivered"));
+        assert!(note_body.contains("workspace=w1"));
+        assert!(note_body.contains("pane=w1:p1"));
+        assert!(note_body.contains("stage=readiness"));
+        assert!(note_body.contains("4 attempt(s)"));
+        assert!(!note_body.contains('\n'));
+
+        let ptrs = extract_evidence_pointers(&[TaskNote {
+            id: 2,
             seq: 1,
             actor: "claude".to_string(),
             body: note_body,

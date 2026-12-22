@@ -2,11 +2,13 @@ use std::time::{Duration, SystemTime};
 
 use qm_core::{
     advisory_lock_id, criteria_digest, enumerate_criteria, evaluation_context_digest,
-    extract_evidence_pointers, format_dispatch_note, format_system_time_rfc3339, require_task_id,
-    sort_prime_dependencies, truncate_to_micros, validate_claim_ttl, ActiveDispatch,
-    ClaimTaskInput, DispatchMode, DispatchRecord, DomainError, PrimeData, PrimeDependency,
+    extract_evidence_pointers, format_dispatch_failed_note, format_dispatch_note,
+    format_system_time_rfc3339, require_task_id, sort_prime_dependencies, truncate_to_micros,
+    validate_claim_ttl, ActiveDispatch, ClaimTaskInput, DispatchFailureRecord, DispatchMode,
+    DispatchRecord, DomainError, PrimeData, PrimeDependency, RecordDispatchFailureInput,
     RecordDispatchInput, TaskClaim, TaskDetail, TaskHold, TaskNote, TaskRelationSummary,
     WorkerIdentity, DEFAULT_PRIME_CHILDREN_LIMIT, DEP_BLOCKS, EVENT_TASK_DISPATCHED,
+    EVENT_TASK_DISPATCH_FAILED,
 };
 use serde_json::{json, Value};
 use tokio_postgres::{IsolationLevel, Transaction};
@@ -422,6 +424,198 @@ impl WriteStore {
             worktree_path: worktree_path.to_string(),
             branch: branch.to_string(),
             claim_fencing: input.claim_fencing,
+        })
+    }
+
+    /// Atomically records a loud dispatch failure on `task_id` before any claim
+    /// release: moves the task to `needs_me` (so operators see it in `catchup`
+    /// instead of a silent return to `open`), appends a `task.dispatch_failed`
+    /// event in `qm.events`, and appends a `DISPATCH FAILED:` note stating that
+    /// prime was never delivered.
+    pub async fn record_dispatch_failure(
+        &self,
+        input: &RecordDispatchFailureInput,
+    ) -> Result<DispatchFailureRecord, StoreError> {
+        let task_id = require_task_id(&input.task_id, "task id")?;
+        let actor = input.actor.trim();
+        let agent_name = input.agent_name.trim();
+        let agent_kind = input.agent_kind.trim();
+        let workspace_id = input.workspace_id.trim();
+        let pane_id = input.pane_id.trim();
+        let worktree_path = input.worktree_path.trim();
+        let branch = input.branch.trim();
+        let stage = input.stage.trim();
+        let error = input.error.trim();
+        if agent_name.is_empty() || agent_kind.is_empty() || error.is_empty() {
+            return Err(DomainError::InvalidInput(
+                "record_dispatch_failure requires non-empty agent_name, agent_kind, and error"
+                    .to_string(),
+            )
+            .into());
+        }
+        let now = truncate_to_micros(input.now.unwrap_or_else(SystemTime::now));
+        let failed_at = format_system_time_rfc3339(now);
+
+        let mut client = self.get_conn().await?;
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "begin record_dispatch_failure transaction",
+                source,
+            })?;
+
+        // Match add_note / record_dispatch lock ordering: task_notes advisory lock first.
+        let lock_id = advisory_lock_id("task_notes", &task_id);
+        tx.execute("SELECT pg_advisory_xact_lock($1)", &[&lock_id])
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "acquire task_notes advisory lock for dispatch failure",
+                source,
+            })?;
+
+        let task_row = tx
+            .query_opt(
+                "SELECT status FROM qm.tasks WHERE id = $1 FOR UPDATE",
+                &[&task_id],
+            )
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "lock task for record_dispatch_failure",
+                source,
+            })?;
+        let Some(task_row) = task_row else {
+            tx.rollback().await.ok();
+            return Err(StoreError::TaskNotFound(task_id));
+        };
+        let current_status: String = task_row.get(0);
+        if current_status == "closed" {
+            tx.rollback().await.ok();
+            return Err(StoreError::InvalidTransition(format!(
+                "cannot record dispatch failure on closed task {task_id}"
+            )));
+        }
+
+        let target_status = "needs_me";
+        if current_status != target_status {
+            tx.execute(
+                "UPDATE qm.tasks SET status = $2, updated_at = $3 WHERE id = $1",
+                &[&task_id, &target_status, &now],
+            )
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "mark task needs_me after dispatch failure",
+                source,
+            })?;
+
+            append_event_tx(
+                &tx,
+                "task.status_changed",
+                "task",
+                &task_id,
+                actor,
+                &json!({
+                    "from": current_status,
+                    "to": target_status,
+                    "reason": "dispatch_failed",
+                }),
+                now,
+            )
+            .await?;
+        } else {
+            tx.execute(
+                "UPDATE qm.tasks SET updated_at = $2 WHERE id = $1",
+                &[&task_id, &now],
+            )
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "touch task updated_at after dispatch failure",
+                source,
+            })?;
+        }
+
+        let payload = json!({
+            "agent_name": agent_name,
+            "agent_kind": agent_kind,
+            "model": input.model.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            "mode": input.mode,
+            "workspace_id": workspace_id,
+            "pane_id": pane_id,
+            "tab_id": input.tab_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            "worktree_path": worktree_path,
+            "branch": branch,
+            "claim_fencing": input.claim_fencing,
+            "stage": if stage.is_empty() { "readiness" } else { stage },
+            "attempts": input.attempts.max(1),
+            "prime_delivered": false,
+            "error": error,
+        });
+
+        let event_id = append_event_tx(
+            &tx,
+            EVENT_TASK_DISPATCH_FAILED,
+            "task",
+            &task_id,
+            actor,
+            &payload,
+            now,
+        )
+        .await?;
+
+        let note_body = format_dispatch_failed_note(input);
+        let next_seq: i32 = tx
+            .query_one(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM qm.task_notes WHERE task_id = $1",
+                &[&task_id],
+            )
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "compute next note seq for dispatch failure",
+                source,
+            })?
+            .get(0);
+
+        let note_row = tx
+            .query_one(
+                "INSERT INTO qm.task_notes (task_id, seq, actor, body, created_at) \
+                 VALUES ($1, $2, $3, $4, $5) \
+                 RETURNING id, seq",
+                &[&task_id, &next_seq, &actor, &note_body, &now],
+            )
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "insert dispatch failure task note",
+                source,
+            })?;
+        let note_id: i64 = note_row.get(0);
+        let note_seq: i32 = note_row.get(1);
+
+        append_event_tx(
+            &tx,
+            "task.note_added",
+            "task",
+            &task_id,
+            actor,
+            &json!({
+                "note_id": note_id,
+                "seq": note_seq,
+            }),
+            now,
+        )
+        .await?;
+
+        tx.commit().await.map_err(|source| StoreError::Query {
+            context: "commit record_dispatch_failure transaction",
+            source,
+        })?;
+
+        Ok(DispatchFailureRecord {
+            task_id,
+            event_id,
+            note_id,
+            note_seq,
+            status: target_status.to_string(),
+            failed_at,
         })
     }
 }

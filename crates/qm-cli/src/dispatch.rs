@@ -2,13 +2,15 @@ use std::fmt;
 use std::path::Path;
 
 use qm_herdr::{
-    prepare_task_worktree, HerdrBackend, HerdrError, OpenPaneRequest, StartAgentRequest,
-    WorktreePrep, DEFAULT_AGENT_START_TIMEOUT_MS,
+    prepare_task_worktree, start_and_deliver_prompt, HerdrBackend, HerdrError, LaunchFailureStage,
+    OpenPaneRequest, ReadinessPolicy, StartAgentRequest, WorktreePrep,
+    DEFAULT_AGENT_START_TIMEOUT_MS,
 };
 use qm_store::{
     agent_name_for_task, resolve_repo_path, short_title, validate_agent_kind, validate_claim_ttl,
     ClaimTaskInput, ConfigError, DispatchMode, DispatchRecord, DomainError, QmConfig,
-    RecordDispatchInput, Store, StoreError, UnclaimTaskInput, WriteStore, QM_WORKER_TASK_ENV,
+    RecordDispatchFailureInput, RecordDispatchInput, Store, StoreError, UnclaimTaskInput,
+    WriteStore, QM_WORKER_TASK_ENV,
 };
 use serde::Serialize;
 
@@ -161,11 +163,17 @@ pub struct FocusOutput {
 /// 5. Prepares (or reuses) a git worktree under `<worktree_root>/<repo>/`.
 /// 6. Renders the `prime` (or `prime --verify`) brief with `QUARTERMASTER_TASK=<id>`.
 /// 7. Opens/reuses a Herdr workspace + pane with `QUARTERMASTER_TASK=<id>` in
-///    its environment, starts the agent, and delivers the brief via `agent.prompt`.
+///    its environment, starts the agent, waits for pane interactive readiness
+///    with bounded backoff/timeout across transient `agent_not_ready`, and
+///    delivers the brief via `agent.prompt`.
 /// 8. Records `task.dispatched` + a `DISPATCH:` note in the store.
 ///
-/// If a newly acquired claim fails before the worker starts, the claim is rolled
-/// back with its exact fencing token.
+/// If launch fails before opening a pane, any newly acquired claim is rolled
+/// back with its exact fencing token. If readiness or prime delivery fails
+/// after opening a pane and exhausting bounded retries, a loud failure record
+/// (`task.dispatch_failed` event, `DISPATCH FAILED:` note stating prime was
+/// never delivered, and `needs_me` status visible in `catchup`) is persisted
+/// BEFORE any newly acquired claim is released.
 pub async fn execute_dispatch(
     writer: &WriteStore,
     cfg: &QmConfig,
@@ -173,6 +181,28 @@ pub async fn execute_dispatch(
     herdr: &dyn HerdrBackend,
     worktrees: &dyn WorktreePreparer,
     req: &DispatchRequest,
+) -> Result<DispatchOutput, CliError> {
+    execute_dispatch_with_policy(
+        writer,
+        cfg,
+        worktree_root,
+        herdr,
+        worktrees,
+        req,
+        ReadinessPolicy::from_env(),
+    )
+    .await
+}
+
+/// Variant of [`execute_dispatch`] accepting an explicit [`ReadinessPolicy`].
+pub async fn execute_dispatch_with_policy(
+    writer: &WriteStore,
+    cfg: &QmConfig,
+    worktree_root: &Path,
+    herdr: &dyn HerdrBackend,
+    worktrees: &dyn WorktreePreparer,
+    req: &DispatchRequest,
+    readiness: ReadinessPolicy,
 ) -> Result<DispatchOutput, CliError> {
     if req.notes_limit < 0 {
         return Err(
@@ -305,13 +335,29 @@ pub async fn execute_dispatch(
             focus: req.focus,
             fencing: claim_res.fencing,
             notes_limit: req.notes_limit,
+            readiness,
         },
     )
     .await;
 
     match launch_result {
         Ok(output) => Ok(output),
-        Err(err) => {
+        Err(LaunchError::PrimeNotDelivered { err, failure }) => {
+            // Persist the loud failure record (event + note + needs_me) BEFORE
+            // releasing the claim. If recording fails, do not silently release.
+            writer.record_dispatch_failure(&failure).await?;
+            if claim_res.acquired_new_claim {
+                let _ = writer
+                    .unclaim_task(&UnclaimTaskInput {
+                        task_id: claim_res.task.id.clone(),
+                        actor: actor.clone(),
+                        expected_fencing: Some(claim_res.fencing),
+                    })
+                    .await;
+            }
+            Err(err)
+        }
+        Err(LaunchError::BeforePane(err) | LaunchError::RecordDispatchFailed(err)) => {
             if claim_res.acquired_new_claim {
                 let _ = writer
                     .unclaim_task(&UnclaimTaskInput {
@@ -326,6 +372,15 @@ pub async fn execute_dispatch(
     }
 }
 
+enum LaunchError {
+    BeforePane(CliError),
+    PrimeNotDelivered {
+        err: CliError,
+        failure: Box<RecordDispatchFailureInput>,
+    },
+    RecordDispatchFailed(CliError),
+}
+
 struct LaunchContext<'a> {
     task_id: &'a str,
     task_title: &'a str,
@@ -337,6 +392,7 @@ struct LaunchContext<'a> {
     focus: bool,
     fencing: i64,
     notes_limit: i64,
+    readiness: ReadinessPolicy,
 }
 
 async fn launch_claimed_task(
@@ -347,22 +403,25 @@ async fn launch_claimed_task(
     herdr: &dyn HerdrBackend,
     worktrees: &dyn WorktreePreparer,
     ctx: LaunchContext<'_>,
-) -> Result<DispatchOutput, CliError> {
-    let wt = worktrees.prepare(
-        repo_path,
-        worktree_root,
-        cfg.branch_prefix(),
-        cfg.base_branch(),
-        ctx.task_id,
-        ctx.task_title,
-    )?;
+) -> Result<DispatchOutput, LaunchError> {
+    let wt = worktrees
+        .prepare(
+            repo_path,
+            worktree_root,
+            cfg.branch_prefix(),
+            cfg.base_branch(),
+            ctx.task_id,
+            ctx.task_title,
+        )
+        .map_err(|e| LaunchError::BeforePane(e.into()))?;
     let worktree_path = wt.path.to_string_lossy().to_string();
 
     // Render the prime output AS the worker (with QUARTERMASTER_TASK=<id>) so
     // the delivered brief plainly surfaces the Phase 3 worker attestation fence.
     let prime_data = writer
         .task_prime_data(ctx.task_id, ctx.notes_limit, Some(ctx.task_id))
-        .await?;
+        .await
+        .map_err(|e| LaunchError::BeforePane(e.into()))?;
     let brief_text = render_dispatch_brief(
         ctx.mode,
         &prime_data,
@@ -384,34 +443,78 @@ async fn launch_claimed_task(
             env: pane_env,
             focus: ctx.focus,
         })
-        .await?;
+        .await
+        .map_err(|e| LaunchError::BeforePane(e.into()))?;
 
     let args = cfg.agent_args(ctx.agent_kind, ctx.model);
-    let _started = herdr
-        .start_agent(&StartAgentRequest {
-            agent_name: ctx.agent_name.to_string(),
-            kind: ctx.agent_kind.to_string(),
-            pane_id: opened.pane_id.clone(),
-            args,
-            timeout_ms: DEFAULT_AGENT_START_TIMEOUT_MS,
-        })
-        .await
-        .map_err(|err| {
-            if err.is_rpc_code("agent_not_ready") {
-                HerdrError::Rpc {
-                    method: "agent.start".to_string(),
-                    code: "agent_not_ready".to_string(),
-                    message: format!(
-                        "pane {} (workspace {}) is waiting at a startup/folder-trust prompt; confirm it in Herdr and re-run dispatch or `quartermaster-rs prime {}`",
-                        opened.pane_id, opened.workspace_id, ctx.task_id
-                    ),
-                }
-            } else {
-                err
-            }
-        })?;
+    let start_req = StartAgentRequest {
+        agent_name: ctx.agent_name.to_string(),
+        kind: ctx.agent_kind.to_string(),
+        pane_id: opened.pane_id.clone(),
+        args,
+        timeout_ms: DEFAULT_AGENT_START_TIMEOUT_MS,
+    };
 
-    herdr.prompt_agent(ctx.agent_name, &brief_text).await?;
+    if let Err(launch_err) =
+        start_and_deliver_prompt(herdr, &start_req, &brief_text, ctx.readiness).await
+    {
+        let underlying = launch_err.error.to_string();
+        let cli_err: CliError = if launch_err.error.is_rpc_code("agent_not_ready")
+            || launch_err.stage == LaunchFailureStage::Readiness
+        {
+            HerdrError::Rpc {
+                method: match launch_err.stage {
+                    LaunchFailureStage::AgentStart => "agent.start".to_string(),
+                    LaunchFailureStage::Readiness => "agent.get".to_string(),
+                    LaunchFailureStage::PromptDelivery => "agent.prompt".to_string(),
+                },
+                code: "agent_not_ready".to_string(),
+                message: format!(
+                    "prime was never delivered after {} attempt(s) ({}): pane {} (workspace {}) did not become interactive-ready (may be waiting at a startup/folder-trust prompt): {}; task {} marked needs_me — confirm it in Herdr and re-run dispatch or `quartermaster-rs prime {}`",
+                    launch_err.attempts,
+                    launch_err.stage.as_str(),
+                    opened.pane_id,
+                    opened.workspace_id,
+                    underlying,
+                    ctx.task_id,
+                    ctx.task_id
+                ),
+            }
+            .into()
+        } else {
+            HerdrError::Protocol(format!(
+                "prime was never delivered after {} attempt(s) ({}) for pane {} (workspace {}): {}",
+                launch_err.attempts,
+                launch_err.stage.as_str(),
+                opened.pane_id,
+                opened.workspace_id,
+                underlying
+            ))
+            .into()
+        };
+
+        return Err(LaunchError::PrimeNotDelivered {
+            err: cli_err,
+            failure: Box::new(RecordDispatchFailureInput {
+                task_id: ctx.task_id.to_string(),
+                actor: ctx.actor.to_string(),
+                agent_name: ctx.agent_name.to_string(),
+                agent_kind: ctx.agent_kind.to_string(),
+                model: ctx.model.map(ToString::to_string),
+                mode: ctx.mode,
+                workspace_id: opened.workspace_id.clone(),
+                pane_id: opened.pane_id.clone(),
+                tab_id: opened.tab_id.clone(),
+                worktree_path: worktree_path.clone(),
+                branch: wt.branch.clone(),
+                claim_fencing: ctx.fencing,
+                stage: launch_err.stage.as_str().to_string(),
+                attempts: launch_err.attempts,
+                error: underlying,
+                now: None,
+            }),
+        });
+    }
 
     let record = writer
         .record_dispatch(&RecordDispatchInput {
@@ -429,7 +532,8 @@ async fn launch_claimed_task(
             claim_fencing: ctx.fencing,
             now: None,
         })
-        .await?;
+        .await
+        .map_err(|e| LaunchError::RecordDispatchFailed(e.into()))?;
 
     Ok(DispatchOutput {
         task_id: record.task_id,
@@ -554,16 +658,19 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use qm_herdr::{AgentInfo, BoxFuture, OpenedPane, RunningAgent, StartedAgent};
+    use qm_herdr::{AgentInfo, AgentReadiness, BoxFuture, OpenedPane, RunningAgent, StartedAgent};
     use qm_store::{
-        clean_posix_path, AgentSection, ClaimTaskInput, ConnectConfig, CreateTaskInput,
-        OperatorCloseInput, SetHoldInput, DEFAULT_PG_DB, DEFAULT_PG_SOCKET, DEFAULT_PG_USER,
+        clean_posix_path, AgentSection, CatchupData, ClaimTaskInput, ConnectConfig,
+        CreateTaskInput, NeedsYouTask, OperatorCloseInput, SetHoldInput, SiblingActivityItem,
+        DEFAULT_PG_DB, DEFAULT_PG_SOCKET, DEFAULT_PG_USER, DISPATCH_FAILED_NOTE_PREFIX,
+        EVENT_TASK_DISPATCHED, EVENT_TASK_DISPATCH_FAILED,
     };
     use tokio_postgres::{Config as PgConfig, NoTls};
 
     use super::*;
+    use crate::render::render_catchup;
 
     const DISPATCH_UNIT_DB: &str = "quartermaster_v1_dispatch_unit_test";
     const CREATE_DB_LOCK_KEY: i64 = 0x514d_5631_4442_0001;
@@ -576,7 +683,14 @@ mod tests {
         start_requests: Vec<StartAgentRequest>,
         prompts: Vec<(String, String)>,
         focus_calls: Vec<(String, String, String)>,
-        fail_next_start: Option<String>,
+        fail_next_open: Option<String>,
+        fail_start_not_ready_remaining: usize,
+        fail_start_not_ready_forever: bool,
+        readiness_not_ready_remaining: usize,
+        readiness_never_ready: bool,
+        readiness_checks: usize,
+        fail_prompt_not_ready_remaining: usize,
+        fail_prompt_not_ready_forever: bool,
         next_ws: usize,
     }
 
@@ -605,19 +719,54 @@ mod tests {
             &'a self,
             req: &'a OpenPaneRequest,
         ) -> BoxFuture<'a, Result<OpenedPane, HerdrError>> {
-            let opened = {
+            let res = {
                 let mut st = self.state.lock().unwrap();
                 st.open_requests.push(req.clone());
-                st.next_ws += 1;
-                let n = st.next_ws;
-                OpenedPane {
-                    workspace_id: format!("w{n}"),
-                    tab_id: Some(format!("w{n}:t1")),
-                    pane_id: format!("w{n}:p1"),
-                    reused_workspace: false,
+                if let Some(msg) = st.fail_next_open.take() {
+                    Err(HerdrError::Rpc {
+                        method: "workspace.create".to_string(),
+                        code: "workspace_failed".to_string(),
+                        message: msg,
+                    })
+                } else {
+                    st.next_ws += 1;
+                    let n = st.next_ws;
+                    Ok(OpenedPane {
+                        workspace_id: format!("w{n}"),
+                        tab_id: Some(format!("w{n}:t1")),
+                        pane_id: format!("w{n}:p1"),
+                        reused_workspace: false,
+                    })
                 }
             };
-            Box::pin(async move { Ok(opened) })
+            Box::pin(async move { res })
+        }
+
+        fn check_agent_readiness<'a>(
+            &'a self,
+            agent_name: &'a str,
+            _pane_id: &'a str,
+        ) -> BoxFuture<'a, Result<AgentReadiness, HerdrError>> {
+            let res = {
+                let mut st = self.state.lock().unwrap();
+                st.readiness_checks += 1;
+                if st.readiness_never_ready {
+                    Ok(AgentReadiness::NotReady {
+                        reason: "pane interactive_ready is false (stuck at startup prompt)"
+                            .to_string(),
+                    })
+                } else if st.readiness_not_ready_remaining > 0 {
+                    st.readiness_not_ready_remaining -= 1;
+                    Ok(AgentReadiness::NotReady {
+                        reason: "pane interactive_ready is false".to_string(),
+                    })
+                } else if st.running.contains_key(agent_name) {
+                    Ok(AgentReadiness::Ready)
+                } else {
+                    Ok(AgentReadiness::NotFound)
+                }
+            };
+            Box::pin(async move { res })
         }
 
         fn start_agent<'a>(
@@ -627,11 +776,19 @@ mod tests {
             let res = {
                 let mut st = self.state.lock().unwrap();
                 st.start_requests.push(req.clone());
-                if let Some(msg) = st.fail_next_start.take() {
+                let fail_not_ready = if st.fail_start_not_ready_forever {
+                    true
+                } else if st.fail_start_not_ready_remaining > 0 {
+                    st.fail_start_not_ready_remaining -= 1;
+                    true
+                } else {
+                    false
+                };
+                if fail_not_ready {
                     Err(HerdrError::Rpc {
                         method: "agent.start".to_string(),
                         code: "agent_not_ready".to_string(),
-                        message: msg,
+                        message: "pane not interactive yet".to_string(),
                     })
                 } else {
                     let ws_id = req.pane_id.split(':').next().unwrap_or("w1").to_string();
@@ -672,12 +829,28 @@ mod tests {
             target: &'a str,
             text: &'a str,
         ) -> BoxFuture<'a, Result<(), HerdrError>> {
-            self.state
-                .lock()
-                .unwrap()
-                .prompts
-                .push((target.to_string(), text.to_string()));
-            Box::pin(async { Ok(()) })
+            let res = {
+                let mut st = self.state.lock().unwrap();
+                let fail_not_ready = if st.fail_prompt_not_ready_forever {
+                    true
+                } else if st.fail_prompt_not_ready_remaining > 0 {
+                    st.fail_prompt_not_ready_remaining -= 1;
+                    true
+                } else {
+                    false
+                };
+                if fail_not_ready {
+                    Err(HerdrError::Rpc {
+                        method: "agent.prompt".to_string(),
+                        code: "agent_not_ready".to_string(),
+                        message: "agent pane not interactive yet".to_string(),
+                    })
+                } else {
+                    st.prompts.push((target.to_string(), text.to_string()));
+                    Ok(())
+                }
+            };
+            Box::pin(async move { res })
         }
 
         fn focus_dispatch<'a>(
@@ -859,8 +1032,9 @@ mod tests {
             .await
             .unwrap();
 
-        // 1. Launch failure rolls back the newly acquired claim cleanly.
-        herdr.state.lock().unwrap().fail_next_start = Some("folder trust prompt".to_string());
+        // 1. Pre-pane launch failure rolls back the newly acquired claim cleanly.
+        herdr.state.lock().unwrap().fail_next_open =
+            Some("workspace creation unavailable".to_string());
         let err = execute_dispatch(
             &writer,
             &cfg,
@@ -880,7 +1054,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(err.to_string().contains("startup/folder-trust prompt"));
+        assert!(err.to_string().contains("workspace creation unavailable"));
         let after_fail = store.task_detail(&task.id, 10).await.unwrap();
         assert_eq!(after_fail.status, "open");
         assert!(after_fail.claim.claimed_by.is_empty());
@@ -1161,5 +1335,442 @@ mod tests {
         let _ = admin
             .execute("SELECT pg_advisory_unlock($1)", &[&DISPATCH_UNIT_LOCK_KEY])
             .await;
+    }
+
+    #[tokio::test]
+    async fn dispatch_waits_for_transient_not_ready_and_delivers_prime_without_rollback() {
+        let Some((store, writer, admin, _driver)) = setup_unit_store(
+            "dispatch_waits_for_transient_not_ready_and_delivers_prime_without_rollback",
+        )
+        .await
+        else {
+            return;
+        };
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp =
+            std::env::temp_dir().join(format!("qm-dispatch-ready-{}-{nanos}", std::process::id()));
+        let fake_repo = tmp.join("demo");
+        fs::create_dir_all(&fake_repo).unwrap();
+
+        let mut cfg = QmConfig {
+            worker_agent: Some("claude".to_string()),
+            branch_prefix: Some("tj/".to_string()),
+            ..Default::default()
+        };
+        cfg.repos
+            .insert("demo".to_string(), fake_repo.to_string_lossy().to_string());
+
+        let fast_policy = ReadinessPolicy {
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(25),
+            timeout: Duration::from_secs(2),
+        };
+
+        let herdr = FakeHerdr::default();
+        let worktrees = FakeWorktrees {
+            root: tmp.join("worktrees"),
+            calls: Mutex::new(Vec::new()),
+        };
+
+        // Case A: pane reports not-ready transiently (3 times), then ready.
+        let task_a = writer
+            .create_task(&CreateTaskInput {
+                title: "Transient readiness poll".to_string(),
+                acceptance_criteria: "- Prime delivered cleanly\n".to_string(),
+                repo: Some("demo".to_string()),
+                actor: "tj".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        herdr.state.lock().unwrap().readiness_not_ready_remaining = 3;
+
+        let out_a = execute_dispatch_with_policy(
+            &writer,
+            &cfg,
+            &tmp.join("worktrees"),
+            &herdr,
+            &worktrees,
+            &DispatchRequest {
+                task_id: task_a.id.clone(),
+                agent_kind: None,
+                model: None,
+                mode: DispatchMode::Work,
+                focus: false,
+                actor: None,
+                ttl_seconds: None,
+                notes_limit: 20,
+            },
+            fast_policy,
+        )
+        .await
+        .expect("transient not-ready must succeed after polling readiness");
+
+        assert!(!out_a.already_running);
+        assert_eq!(out_a.claim_fencing, 1);
+        assert!(out_a.event_id.is_some());
+
+        let detail_a = store.task_detail(&task_a.id, 10).await.unwrap();
+        assert_eq!(detail_a.status, "in_progress");
+        assert_eq!(detail_a.claim.claimed_by, "claude");
+        assert_eq!(detail_a.claim.fencing, 1);
+        assert!(store.latest_dispatch(&task_a.id).await.unwrap().is_some());
+
+        let events_a = store
+            .list_events(0, Some("task"), Some(&task_a.id), 50)
+            .await
+            .unwrap();
+        assert!(events_a.iter().any(|e| e.kind == EVENT_TASK_DISPATCHED));
+        assert!(
+            !events_a.iter().any(|e| e.kind == "task.unclaimed"),
+            "claim must NOT be rolled back on transient not-ready"
+        );
+        assert!(
+            !events_a
+                .iter()
+                .any(|e| e.kind == EVENT_TASK_DISPATCH_FAILED),
+            "no failure event expected when transient not-ready recovers"
+        );
+        {
+            let st = herdr.state.lock().unwrap();
+            assert!(st.readiness_checks >= 4);
+            assert_eq!(st.prompts.len(), 1);
+            assert!(st.prompts[0].1.contains("Prime delivered cleanly"));
+        }
+
+        // Case B: transient agent_not_ready across start_agent, readiness, and prompt_agent.
+        let task_b = writer
+            .create_task(&CreateTaskInput {
+                title: "Transient start and prompt retry".to_string(),
+                acceptance_criteria: "- Retries succeed without rollback\n".to_string(),
+                repo: Some("demo".to_string()),
+                actor: "tj".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        {
+            let mut st = herdr.state.lock().unwrap();
+            st.fail_start_not_ready_remaining = 2;
+            st.readiness_not_ready_remaining = 2;
+            st.fail_prompt_not_ready_remaining = 2;
+        }
+
+        let out_b = execute_dispatch_with_policy(
+            &writer,
+            &cfg,
+            &tmp.join("worktrees"),
+            &herdr,
+            &worktrees,
+            &DispatchRequest {
+                task_id: task_b.id.clone(),
+                agent_kind: None,
+                model: None,
+                mode: DispatchMode::Work,
+                focus: false,
+                actor: None,
+                ttl_seconds: None,
+                notes_limit: 20,
+            },
+            fast_policy,
+        )
+        .await
+        .expect("transient agent_not_ready on start/prompt must recover");
+
+        assert_eq!(out_b.claim_fencing, 1);
+        let detail_b = store.task_detail(&task_b.id, 10).await.unwrap();
+        assert_eq!(detail_b.status, "in_progress");
+        assert_eq!(detail_b.claim.claimed_by, "claude");
+        assert_eq!(detail_b.claim.fencing, 1);
+        assert!(store.latest_dispatch(&task_b.id).await.unwrap().is_some());
+
+        let events_b = store
+            .list_events(0, Some("task"), Some(&task_b.id), 50)
+            .await
+            .unwrap();
+        assert!(events_b.iter().any(|e| e.kind == EVENT_TASK_DISPATCHED));
+        assert!(!events_b.iter().any(|e| e.kind == "task.unclaimed"));
+
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = admin
+            .execute("SELECT pg_advisory_unlock($1)", &[&DISPATCH_UNIT_LOCK_KEY])
+            .await;
+    }
+
+    #[tokio::test]
+    async fn dispatch_never_ready_fails_loudly_visible_in_catchup_and_releases_claim_after_record()
+    {
+        let Some((store, writer, admin, _driver)) = setup_unit_store(
+            "dispatch_never_ready_fails_loudly_visible_in_catchup_and_releases_claim_after_record",
+        )
+        .await
+        else {
+            return;
+        };
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "qm-dispatch-never-ready-{}-{nanos}",
+            std::process::id()
+        ));
+        let fake_repo = tmp.join("demo");
+        fs::create_dir_all(&fake_repo).unwrap();
+
+        let mut cfg = QmConfig {
+            worker_agent: Some("claude".to_string()),
+            branch_prefix: Some("tj/".to_string()),
+            ..Default::default()
+        };
+        cfg.repos
+            .insert("demo".to_string(), fake_repo.to_string_lossy().to_string());
+
+        let fast_policy = ReadinessPolicy {
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(20),
+            timeout: Duration::from_millis(80),
+        };
+
+        let herdr = FakeHerdr::default();
+        herdr.state.lock().unwrap().readiness_never_ready = true;
+        let worktrees = FakeWorktrees {
+            root: tmp.join("worktrees"),
+            calls: Mutex::new(Vec::new()),
+        };
+
+        let task = writer
+            .create_task(&CreateTaskInput {
+                title: "Never ready pane".to_string(),
+                acceptance_criteria: "- Must fail loud\n".to_string(),
+                repo: Some("demo".to_string()),
+                actor: "tj".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let err = execute_dispatch_with_policy(
+            &writer,
+            &cfg,
+            &tmp.join("worktrees"),
+            &herdr,
+            &worktrees,
+            &DispatchRequest {
+                task_id: task.id.clone(),
+                agent_kind: None,
+                model: None,
+                mode: DispatchMode::Work,
+                focus: false,
+                actor: None,
+                ttl_seconds: None,
+                notes_limit: 20,
+            },
+            fast_policy,
+        )
+        .await
+        .expect_err("never-ready pane must fail loudly");
+
+        let err_text = err.to_string();
+        assert!(
+            err_text.contains("prime was never delivered"),
+            "error should state prime was never delivered, got: {err_text}"
+        );
+        assert!(
+            err_text.contains("startup/folder-trust prompt"),
+            "error should include readiness hint, got: {err_text}"
+        );
+        {
+            let st = herdr.state.lock().unwrap();
+            assert!(st.readiness_checks >= 2);
+            assert!(
+                st.prompts.is_empty(),
+                "must not deliver prime to a pane that never became ready"
+            );
+        }
+
+        // Task state: marked needs_me (not silent return to open), claim released,
+        // fencing stays monotonic, no fake task.dispatched record, and note recorded.
+        let detail = store.task_detail(&task.id, 10).await.unwrap();
+        assert_eq!(detail.status, "needs_me");
+        assert!(detail.claim.claimed_by.is_empty());
+        assert_eq!(detail.claim.fencing, 1);
+        assert!(store.latest_dispatch(&task.id).await.unwrap().is_none());
+        assert!(
+            detail
+                .notes
+                .iter()
+                .any(|n| n.body.starts_with(DISPATCH_FAILED_NOTE_PREFIX)
+                    && n.body.contains("prime was never delivered")),
+            "expected DISPATCH FAILED note stating prime was never delivered, got: {:?}",
+            detail.notes
+        );
+
+        // Events prove the durable failure record (status + dispatch_failed + note)
+        // existed BEFORE the claim was released.
+        let events = store
+            .list_events(0, Some("task"), Some(&task.id), 50)
+            .await
+            .unwrap();
+        let status_ev = events
+            .iter()
+            .find(|e| e.kind == "task.status_changed" && e.payload["to"] == "needs_me")
+            .expect("task.status_changed -> needs_me event");
+        let fail_ev = events
+            .iter()
+            .find(|e| e.kind == EVENT_TASK_DISPATCH_FAILED)
+            .expect("task.dispatch_failed event");
+        let note_ev = events
+            .iter()
+            .find(|e| e.kind == "task.note_added")
+            .expect("task.note_added event");
+        let unclaim_ev = events
+            .iter()
+            .find(|e| e.kind == "task.unclaimed")
+            .expect("task.unclaimed event");
+
+        assert_eq!(fail_ev.payload["prime_delivered"], false);
+        assert_eq!(fail_ev.payload["stage"], "readiness");
+        assert_eq!(unclaim_ev.payload["fencing"], 1);
+        assert_eq!(unclaim_ev.payload["status"], "needs_me");
+        assert!(
+            status_ev.seq < unclaim_ev.seq
+                && fail_ev.seq < unclaim_ev.seq
+                && note_ev.seq < unclaim_ev.seq,
+            "failure record must be persisted strictly before claim release: status={} fail={} note={} unclaim={}",
+            status_ev.seq,
+            fail_ev.seq,
+            note_ev.seq,
+            unclaim_ev.seq
+        );
+
+        // Failure is visibly surfaced in quartermaster catchup (both structured and rendered).
+        let catchup = store.catchup().await.unwrap();
+        assert_eq!(catchup.status_counts.get("needs_me").copied(), Some(1));
+        assert!(catchup.needs_you.iter().any(|t| t.id == task.id));
+        assert!(catchup.recent_sibling_activity.iter().any(|a| {
+            a.task_id == task.id
+                && a.kind == EVENT_TASK_DISPATCH_FAILED
+                && a.summary.contains("prime was never delivered")
+        }));
+        let rendered = render_catchup(&catchup);
+        assert!(rendered.contains("Needs you (1):"));
+        assert!(rendered.contains(&task.id));
+        assert!(rendered.contains("dispatch failed: prime was never delivered"));
+
+        // Permanent agent_not_ready during prompt_agent also triggers loud failure.
+        {
+            let mut st = herdr.state.lock().unwrap();
+            st.readiness_never_ready = false;
+            st.fail_prompt_not_ready_forever = true;
+        }
+        let task_prompt_fail = writer
+            .create_task(&CreateTaskInput {
+                title: "Prompt never succeeds".to_string(),
+                repo: Some("demo".to_string()),
+                actor: "tj".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let prompt_err = execute_dispatch_with_policy(
+            &writer,
+            &cfg,
+            &tmp.join("worktrees"),
+            &herdr,
+            &worktrees,
+            &DispatchRequest {
+                task_id: task_prompt_fail.id.clone(),
+                agent_kind: None,
+                model: None,
+                mode: DispatchMode::Work,
+                focus: false,
+                actor: None,
+                ttl_seconds: None,
+                notes_limit: 20,
+            },
+            fast_policy,
+        )
+        .await
+        .expect_err("permanent prompt agent_not_ready must fail loudly");
+        assert!(prompt_err.to_string().contains("prime was never delivered"));
+
+        let pf_detail = store.task_detail(&task_prompt_fail.id, 10).await.unwrap();
+        assert_eq!(pf_detail.status, "needs_me");
+        assert!(pf_detail.claim.claimed_by.is_empty());
+        assert_eq!(pf_detail.claim.fencing, 1);
+        let pf_events = store
+            .list_events(0, Some("task"), Some(&task_prompt_fail.id), 50)
+            .await
+            .unwrap();
+        let pf_fail = pf_events
+            .iter()
+            .find(|e| e.kind == EVENT_TASK_DISPATCH_FAILED)
+            .expect("task.dispatch_failed on prompt failure");
+        let pf_unclaim = pf_events
+            .iter()
+            .find(|e| e.kind == "task.unclaimed")
+            .expect("task.unclaimed on prompt failure");
+        assert_eq!(pf_fail.payload["stage"], "prompt_delivery");
+        assert!(pf_fail.seq < pf_unclaim.seq);
+
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = admin
+            .execute("SELECT pg_advisory_unlock($1)", &[&DISPATCH_UNIT_LOCK_KEY])
+            .await;
+    }
+
+    #[test]
+    fn catchup_renderer_surfaces_dispatch_failure_loudly() {
+        let mut status_counts = BTreeMap::new();
+        status_counts.insert("needs_me".to_string(), 1);
+        let data = CatchupData {
+            status_counts,
+            total_non_closed: 1,
+            held_count: 0,
+            needs_you_count: 1,
+            needs_you: vec![NeedsYouTask {
+                id: "t-fail01".to_string(),
+                title: "Stuck worker pane".to_string(),
+                priority: 1,
+                claimed_by: String::new(),
+                parent_id: None,
+                repo: Some("demo".to_string()),
+                updated_at: "2026-12-22T22:00:00Z".to_string(),
+                decision_id: None,
+                decision_kind: None,
+                question: None,
+                opened_at: None,
+            }],
+            awaiting_attestation: vec![],
+            other_open_decisions_count: 0,
+            other_open_decisions: vec![],
+            active_review_loops: vec![],
+            active_dispatches: vec![],
+            overdue_handoffs: vec![],
+            recent_sibling_activity: vec![SiblingActivityItem {
+                seq: 42,
+                event_id: "evt-0123456789ab".to_string(),
+                kind: EVENT_TASK_DISPATCH_FAILED.to_string(),
+                task_id: "t-fail01".to_string(),
+                task_title: "Stuck worker pane".to_string(),
+                actor: "claude".to_string(),
+                summary: "dispatch failed: prime was never delivered (pane not interactive)"
+                    .to_string(),
+                created_at: "2026-12-22T22:00:00Z".to_string(),
+            }],
+            recently_closed: vec![],
+        };
+
+        let rendered = render_catchup(&data);
+        assert!(rendered.contains("needs_me"));
+        assert!(rendered.contains("Needs you (1):"));
+        assert!(rendered.contains("t-fail01"));
+        assert!(rendered.contains("dispatch failed: prime was never delivered"));
     }
 }
