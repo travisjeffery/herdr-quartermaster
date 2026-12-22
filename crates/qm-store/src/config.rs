@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ConfigError;
+use crate::ids::{
+    clean_posix_path, is_valid_herdr_name, normalize_task_id_prefix, MAX_TASK_ID_PREFIX_LEN,
+};
 
 pub const QM_CONFIG_ENV: &str = "QM_CONFIG";
 pub const QM_SCHEDULES_DIR_ENV: &str = "QM_SCHEDULES_DIR";
@@ -17,6 +20,8 @@ pub struct QmConfig {
     pub repo: Option<String>,
     #[serde(default)]
     pub repos: BTreeMap<String, String>,
+    #[serde(default)]
+    pub repo_prefixes: BTreeMap<String, String>,
     #[serde(default)]
     pub profiles: BTreeMap<String, ProfileEntry>,
     #[serde(default)]
@@ -115,6 +120,67 @@ impl QmConfig {
                 ProfileEntry::Text(_) => None,
             })
             .collect()
+    }
+
+    /// Returns the `[repos]` key whose cleaned path uniquely matches `repo`, or
+    /// `None` when none (or more than one) matches. Matches Go's `defaultRepoKey`.
+    pub fn default_repo_key(&self) -> Option<String> {
+        let primary = self.repo.as_deref()?;
+        if primary.is_empty() {
+            return None;
+        }
+        let want = clean_posix_path(primary);
+        let mut matched: Option<String> = None;
+        for (name, path) in &self.repos {
+            if clean_posix_path(path) == want {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some(name.clone());
+            }
+        }
+        matched
+    }
+
+    /// Returns the normalized `[repo_prefixes]` alias for `repo_key`, or `None`
+    /// when none is configured or valid. Matches Go's `Config.repoIDPrefix`.
+    pub fn repo_id_prefix(&self, repo_key: &str) -> Option<String> {
+        if repo_key.is_empty() || self.repo_prefixes.is_empty() {
+            return None;
+        }
+        let raw = self.repo_prefixes.get(repo_key)?;
+        let norm = normalize_task_id_prefix(raw);
+        if norm.is_empty() || norm.len() > MAX_TASK_ID_PREFIX_LEN || !is_valid_herdr_name(&norm) {
+            return None;
+        }
+        Some(norm)
+    }
+
+    /// Picks the ID prefix for task creation matching Go's `Config.resolveTaskIDPrefix`:
+    /// 1. explicit `--prefix` when non-empty
+    /// 2. `[repo_prefixes]` alias for explicit `repo_key` when set (returning `None`
+    ///    when unaliased so the store derives from `repo:<key>` and preserves same-repo
+    ///    dotted child IDs)
+    /// 3. when `repo_key` is empty, `[repo_prefixes]` alias for `default_repo_key`,
+    ///    else `default_repo_key`, else `None` (store falls back to `"t"`).
+    pub fn resolve_task_id_prefix(
+        &self,
+        explicit_prefix: Option<&str>,
+        repo_key: Option<&str>,
+    ) -> Option<String> {
+        if let Some(exp) = explicit_prefix {
+            if !exp.trim().is_empty() {
+                return Some(exp.to_string());
+            }
+        }
+        if let Some(rk) = repo_key.filter(|s| !s.is_empty()) {
+            return self.repo_id_prefix(rk);
+        }
+        let def_key = self.default_repo_key()?;
+        if let Some(alias) = self.repo_id_prefix(&def_key) {
+            return Some(alias);
+        }
+        Some(def_key)
     }
 }
 
@@ -282,5 +348,51 @@ rules = [{ label = "next", limit = 2 }]
     fn rejects_invalid_toml() {
         let err = QmConfig::parse_str("[repos\nfoo = ").expect_err("broken toml must fail");
         assert!(err.to_string().contains("cannot parse config"));
+    }
+
+    #[test]
+    fn resolve_task_id_prefix_matches_go_precedence() {
+        // Mined from config_test.go:TestRepoPrefixesValidationPrecedenceAndRoutingInvariance
+        // and task_cmd_test.go:TestTaskCmdCreateRepoPrefixAndDefaults
+        let cfg = QmConfig::parse_str(
+            r#"
+repo = "/tmp/api"
+
+[repos]
+api = "/tmp/api"
+herdr-quartermaster = "/tmp/herdr-quartermaster"
+docs-site = "/tmp/docs-site"
+
+[repo_prefixes]
+api = "api-svc"
+herdr-quartermaster = "qm"
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            cfg.resolve_task_id_prefix(Some("custom"), Some("herdr-quartermaster")),
+            Some("custom".to_string())
+        );
+        assert_eq!(
+            cfg.resolve_task_id_prefix(None, Some("herdr-quartermaster")),
+            Some("qm".to_string())
+        );
+        // Unaliased explicit repo leaves prefix None so WriteStore uses repo:<key>
+        assert_eq!(cfg.resolve_task_id_prefix(None, Some("docs-site")), None);
+        // Primary repo resolves through its [repo_prefixes] alias
+        assert_eq!(
+            cfg.resolve_task_id_prefix(None, None),
+            Some("api-svc".to_string())
+        );
+
+        // Ambiguous or unnamed primary repos return None
+        let no_repos = QmConfig::parse_str("repo = \"/src/main\"\n").unwrap();
+        assert_eq!(no_repos.default_repo_key(), None);
+        let ambiguous = QmConfig::parse_str(
+            "repo = \"/src/main\"\n[repos]\na = \"/src/main\"\nb = \"/src/main/\"\n",
+        )
+        .unwrap();
+        assert_eq!(ambiguous.default_repo_key(), None);
     }
 }

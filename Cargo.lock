@@ -623,6 +623,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-postgres",
  "toml",
 ]
 
@@ -670,9 +671,12 @@ name = "qm-store"
 version = "0.1.0"
 dependencies = [
  "deadpool-postgres",
+ "getrandom",
+ "hex",
  "qm-compat",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tokio-postgres",
  "toml",

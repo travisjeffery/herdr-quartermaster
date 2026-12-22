@@ -13,6 +13,9 @@ qm-store = { path = "../qm-store" }
 qm-core = { path = "../qm-core" }
 qm-compat = { path = "../qm-compat" }
 
+[dev-dependencies]
+tokio-postgres.workspace = true
+
 [[bin]]
 name = "quartermaster-rs"
 path = "src/main.rs"
