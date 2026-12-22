@@ -248,19 +248,18 @@ async fn setup_runner_db(
 }
 
 #[test]
-fn live_write_guard_refuses_running_schedule_against_live_db() {
+fn running_schedule_against_live_db_attempts_connection_without_guard() {
     let out = Command::new(bin_path())
         .args(["run", "daily-distill"])
         .env("QM_PG_SOCKET", "/nonexistent/qm-pg-socket")
         .env("QM_PG_DB", DEFAULT_PG_DB)
-        .env_remove("QM_ALLOW_LIVE_WRITES")
         .output()
         .expect("spawn qm-schedule-runner");
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("QM_ALLOW_LIVE_WRITES=1") && stderr.contains("quartermaster"),
-        "expected live-write guard error, got: {stderr}"
+        stderr.contains("cannot connect to postgres"),
+        "expected a connection attempt (guard retired), got: {stderr}"
     );
 }
 

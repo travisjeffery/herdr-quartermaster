@@ -22,33 +22,10 @@ use crate::import;
 use crate::migrate::{read_schema_status_from_client, run_migrations, validate_schema_status};
 use crate::store::{
     fetch_events, fetch_hold, fetch_holds, fetch_leases, fetch_notes, fetch_show_lease,
-    fetch_task_detail, scan_lease, ConnectConfig, DEFAULT_PG_DB,
+    fetch_task_detail, scan_lease, ConnectConfig,
 };
 
-/// Environment variable overriding the strangler-period refusal to write
-/// against the default live database (`quartermaster`).
-pub const QM_ALLOW_LIVE_WRITES_ENV: &str = "QM_ALLOW_LIVE_WRITES";
-
 const LEASE_ACQUIRE_IDEM_FAMILY: &str = "lease_acquire";
-
-/// Enforces the strangler-period live-write guard: refuses writes against the
-/// live `quartermaster` database unless `QM_ALLOW_LIVE_WRITES=1` is set.
-///
-/// Strangler-period guard: comes out at cutover (phase 6).
-pub fn check_live_write_guard(config: &ConnectConfig) -> Result<(), StoreError> {
-    if config.dbname == DEFAULT_PG_DB {
-        let allowed = std::env::var(QM_ALLOW_LIVE_WRITES_ENV)
-            .map(|v| v.trim() == "1")
-            .unwrap_or(false);
-        if !allowed {
-            return Err(StoreError::LiveWritesRefused {
-                host: config.host.clone(),
-                dbname: config.dbname.clone(),
-            });
-        }
-    }
-    Ok(())
-}
 
 /// Computes the versioned canonical SHA-256 request digest for an idempotent
 /// `lease.acquire` call using [`VersionedEnvelope::v1`].
@@ -70,7 +47,7 @@ pub fn lease_acquire_request_digest(
 /// Write-capable pooled Postgres store handle over the Rust-owned `qm` schema.
 ///
 /// Separate from read-only [`crate::Store`]: opening a `WriteStore` requires
-/// passing the live-write guard and verifying `qm.schema_migrations` (unless
+/// verifying `qm.schema_migrations` (unless
 /// opened with [`Self::connect_unchecked`] for initial migration).
 #[derive(Clone)]
 pub struct WriteStore {
@@ -79,7 +56,7 @@ pub struct WriteStore {
 }
 
 impl WriteStore {
-    /// Connects for writes, enforcing the live-write guard and verifying that
+    /// Connects for writes, verifying that
     /// `qm.schema_migrations` matches [`qm_core::CURRENT_SCHEMA_VERSION`].
     pub async fn connect(config: ConnectConfig) -> Result<Self, StoreError> {
         let writer = Self::connect_unchecked(config).await?;
@@ -92,11 +69,8 @@ impl WriteStore {
         Self::connect(ConnectConfig::from_env()).await
     }
 
-    /// Connects for writes after enforcing the live-write guard, without
-    /// requiring `qm.schema_migrations` to exist yet (for `init` / `migrate`).
+    /// Connects for writes without requiring `qm.schema_migrations` to exist yet (for `init` / `migrate`).
     pub async fn connect_unchecked(config: ConnectConfig) -> Result<Self, StoreError> {
-        check_live_write_guard(&config)?;
-
         let mut pg_cfg = PgConfig::new();
         pg_cfg.host(&config.host);
         pg_cfg.dbname(&config.dbname);

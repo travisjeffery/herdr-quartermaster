@@ -62,8 +62,8 @@ chain:
   - Reads `[schedules.<name>]` from `config.toml` (falling back to
     `$QM_SCHEDULES_DIR/<name>.md`) and splits `## Acceptance` into
     `acceptance_criteria`.
-  - Enforces the live-write guard (`QM_ALLOW_LIVE_WRITES`) on non-dry-run runs;
-    `--dry-run` is strictly read-only on `Store`.
+  - Writes on non-dry-run runs (the `QM_ALLOW_LIVE_WRITES` guard was retired
+    after cutover); `--dry-run` is strictly read-only on `Store`.
   - Atomically enforces active-task deduplication (`schedule:<name>`) under a
     per-schedule Postgres advisory lock (`skipped_active` when any non-closed
     task carries `schedule:<name>`).

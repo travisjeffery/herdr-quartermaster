@@ -160,7 +160,7 @@ fn invalid_closed_and_paused_statuses_rejected_without_connecting() {
 }
 
 #[test]
-fn write_commands_refuse_live_db_without_override() {
+fn write_commands_attempt_live_db_without_guard_refusal() {
     for args in [
         &["init"][..],
         &["import", "--from-db", "quartermaster_phase0"][..],
@@ -240,18 +240,17 @@ fn write_commands_refuse_live_db_without_override() {
             .args(args)
             .env("QM_PG_SOCKET", "/nonexistent/qm-pg-socket")
             .env("QM_PG_DB", DEFAULT_PG_DB)
-            .env_remove("QM_ALLOW_LIVE_WRITES")
             .output()
             .expect("spawn quartermaster-rs");
 
         assert!(
             !out.status.success(),
-            "expected live-write refusal for {args:?}, got success"
+            "expected failure against an unreachable socket for {args:?}, got success"
         );
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            stderr.contains("QM_ALLOW_LIVE_WRITES=1") && stderr.contains("quartermaster"),
-            "expected live-write guard error for {args:?}, got stderr: {stderr}"
+            !stderr.contains("QM_ALLOW_LIVE_WRITES"),
+            "live-write guard must be retired, got stderr for {args:?}: {stderr}"
         );
     }
 }
@@ -338,7 +337,6 @@ port = 5432
             .env("QM_PG_USER", &user)
             .env("QM_CONFIG", &cfg_path)
             .env("QM_SCHEDULES_DIR", &sched_dir)
-            .env_remove("QM_ALLOW_LIVE_WRITES")
             .env_remove("QUARTERMASTER_TASK")
             .output()
             .expect("spawn quartermaster-rs")
@@ -819,7 +817,6 @@ port = 5432
             .env("QM_PG_USER", &user)
             .env("QM_CONFIG", &cfg_path)
             .env("QUARTERMASTER_TASK", &att_id)
-            .env_remove("QM_ALLOW_LIVE_WRITES")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -858,7 +855,6 @@ port = 5432
             .env("QM_PG_USER", &user)
             .env("QM_CONFIG", &cfg_path)
             .env_remove("QUARTERMASTER_TASK")
-            .env_remove("QM_ALLOW_LIVE_WRITES")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1221,8 +1217,7 @@ args = ["--model", "codex-default"]
             .env("QM_CONFIG", &cfg_path)
             .env("QM_WORKTREES_DIR", &wt_root)
             .env("HERDR_SOCKET_PATH", &sock_path)
-            .env_remove("HERDR_SESSION")
-            .env_remove("QM_ALLOW_LIVE_WRITES");
+            .env_remove("HERDR_SESSION");
         if let Some(wt) = worker_task {
             cmd.env("QUARTERMASTER_TASK", wt);
         } else {
