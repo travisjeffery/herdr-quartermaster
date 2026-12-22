@@ -479,8 +479,8 @@ store, which the import never modified.
 | 0 | Store/digest test harness: clone harness, digest fixtures, store-behaviour fixtures | **Done** (PRs #536/#537). The digest fixtures' role changes under the clean slate: from a runtime gate to the archival proof that legacy approvals *can* be re-verified against the retained legacy store |
 | 1 | Read path | **Done, then superseded.** Phase 1a `qm-compat` merged (archived under the clean slate); phase 1b's legacy-schema read path merged (PR #538) and was then rewritten onto the v1 schema by the clean-slate work — the doctor/tasks/task/catchup/schedules surface now reads `qm.*`, verified over imported data |
 | 2 | Task lifecycle writes | **Done on v1** (PR #539 + the clean-slate PR): create/note/status/claim/unclaim/labels/deps/unified holds/fenced leases, writer/reader split, live-write guard, close refused. The v1 schema, migration runner, and importer land in the same PR |
-| 2.5 | Importer completeness: the memory item is closed — TJ decided drop 2026-12-22, so no `qm.memories` table and no lesson import (the pool stays in the legacy archive; plain-text export at `docs/legacy-lessons-export.md`). What remains: a recorded decision on the archive-only sets (delegations, execution plans, verify_marks, journal, milestones, worker messages): either read-only archive tables in v1, or explicitly legacy-archive-only with the retention rule stated at cutover | 0–1 |
-| 3 | Close + verification, v1-native: the verifier chain writes real `qm.close_verdicts` rows (kinds verified/attested/operator), weak-criteria handling, attestation as a first-class verdict kind. No `accept*` port and no RLS guard to reproduce — the structural CHECK is already in the schema. Still the phase needing the strongest reviewer; nothing else scheduled against it | 5–8 |
+| 2.5 | Importer completeness | **Closed 2026-12-22.** The memory item closed as drop (TJ, 2026-12-22; PR #541) — no `qm.memories` table, no lesson import; the pool stays in the legacy archive with a plain-text export at `docs/legacy-lessons-export.md`. The archive-only sets (delegations, execution plans, verify_marks, journal, milestones, worker messages) are decided **legacy-archive-only**: no v1 archive tables; they live only in the retained legacy database, under the retention rule stated at cutover (phase 6) — the legacy database is the archive of record and deleting it is a separate decision, never part of cutover. No importer work remains in this phase |
+| 3 | Close + verification, v1-native: the verifier chain writes real `qm.close_verdicts` rows (kinds verified/attested/operator), weak-criteria handling, attestation as a first-class verdict kind. No `accept*` port and no RLS guard to reproduce — the structural CHECK is already in the schema. Still the phase needing the strongest reviewer; nothing else scheduled against it. **Assigned 2026-12-22 (TJ): Neon implements, Muse reviews to the standard of the earlier phases** | 5–8 |
 | 4 | Dispatch into Herdr + worktrees + session priming (the `task prime` successor, designed fresh, reading v1) + focus; migrate the Claude/Codex hook call sites | 5–8 |
 | 5 | Review loop logic (tables and importer already done); schedules fully on the Rust runner + systemd timers; sibling messaging lite (migration 0002: messages table + verbs + prime delivery + Herdr doorbell); migrate the schedule scripts' call sites | 4–6, +2–3 sibling lite |
 | 6 | Cutover: run the importer against the live store, verify counts/hashes against the live baseline, migrate remaining call sites (QM skills, briefs, Muse's SSH/CLI route); legacy database retained as archive of record; Go binary stays installed as fallback for one full schedule cycle + one review cycle | 2–3 |
@@ -582,6 +582,14 @@ hard-requirement it replaces it with is faithful import +
 legacy retention (see Data). Phases 1–2 were re-based onto v1
 by that work; the phase table above is the revised sequence.
 
+**Decided 2026-12-22: phase 2.5 closed — archive-only sets are
+legacy-archive-only.** Delegations, execution plans, verify_marks,
+journal entries, milestones, and worker messages get no v1 tables;
+they remain only in the legacy database, retained as the archive
+of record under the phase-6 retention rule. This was the plan's
+standing position after the clean slate; phase 2.5 records it as
+the decision rather than building archive tables nothing reads.
+
 **Decided 2026-12-22 (TJ): memory retrieval — drop.** No
 `qm.memories` table and no lesson import; phase 2.5's memory
 item is closed. Retrieval that has to be told to the harness
@@ -597,11 +605,6 @@ all 1,664 lessons is at `docs/legacy-lessons-export.md`.
    listed as questions, not drops, only because they had real uses;
    everything else in (c) is a drop by the logic of the switch
    itself.
-2. **Archive-only sets**: delegations, execution plans,
-   verify_marks, journal, milestones, worker messages — v1
-   archive tables, or legacy-archive-only? Phase 2.5 records the
-   call; the default until then is legacy-archive-only, which is
-   safe exactly as long as the legacy database is retained.
 
 ## Left over from the abandoned timer pass (TJ's call)
 
