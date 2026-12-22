@@ -59,9 +59,22 @@ before code is written. No implementation has been dispatched.
 - Live contents: **2,918 tasks, 60,376 notes, 26,068 journal entries,
   10,162 events, 486 delegations, 32 execution plans.**
 - **A Rust implementation can and must run against this store
-  unchanged.** No migration, no export/import. The migrations stay the
-  schema's source of truth; a Rust binary checks `schema_migrations`
-  like the Go one does and refuses what it doesn't understand.
+  unchanged.** No migration, no export/import. A Rust binary checks
+  `schema_migrations` like the Go one does and refuses what it
+  doesn't understand.
+- **Decided by TJ 2026-12-21: the Go migrations do NOT stay the
+  schema's source of truth.** The Go chain ends where it ends (16
+  migrations); from cutover the Rust implementation owns the schema
+  and authors any new migrations in the Rust world. This does not
+  move the existing store: at cutover Rust reads the schema exactly
+  as the Go chain left it, and TJ's history is not migrated anywhere.
+  The risk lands on the digest work: `qm-compat`'s mapping was
+  reverse-engineered from the Go-era shapes, so any Rust-era
+  migration that changes a column or JSON shape the compat view maps
+  can silently invalidate digests bound to live plans/approvals.
+  Rule that follows: Rust-era migrations must be additive with
+  respect to the compat view, or the digest differential tests are
+  re-run and extended before the migration ships.
 - The sharp edge is not SQL, it's canonicalisation:
   `internal/compatjson` (`OldViewOf`) rewrites current JSON into the
   old "bead"-era shape — key names `bead_id` etc. — because **content
@@ -85,6 +98,18 @@ before code is written. No implementation has been dispatched.
   the QM skills, and Muse's own SSH/CLI route in all shell out to
   the CLI by name. **The binary name and the core command shapes are
   load-bearing for things outside this repo.**
+- **Decided by TJ 2026-12-21: command compatibility is NOT a hard
+  requirement.** What replaces it: keep what has dependents, redesign
+  the rest deliberately, list every break. The keep-list - the
+  surfaces with live dependents outside this repo - is: the binary
+  name `quartermaster`; `task prime` (the Claude and Codex hooks
+  above call it verbatim); the task lifecycle verbs Muse's SSH/CLI
+  route and the QM skills/briefs shell out to (`task
+  create/show/list/note/status/claim/close`, `memory get/search`,
+  `catchup`); and the schedule runner's invocation shape. Everything
+  else - the coordinator-era command surface especially - may be
+  redesigned or dropped in the open, with each break named in the
+  phase that makes it.
 - systemd: 24 unit files tracked (ticker, executor, desk-daemon, tap,
   postgres, digest + backup timers), plus launchd equivalents.
 - Herdr integration: pane dispatch over Herdr's socket
@@ -105,21 +130,43 @@ already Rust — see "Left over from the timer pass"), catchup/digest/
 report reads, config reading, roles/profiles, circuit breakers,
 quota *readings* (read-only; routing is dropped — see (c)),
 sibling messaging in its store-and-forward form (see "Sibling
-messaging under Herdr" below).
+messaging under Herdr" below), and the board TUI (~8,200 lines;
+**decided by TJ 2026-12-21: keep** - it is his glanceable view of
+the store, and in a Herdr world it is a read-mostly terminal UI over
+core reads, not a driver layer).
 
 ### (b) Genuine questions — TJ decides per item
 
 - **Executor / Layer 2.** Only exists to serve the coordinator.
   Recommend: drop with the coordinator.
-- **Board TUI (~8,200).** Herdr itself is the pane UI now.
-  Recommend: drop.
-- **MCP server (~4,900).** Workers reach QM through MCP tools
-  (claim, tell, question, handoff) as well as the CLI. If workers
-  keep any QM-mediated coordination, MCP is the surface they use.
-  Recommend: keep a thin MCP over the core CLI semantics, or drop
-  and let workers shell out like everyone else — TJ's call.
-- **Memory retrieval (~1,400 + proposals flow).** Cheap to port,
-  value unproven (23% fetch rate). TJ's call.
+- **MCP server (~4,900).** A stdio-only, role-scoped MCP adapter
+  (`quartermaster mcp serve --profile <role>`) exposing ~20 `qm_*`
+  tools - the sibling verbs (tell, ask, question, handoff, claims,
+  interface), leases, and read-only query/events - with identity
+  pinned by the launcher environment instead of the caller's say-so.
+  Checked 2026-12-21: it is registered in **no** live harness config
+  (Claude, Codex and pi configs register other MCP servers, not this
+  one), nothing in the Go code launches it, and its own doc calls it
+  opt-in. Every tool duplicates a CLI verb. Recommend: **drop**;
+  revive a thin version only if pane workers chafe at shelling out.
+  TJ to confirm.
+- **Memory retrieval (~1,400 + proposals flow).** QM's own lesson
+  store: 1,664 key-to-lesson rows in `qm_core.memories`, written by
+  workers (`memory set`), by operators, and proposed by the
+  daily-distill post-mortem (proposals need operator acceptance).
+  `task prime` ranks lessons against the task's title, repo and
+  labels and offers up to 5 keys (top bodies inlined when the match
+  is strong); workers fetch the rest with `memory get`. Measured
+  2026-12-07 to 21: prime surfaced lessons on 29/29 tasks, and
+  workers fetched 23 of 106 key-only offers (~22%). This is a
+  different store from the harnesses' own memory (Claude Code
+  memory, AGENTS.md, Muse's memory files): those are
+  per-person/per-repo prose; this is a shared, task-indexed lesson
+  pool across all workers and repos. Recommend: **defer, don't port,
+  don't lose** - the data exports as-is (`memory list --json` dumps
+  every row, and the table can ride along in the store untouched);
+  the ranking code is small and can be ported later if Herdr-era
+  workers actually miss it. TJ to confirm.
 - **Autoresearch / council / rollout chains.** Niche, tied to
   specific past workflows. Recommend: drop; revive individually if
   missed.
@@ -241,20 +288,26 @@ alias), command-compatible for group (a):
   database (or a prepared offline cache) at build time, which fights
   this repo's build-from-anywhere release flow; runtime-checked
   queries with the existing golden tests carrying the safety is the
-  honest trade. Owns the migration *check* (never writes migrations
-  until cutover) and the compatjson port — as its own crate,
-  `qm-compat`, so the digest behaviour is isolated and fuzzable
-  against the Go implementation.
+  honest trade. Owns the migration *check* during the strangler
+  period; from cutover it owns migrations outright (TJ's decision -
+  the Go chain is frozen, new schema work is authored here, additive
+  with respect to the compat view per the data section above). Also
+  owns the compatjson port - as its own crate, `qm-compat`, so the
+  digest behaviour is isolated and fuzzable against the Go
+  implementation.
 - `qm-core` — domain types and rules: task lifecycle, leases,
   breakers, review loop state machine, schedule evaluation (the
   existing cron/state code in `schedule.go` is self-contained and
   ports cleanly), verification chain.
 - `qm-herdr` — Herdr socket protocol client (port of
   `internal/protocol` + `herdr.go`), worktree management.
-- `qm-cli` — clap-based CLI. Command compatibility is enforced by
-  golden tests (below), not by clap's shape: same subcommands, same
-  flags, same plain-words output, same JSON field names — including
-  the compat `bead_id` JSON fields where they still appear.
+- `qm-cli` - clap-based CLI. Command compatibility is **not** a hard
+  requirement (TJ's decision): golden tests pin only the keep-list
+  surfaces named in the Surface section (binary name, `task prime`,
+  the lifecycle verbs with dependents, JSON field names those
+  consumers parse - including the compat `bead_id` fields where they
+  still appear). The rest of the surface is redesigned deliberately,
+  and each phase lists the breaks it introduces.
 - `qm-schedule-runner` — already exists (see below); becomes the
   workspace's first crate and the schedules' only driver.
 - Async runtime: **tokio**, because the store and the Herdr socket
@@ -283,26 +336,33 @@ step can be reversed by flipping the shim back to Go.
 | 5 | Review loop; schedules fully on the Rust runner + Go `schedule` semantics ported or shimmed | 4–6 |
 | 6 | Cutover: shim flips core commands to Rust by default; Go binary stays installed as fallback for one full schedule cycle + one review cycle | 2–3 |
 
-Core total: **~32–50 agent-days**, plus ~2–3 for sibling messaging
-lite in phase 5 — **~34–53 all-in for everything now in scope.**
+Core total: **~32-50 agent-days**, plus ~2-3 for sibling messaging
+lite in phase 5, plus **~5 (sized at 4-6) for the board TUI**, which
+TJ decided to keep on 2026-12-21 - a read-mostly terminal UI over
+the phase-1 read path, landing after cutover - **~39-59 all-in for
+everything now in scope.**
 The 2026-12-21 decisions removed ~75,000 lines of group (b)
 (pi-rpc ~20,300, desk web UI + tap ~49,000, ticker ~2,500, quota
 routing) from the question entirely: they are (c), not backlog.
-What remains in (b) — board TUI, MCP, memory retrieval,
-autoresearch/council/rollout — is ~15,000 lines and explicitly
+What remains in (b) - MCP and memory retrieval (both with
+recommendations recorded above, awaiting TJ's confirmation) and
+autoresearch/council/rollout - is ~7,000 lines and explicitly
 not in the total. Full parity with the Go system would still be
 100+ agent-days and is not recommended — parity is how the
 rewrite inherits the overhead it exists to remove.
 
 ## Test strategy
 
-Compatibility is the whole risk, so the tests are the product of
+Compatibility - digest compatibility above all, and the keep-list
+surfaces - is the whole risk, so the tests are the product of
 phase 0, not an afterthought:
 
-- **Golden behaviour tests**: for each core command, a fixture store
-  state + argv → recorded Go stdout/stderr/exit code/store diff.
-  Rust must match byte-for-byte on plain output and field-for-field
-  on JSON (field order pinned where digests depend on it).
+- **Golden behaviour tests**: for each keep-list command, a fixture
+  store state + argv -> recorded Go stdout/stderr/exit code/store
+  diff. Rust must match byte-for-byte on plain output and
+  field-for-field on JSON (field order pinned where digests depend
+  on it). Non-keep-list commands get behaviour tests for their
+  redesigned shapes, not golden matches.
 - **Digest differential tests**: every live execution plan and
   approval in the real store gets its digest recomputed by
   `qm-compat`; a single mismatch blocks phase 2.
@@ -330,26 +390,26 @@ wrote it.
 
 ## Decisions TJ makes before phase 0 starts
 
-**Decided 2026-12-21:** pi-rpc — drop. Ticker — drop (timers + a
-possible reap pass instead). Desk web UI + tap — drop. Quota
-routing — drop (readings stay). Sibling messaging — keep, in the
-store-and-forward form above.
+**Decided 2026-12-21:** pi-rpc - drop. Ticker - drop (timers + a
+possible reap pass instead). Desk web UI + tap - drop. Quota
+routing - drop (readings stay). Sibling messaging - keep, in the
+store-and-forward form above. **Command compatibility - NOT a hard
+requirement** (keep what has dependents, redesign the rest, list
+every break; see Surface). **Migrations - the Go chain does NOT
+stay the schema's source of truth** (Rust owns the schema from
+cutover; the existing store is read as-is; see Data). **Board TUI -
+keep** (in scope, sized ~5 agent-days; see the estimate).
 
-**Still open — TJ has not answered these yet:**
+**Still open - TJ has not answered these yet:**
 
-1. **Command compatibility: hard requirement or preference?**
-   This plan assumes hard for group (a) — hooks, skills, briefs and
-   Muse's route in all depend on it. If it's only a preference,
-   phases get cheaper and the CLI gets cleaner; say which.
-2. **Migrations**: confirm the Go migrations remain the schema's
-   source of truth and Rust never migrates during the strangler
-   period (recommended).
-3. **Where the line is on (c)**: autoresearch/council/rollout are
+1. **Where the line is on (c)**: autoresearch/council/rollout are
    listed as questions, not drops, only because they had real uses;
    everything else in (c) is a drop by the logic of the switch
    itself.
-4. **The remaining (b) items**: MCP (thin / drop), board TUI
-   (recommend drop), memory retrieval.
+2. **The remaining (b) items**: MCP (recommend drop) and memory
+   retrieval (recommend defer; export the data, port later only if
+   missed) - recommendations recorded in group (b) above, awaiting
+   TJ's confirmation.
 
 ## Left over from the abandoned timer pass (TJ's call)
 
