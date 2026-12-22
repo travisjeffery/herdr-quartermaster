@@ -217,3 +217,48 @@ pub struct StartedAgent {
     #[serde(default)]
     pub argv: Vec<String>,
 }
+
+/// Observed readiness state of a Herdr agent pane before prompt delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentReadiness {
+    /// The agent was observed in Herdr and is interactive and ready for input.
+    Ready,
+    /// The agent is present or starting up, but is not yet ready for input.
+    NotReady { reason: String },
+    /// No agent matching the requested target was found yet.
+    NotFound,
+    /// The backend does not expose explicit readiness probing (e.g. legacy
+    /// test stubs); callers proceed once `start_agent` succeeds.
+    Unsupported,
+}
+
+/// Evaluates Herdr `agent.get` readiness fields into [`AgentReadiness`].
+pub fn evaluate_agent_readiness(
+    agent_status: &str,
+    interactive_ready: Option<bool>,
+    launch_pending: Option<bool>,
+) -> AgentReadiness {
+    if launch_pending == Some(true) {
+        return AgentReadiness::NotReady {
+            reason: "agent launch is still pending".to_string(),
+        };
+    }
+    if interactive_ready == Some(false) {
+        return AgentReadiness::NotReady {
+            reason: "pane interactive_ready is false".to_string(),
+        };
+    }
+    let status = agent_status.trim().to_ascii_lowercase();
+    match status.as_str() {
+        "blocked" => AgentReadiness::NotReady {
+            reason: "agent status is blocked".to_string(),
+        },
+        "stopped" | "failed" | "exited" | "dead" => AgentReadiness::NotReady {
+            reason: format!("agent status is {status}"),
+        },
+        "unknown" if interactive_ready != Some(true) => AgentReadiness::NotReady {
+            reason: "agent status is unknown and interactive_ready is not true".to_string(),
+        },
+        _ => AgentReadiness::Ready,
+    }
+}

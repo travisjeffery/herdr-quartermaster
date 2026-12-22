@@ -10,8 +10,9 @@ use tokio::time::timeout;
 
 use crate::error::HerdrError;
 use crate::protocol::{
-    resolve_socket_path, AgentInfo, OpenedTab, OpenedWorkspace, PaneInfo, RpcRequest, RpcResponse,
-    StartedAgent, TabInfo, WorkspaceInfo, WorktreeInfo, RPC_CLIENT_ID,
+    evaluate_agent_readiness, resolve_socket_path, AgentInfo, AgentReadiness, OpenedTab,
+    OpenedWorkspace, PaneInfo, RpcRequest, RpcResponse, StartedAgent, TabInfo, WorkspaceInfo,
+    WorktreeInfo, RPC_CLIENT_ID,
 };
 
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -168,6 +169,56 @@ impl HerdrSocketClient {
         }
         let out: Out = decode_result("agent.get", res)?;
         Ok(out.agent)
+    }
+
+    /// Queries Herdr `agent.get` for readiness signals (`interactive_ready`,
+    /// `launch_pending`, `agent_status`) without breaking minimal socket stubs
+    /// that omit `agent.get`.
+    pub async fn agent_readiness(&self, target: &str) -> Result<AgentReadiness, HerdrError> {
+        let res = match self
+            .call(
+                "agent.get",
+                json!({ "target": target }),
+                self.default_timeout,
+            )
+            .await
+        {
+            Ok(val) => val,
+            Err(HerdrError::Rpc { code, message, .. }) => {
+                return match code.as_str() {
+                    "agent_not_found" | "pane_not_found" => Ok(AgentReadiness::NotFound),
+                    "agent_not_ready" => Ok(AgentReadiness::NotReady { reason: message }),
+                    "unknown_method" | "method_not_found" => Ok(AgentReadiness::Unsupported),
+                    _ => Err(HerdrError::Rpc {
+                        method: "agent.get".to_string(),
+                        code,
+                        message,
+                    }),
+                };
+            }
+            Err(err) => return Err(err),
+        };
+
+        let Some(agent_val) = res.get("agent").filter(|v| !v.is_null()) else {
+            return Ok(AgentReadiness::Unsupported);
+        };
+
+        #[derive(serde::Deserialize)]
+        struct RawReadiness {
+            #[serde(default)]
+            agent_status: String,
+            #[serde(default)]
+            interactive_ready: Option<bool>,
+            #[serde(default)]
+            launch_pending: Option<bool>,
+        }
+
+        let raw: RawReadiness = decode_result("agent.get", agent_val.clone())?;
+        Ok(evaluate_agent_readiness(
+            &raw.agent_status,
+            raw.interactive_ready,
+            raw.launch_pending,
+        ))
     }
 
     pub async fn agent_start(

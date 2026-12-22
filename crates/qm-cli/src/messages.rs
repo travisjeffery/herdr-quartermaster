@@ -143,7 +143,7 @@ async fn ring_agent_with_pointer(
         };
     }
 
-    match herdr.prompt_agent(&running.name, &pointer).await {
+    match herdr.prompt_agent_once(&running.name, &pointer).await {
         Ok(()) => DoorbellOutcome {
             attempted: true,
             rung: true,

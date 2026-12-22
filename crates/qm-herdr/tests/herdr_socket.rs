@@ -2,12 +2,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use qm_herdr::{
-    list_git_worktrees, prepare_task_worktree, HerdrBackend, HerdrError, HerdrSocketClient,
-    OpenPaneRequest, SocketHerdrBackend, StartAgentRequest,
+    evaluate_agent_readiness, list_git_worktrees, prepare_task_worktree, start_and_deliver_prompt,
+    AgentReadiness, HerdrBackend, HerdrError, HerdrSocketClient, LaunchFailureStage,
+    OpenPaneRequest, ReadinessPolicy, SocketHerdrBackend, StartAgentRequest,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -553,4 +555,310 @@ fn prepare_task_worktree_creates_and_reuses_without_duplicating() {
     );
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn evaluate_agent_readiness_handles_interactive_ready_launch_pending_and_statuses() {
+    assert!(matches!(
+        evaluate_agent_readiness("unknown", Some(false), Some(true)),
+        AgentReadiness::NotReady { .. }
+    ));
+    assert!(matches!(
+        evaluate_agent_readiness("idle", Some(false), None),
+        AgentReadiness::NotReady { .. }
+    ));
+    assert!(matches!(
+        evaluate_agent_readiness("blocked", Some(true), None),
+        AgentReadiness::NotReady { .. }
+    ));
+    assert!(matches!(
+        evaluate_agent_readiness("stopped", Some(true), None),
+        AgentReadiness::NotReady { .. }
+    ));
+    assert!(matches!(
+        evaluate_agent_readiness("unknown", None, None),
+        AgentReadiness::NotReady { .. }
+    ));
+    assert_eq!(
+        evaluate_agent_readiness("idle", Some(true), Some(false)),
+        AgentReadiness::Ready
+    );
+    assert_eq!(
+        evaluate_agent_readiness("idle", None, None),
+        AgentReadiness::Ready
+    );
+    assert_eq!(
+        evaluate_agent_readiness("unknown", Some(true), None),
+        AgentReadiness::Ready
+    );
+}
+
+#[tokio::test]
+async fn socket_backend_waits_for_interactive_ready_and_retries_transient_agent_not_ready() {
+    let start_calls = Arc::new(AtomicUsize::new(0));
+    let get_calls = Arc::new(AtomicUsize::new(0));
+    let prompt_calls = Arc::new(AtomicUsize::new(0));
+
+    let sc = Arc::clone(&start_calls);
+    let gc = Arc::clone(&get_calls);
+    let pc = Arc::clone(&prompt_calls);
+
+    let srv = FakeHerdrServer::start(
+        "ready-retry",
+        Arc::new(move |method, _params| match method {
+            "agent.start" => {
+                let n = sc.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Err(("agent_not_ready", "shell not at prompt yet"))
+                } else {
+                    Ok(json!({
+                        "type": "agent_started",
+                        "agent": {
+                            "name": "t-retry1",
+                            "agent": "claude",
+                            "agent_status": "unknown",
+                            "pane_id": "w1:p1",
+                            "tab_id": "w1:t1",
+                            "workspace_id": "w1",
+                            "interactive_ready": false,
+                            "launch_pending": true
+                        },
+                        "argv": ["claude"]
+                    }))
+                }
+            }
+            "agent.get" => {
+                if sc.load(Ordering::SeqCst) < 2 {
+                    return Err(("agent_not_found", "not started yet"));
+                }
+                let n = gc.fetch_add(1, Ordering::SeqCst);
+                let ready = n >= 2;
+                Ok(json!({
+                    "type": "agent_info",
+                    "agent": {
+                        "name": "t-retry1",
+                        "agent": "claude",
+                        "agent_status": if ready { "idle" } else { "unknown" },
+                        "pane_id": "w1:p1",
+                        "tab_id": "w1:t1",
+                        "workspace_id": "w1",
+                        "interactive_ready": ready,
+                        "launch_pending": !ready
+                    }
+                }))
+            }
+            "agent.prompt" => {
+                let n = pc.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Err(("agent_not_ready", "pane initializing"))
+                } else {
+                    Ok(json!({
+                        "type": "agent_prompted",
+                        "agent": {
+                            "name": "t-retry1",
+                            "agent": "claude",
+                            "agent_status": "working",
+                            "pane_id": "w1:p1",
+                            "tab_id": "w1:t1",
+                            "workspace_id": "w1",
+                            "interactive_ready": true
+                        }
+                    }))
+                }
+            }
+            _ => Ok(json!({})),
+        }),
+    )
+    .await;
+
+    let policy = ReadinessPolicy {
+        initial_backoff: Duration::from_millis(10),
+        max_backoff: Duration::from_millis(25),
+        timeout: Duration::from_secs(2),
+    };
+    let backend = SocketHerdrBackend::new(HerdrSocketClient::new(&srv.socket_path))
+        .with_readiness_policy(policy);
+
+    // Exercise the exact two-step sequence used by `qm-schedule-runner`
+    // (`start_agent` then `prompt_agent`) without modifying schedule-runner.
+    let started = backend
+        .start_agent(&StartAgentRequest {
+            agent_name: "t-retry1".to_string(),
+            kind: "claude".to_string(),
+            pane_id: "w1:p1".to_string(),
+            args: vec![],
+            timeout_ms: 15_000,
+        })
+        .await
+        .expect("start_agent should succeed after transient agent_not_ready + readiness wait");
+    assert_eq!(started.agent.pane_id, "w1:p1");
+
+    backend
+        .prompt_agent("t-retry1", "deliver prime")
+        .await
+        .expect("prompt_agent should succeed after transient agent_not_ready");
+
+    assert_eq!(start_calls.load(Ordering::SeqCst), 2);
+    assert!(get_calls.load(Ordering::SeqCst) >= 3);
+    assert_eq!(prompt_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn start_and_deliver_prompt_recovers_when_agent_start_leaves_agent_booting_in_pane() {
+    let start_calls = Arc::new(AtomicUsize::new(0));
+    let get_calls = Arc::new(AtomicUsize::new(0));
+    let prompt_calls = Arc::new(AtomicUsize::new(0));
+
+    let sc = Arc::clone(&start_calls);
+    let gc = Arc::clone(&get_calls);
+    let pc = Arc::clone(&prompt_calls);
+
+    let srv = FakeHerdrServer::start(
+        "booting-in-pane",
+        Arc::new(move |method, _params| match method {
+            "agent.start" => {
+                sc.fetch_add(1, Ordering::SeqCst);
+                // Herdr launched the agent into the pane, registered its name,
+                // and returned agent_not_ready while startup completes.
+                Err(("agent_not_ready", "agent still starting in pane"))
+            }
+            "agent.get" => {
+                let n = gc.fetch_add(1, Ordering::SeqCst);
+                let ready = n >= 2;
+                Ok(json!({
+                    "type": "agent_info",
+                    "agent": {
+                        "name": "t-boot1",
+                        "agent": "claude",
+                        "agent_status": if ready { "idle" } else { "unknown" },
+                        "pane_id": "w2:p1",
+                        "tab_id": "w2:t1",
+                        "workspace_id": "w2",
+                        "interactive_ready": ready
+                    }
+                }))
+            }
+            "agent.prompt" => {
+                pc.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({
+                    "type": "agent_prompted",
+                    "agent": {
+                        "name": "t-boot1",
+                        "agent": "claude",
+                        "agent_status": "working",
+                        "pane_id": "w2:p1",
+                        "tab_id": "w2:t1",
+                        "workspace_id": "w2",
+                        "interactive_ready": true
+                    }
+                }))
+            }
+            _ => Ok(json!({})),
+        }),
+    )
+    .await;
+
+    let policy = ReadinessPolicy {
+        initial_backoff: Duration::from_millis(10),
+        max_backoff: Duration::from_millis(25),
+        timeout: Duration::from_secs(2),
+    };
+    let backend = SocketHerdrBackend::new(HerdrSocketClient::new(&srv.socket_path))
+        .with_readiness_policy(policy);
+    let req = StartAgentRequest {
+        agent_name: "t-boot1".to_string(),
+        kind: "claude".to_string(),
+        pane_id: "w2:p1".to_string(),
+        args: vec![],
+        timeout_ms: 15_000,
+    };
+
+    start_and_deliver_prompt(&backend, &req, "hello prime", policy)
+        .await
+        .expect("should wait for already-booting agent instead of failing");
+
+    assert_eq!(
+        start_calls.load(Ordering::SeqCst),
+        1,
+        "must not re-run agent.start when the agent is already registered and booting in the pane"
+    );
+    assert!(get_calls.load(Ordering::SeqCst) >= 3);
+    assert_eq!(prompt_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn start_and_deliver_prompt_never_ready_fails_within_bounded_timeout() {
+    let prompt_calls = Arc::new(AtomicUsize::new(0));
+    let pc = Arc::clone(&prompt_calls);
+
+    let srv = FakeHerdrServer::start(
+        "never-ready",
+        Arc::new(move |method, _params| match method {
+            "agent.start" => Ok(json!({
+                "type": "agent_started",
+                "agent": {
+                    "name": "t-stuck1",
+                    "agent": "claude",
+                    "agent_status": "blocked",
+                    "pane_id": "w3:p1",
+                    "tab_id": "w3:t1",
+                    "workspace_id": "w3",
+                    "interactive_ready": false
+                },
+                "argv": ["claude"]
+            })),
+            "agent.get" => Ok(json!({
+                "type": "agent_info",
+                "agent": {
+                    "name": "t-stuck1",
+                    "agent": "claude",
+                    "agent_status": "blocked",
+                    "pane_id": "w3:p1",
+                    "tab_id": "w3:t1",
+                    "workspace_id": "w3",
+                    "interactive_ready": false
+                }
+            })),
+            "agent.prompt" => {
+                pc.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({}))
+            }
+            _ => Ok(json!({})),
+        }),
+    )
+    .await;
+
+    let policy = ReadinessPolicy {
+        initial_backoff: Duration::from_millis(10),
+        max_backoff: Duration::from_millis(20),
+        timeout: Duration::from_millis(80),
+    };
+    let backend = SocketHerdrBackend::new(HerdrSocketClient::new(&srv.socket_path))
+        .with_readiness_policy(policy);
+    let req = StartAgentRequest {
+        agent_name: "t-stuck1".to_string(),
+        kind: "claude".to_string(),
+        pane_id: "w3:p1".to_string(),
+        args: vec![],
+        timeout_ms: 15_000,
+    };
+
+    let started_at = Instant::now();
+    let err = start_and_deliver_prompt(&backend, &req, "hello prime", policy)
+        .await
+        .expect_err("never-ready pane must fail after bounded timeout");
+    let elapsed = started_at.elapsed();
+
+    assert_eq!(err.stage, LaunchFailureStage::Readiness);
+    assert!(err.attempts >= 2);
+    assert!(err.error.is_rpc_code("agent_not_ready"));
+    assert_eq!(
+        prompt_calls.load(Ordering::SeqCst),
+        0,
+        "must never send prompt while pane is not ready"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "bounded timeout should fail promptly, elapsed={elapsed:?}"
+    );
 }

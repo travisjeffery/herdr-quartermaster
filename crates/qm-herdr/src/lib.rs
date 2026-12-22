@@ -14,13 +14,15 @@ pub mod worktree;
 pub use client::{HerdrSocketClient, DEFAULT_AGENT_START_TIMEOUT_MS, DEFAULT_RPC_TIMEOUT};
 pub use error::HerdrError;
 pub use protocol::{
-    resolve_socket_path, AgentInfo, OpenedTab, OpenedWorkspace, PaneInfo, StartedAgent, TabInfo,
-    WorkspaceInfo, WorkspaceWorktreeInfo, WorktreeInfo, HERDR_SESSION_ENV, HERDR_SOCKET_PATH_ENV,
-    RPC_CLIENT_ID,
+    evaluate_agent_readiness, resolve_socket_path, AgentInfo, AgentReadiness, OpenedTab,
+    OpenedWorkspace, PaneInfo, StartedAgent, TabInfo, WorkspaceInfo, WorkspaceWorktreeInfo,
+    WorktreeInfo, HERDR_SESSION_ENV, HERDR_SOCKET_PATH_ENV, RPC_CLIENT_ID,
 };
 pub use runner::{
-    BoxFuture, HerdrBackend, OpenPaneRequest, OpenedPane, RunningAgent, SocketHerdrBackend,
-    StartAgentRequest,
+    start_and_deliver_prompt, BoxFuture, HerdrBackend, LaunchDeliveryError, LaunchFailureStage,
+    OpenPaneRequest, OpenedPane, ReadinessPolicy, RunningAgent, SocketHerdrBackend,
+    StartAgentRequest, DEFAULT_READY_INITIAL_BACKOFF, DEFAULT_READY_MAX_BACKOFF,
+    DEFAULT_READY_TIMEOUT, QM_DISPATCH_READY_BACKOFF_MS_ENV, QM_DISPATCH_READY_TIMEOUT_MS_ENV,
 };
 pub use worktree::{
     list_git_worktrees, parse_worktree_porcelain, prepare_task_worktree, worktree_target_path,
