@@ -122,4 +122,72 @@ Codex (`~/.codex/hooks.json` — `SessionStart` and `PostCompact`):
     }
   ]
 }
+
+Antigravity (`agy`) (`~/.gemini/config/hooks.json` — `SessionStart`):
+
+agy has lifecycle hooks comparable to Claude Code's and Codex's,
+configured as named groups in `~/.gemini/config/hooks.json` (the same file
+that already carries the `herdr`, `moshi-hook`, and `run-command-guard`
+groups; no Quartermaster hook is configured there today — the Go era never
+wired agy, and `docs/agy.md`'s statement that agy has no `SessionStart`
+hook was true against agy 1.5.15 and is stale for the installed 1.6.1).
+Events: `SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`,
+`PostInvocation`, `Stop`. Two contract differences from Claude/Codex drive
+the shape below:
+
+- A hook command's stdout is parsed as strict protojson, not injected
+  verbatim — plain `quartermaster prime` output would fail to parse, fail
+  open, and inject nothing. A wrapper script runs prime and wraps its
+  output in an `injectSteps` system message.
+- The hook payload (`conversationId`, `workspacePaths`, `cwd`,
+  `transcriptPath`, `modelName`, `hookEventName`) carries no task id; the
+  wrapper relies on `QUARTERMASTER_TASK` inherited from the pane
+  environment, which dispatch already sets before starting agy — the same
+  resolution prime uses under Claude/Codex.
+
+Add a named group to `~/.gemini/config/hooks.json`:
+
+```json
+{
+  "quartermaster-prime": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "bash '/home/tj/.gemini/config/hooks/qm-prime.sh'",
+        "timeout": 30
+      }
+    ]
+  }
+}
 ```
+
+And install the wrapper beside the existing hook scripts in
+`~/.gemini/config/hooks/`:
+
+```sh
+#!/bin/sh
+# Quartermaster prime injector for Antigravity SessionStart hooks.
+# agy parses hook stdout as strict JSON: plain prime output would fail
+# to parse and inject nothing, so wrap it in an injectSteps system
+# message. Any failure emits {} (fail open, nothing injected).
+set -u
+cat >/dev/null
+out=$(quartermaster prime 2>/dev/null) || out=""
+if [ -z "$out" ]; then
+  printf '{}\n'
+  exit 0
+fi
+QM_PRIME_OUT="$out" python3 -c '
+import json, os
+print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": os.environ["QM_PRIME_OUT"]}}]}))
+'
+```
+
+Verified empirically on agy 1.6.1 (2026-12-22): a `SessionStart` hook's
+`injectSteps` system message reaches the model. Shortfalls versus
+Claude/Codex: agy has no compact event, so there is no post-compaction
+re-prime (the substitute, `PreInvocation` gated on `invocationNum == 0`,
+would inject a persistent system message every turn and is not part of
+this catalogue); and dispatch still delivers prime via `herdr agent
+prompt` at pane creation, so the hook is the per-session refresh, not the
+only delivery path.
