@@ -21,11 +21,13 @@ pub use protocol::{
     RPC_CLIENT_ID,
 };
 pub use runner::{
-    parse_env_var_from_proc_environ, start_and_deliver_prompt, BoxFuture, HerdrBackend,
-    InspectedPane, LaunchDeliveryError, LaunchFailureStage, OpenPaneRequest, OpenedPane,
-    PaneFenceProbe, ReadinessPolicy, RunningAgent, SocketHerdrBackend, StartAgentRequest,
-    DEFAULT_READY_INITIAL_BACKOFF, DEFAULT_READY_MAX_BACKOFF, DEFAULT_READY_TIMEOUT,
-    QM_DISPATCH_READY_BACKOFF_MS_ENV, QM_DISPATCH_READY_TIMEOUT_MS_ENV,
+    is_transient_readiness_error, parse_env_var_from_proc_environ, start_and_deliver_prompt,
+    transient_readiness_error_kind, transient_readiness_error_kind_for_code, BoxFuture,
+    HerdrBackend, InspectedPane, LaunchDeliveryError, LaunchDeliveryOutcome, LaunchFailureStage,
+    OpenPaneRequest, OpenedPane, PaneFenceProbe, ReadinessPolicy, RunningAgent, SocketHerdrBackend,
+    StartAgentRequest, DEFAULT_READY_INITIAL_BACKOFF, DEFAULT_READY_MAX_BACKOFF,
+    DEFAULT_READY_TIMEOUT, QM_DISPATCH_READY_BACKOFF_MS_ENV, QM_DISPATCH_READY_TIMEOUT_MS_ENV,
+    TRANSIENT_RPC_CODE_AGENT_NOT_READY, TRANSIENT_RPC_CODE_AGENT_PANE_BUSY,
 };
 pub use trust::{
     ensure_agy_trusted_workspace, ensure_agy_trusted_workspace_for_agent, is_agy_agent_kind,

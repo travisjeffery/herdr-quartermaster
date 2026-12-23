@@ -3,7 +3,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
-use qm_core::{clean_posix_path, QM_WORKER_TASK_ENV};
+use qm_core::{clean_posix_path, DispatchRetrySummary, QM_WORKER_TASK_ENV};
 
 use crate::client::{HerdrSocketClient, DEFAULT_AGENT_START_TIMEOUT_MS};
 use crate::error::HerdrError;
@@ -20,7 +20,8 @@ pub const QM_DISPATCH_READY_TIMEOUT_MS_ENV: &str = "QM_DISPATCH_READY_TIMEOUT_MS
 pub const QM_DISPATCH_READY_BACKOFF_MS_ENV: &str = "QM_DISPATCH_READY_BACKOFF_MS";
 
 /// Bounded backoff and overall timeout policy for waiting on Herdr pane
-/// readiness and retrying transient `agent_not_ready` launch/prompt errors.
+/// readiness and retrying transient `agent_not_ready` / `agent_pane_busy`
+/// launch and prompt errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadinessPolicy {
     pub initial_backoff: Duration,
@@ -92,12 +93,22 @@ impl LaunchFailureStage {
     }
 }
 
+/// Structured success outcome returned by [`start_and_deliver_prompt`],
+/// carrying transient retry telemetry so callers can persist retry count and
+/// error kinds in the dispatch record and event stream.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaunchDeliveryOutcome {
+    pub attempts: u32,
+    pub retries: DispatchRetrySummary,
+}
+
 /// Structured failure returned by [`start_and_deliver_prompt`] when the agent
 /// never becomes ready or prime delivery fails after bounded retries.
 #[derive(Debug)]
 pub struct LaunchDeliveryError {
     pub stage: LaunchFailureStage,
     pub attempts: u32,
+    pub retries: DispatchRetrySummary,
     pub error: HerdrError,
 }
 
@@ -321,8 +332,35 @@ pub trait HerdrBackend: Send + Sync {
     }
 }
 
-fn is_transient_not_ready(err: &HerdrError) -> bool {
-    err.is_rpc_code("agent_not_ready")
+/// Herdr RPC code when an agent pane is still booting or not yet interactive.
+pub const TRANSIENT_RPC_CODE_AGENT_NOT_READY: &str = "agent_not_ready";
+
+/// Herdr RPC code when a newly opened pane is not yet an available shell (or
+/// transiently busy during startup).
+pub const TRANSIENT_RPC_CODE_AGENT_PANE_BUSY: &str = "agent_pane_busy";
+
+/// Classifies a Herdr RPC error code as a transient dispatch/readiness error
+/// eligible for bounded retry, returning its canonical error kind string.
+pub fn transient_readiness_error_kind_for_code(code: &str) -> Option<&'static str> {
+    match code {
+        TRANSIENT_RPC_CODE_AGENT_NOT_READY => Some(TRANSIENT_RPC_CODE_AGENT_NOT_READY),
+        TRANSIENT_RPC_CODE_AGENT_PANE_BUSY => Some(TRANSIENT_RPC_CODE_AGENT_PANE_BUSY),
+        _ => None,
+    }
+}
+
+/// Shared transient-error classification for all dispatch readiness/launch
+/// retry paths (`dispatch`, `review start`, `qm-schedule-runner`, and
+/// `SocketHerdrBackend`), covering both `agent_not_ready` and `agent_pane_busy`.
+pub fn transient_readiness_error_kind(err: &HerdrError) -> Option<&'static str> {
+    err.rpc_code()
+        .and_then(transient_readiness_error_kind_for_code)
+}
+
+/// Returns true if `err` is classified as transient by
+/// [`transient_readiness_error_kind`].
+pub fn is_transient_readiness_error(err: &HerdrError) -> bool {
+    transient_readiness_error_kind(err).is_some()
 }
 
 struct RetryBudget {
@@ -331,6 +369,7 @@ struct RetryBudget {
     backoff: Duration,
     max_backoff: Duration,
     attempts: u32,
+    retries: DispatchRetrySummary,
 }
 
 impl RetryBudget {
@@ -343,7 +382,12 @@ impl RetryBudget {
             backoff: initial_backoff,
             max_backoff,
             attempts: 0,
+            retries: DispatchRetrySummary::default(),
         }
+    }
+
+    fn record_retry(&mut self, error_kind: &str) {
+        self.retries.record(error_kind);
     }
 
     fn reset_backoff(&mut self) {
@@ -379,39 +423,52 @@ async fn wait_until_agent_ready(
     budget: &mut RetryBudget,
 ) -> Result<(), LaunchDeliveryError> {
     loop {
-        let not_ready_err = match herdr.check_agent_readiness(agent_name, pane_id).await {
-            Ok(AgentReadiness::Ready | AgentReadiness::Unsupported) => return Ok(()),
-            Ok(AgentReadiness::NotReady { reason }) => HerdrError::Rpc {
-                method: "agent.get".to_string(),
-                code: "agent_not_ready".to_string(),
-                message: reason,
-            },
-            Ok(AgentReadiness::NotFound) => HerdrError::Rpc {
-                method: "agent.get".to_string(),
-                code: "agent_not_ready".to_string(),
-                message: if pane_id.is_empty() {
-                    format!("agent {agent_name} is not ready yet")
-                } else {
-                    format!("agent {agent_name} in pane {pane_id} is not ready yet")
-                },
-            },
-            Err(err) if is_transient_not_ready(&err) => err,
-            Err(err) => {
-                return Err(LaunchDeliveryError {
-                    stage: LaunchFailureStage::Readiness,
-                    attempts: budget.attempts.max(1),
-                    error: err,
-                });
-            }
-        };
+        let (retry_kind, not_ready_err) =
+            match herdr.check_agent_readiness(agent_name, pane_id).await {
+                Ok(AgentReadiness::Ready | AgentReadiness::Unsupported) => return Ok(()),
+                Ok(AgentReadiness::NotReady { reason }) => (
+                    TRANSIENT_RPC_CODE_AGENT_NOT_READY,
+                    HerdrError::Rpc {
+                        method: "agent.get".to_string(),
+                        code: TRANSIENT_RPC_CODE_AGENT_NOT_READY.to_string(),
+                        message: reason,
+                    },
+                ),
+                Ok(AgentReadiness::NotFound) => (
+                    TRANSIENT_RPC_CODE_AGENT_NOT_READY,
+                    HerdrError::Rpc {
+                        method: "agent.get".to_string(),
+                        code: TRANSIENT_RPC_CODE_AGENT_NOT_READY.to_string(),
+                        message: if pane_id.is_empty() {
+                            format!("agent {agent_name} is not ready yet")
+                        } else {
+                            format!("agent {agent_name} in pane {pane_id} is not ready yet")
+                        },
+                    },
+                ),
+                Err(err) => {
+                    if let Some(kind) = transient_readiness_error_kind(&err) {
+                        (kind, err)
+                    } else {
+                        return Err(LaunchDeliveryError {
+                            stage: LaunchFailureStage::Readiness,
+                            attempts: budget.attempts.max(1),
+                            retries: budget.retries.clone(),
+                            error: err,
+                        });
+                    }
+                }
+            };
 
         if !budget.sleep_or_exhausted().await {
             return Err(LaunchDeliveryError {
                 stage: LaunchFailureStage::Readiness,
                 attempts: budget.attempts.max(1),
+                retries: budget.retries.clone(),
                 error: not_ready_err,
             });
         }
+        budget.record_retry(retry_kind);
         budget.attempts += 1;
     }
 }
@@ -426,7 +483,7 @@ async fn start_agent_until_ready(
     loop {
         if observed_in_pane {
             budget.attempts += 1;
-            let not_ready_err = match herdr
+            let (retry_kind, not_ready_err) = match herdr
                 .check_agent_readiness(&req.agent_name, &req.pane_id)
                 .await
             {
@@ -435,18 +492,25 @@ async fn start_agent_until_ready(
                     observed_in_pane = false;
                     continue;
                 }
-                Ok(AgentReadiness::NotReady { reason }) => HerdrError::Rpc {
-                    method: "agent.get".to_string(),
-                    code: "agent_not_ready".to_string(),
-                    message: reason,
-                },
-                Err(err) if is_transient_not_ready(&err) => err,
+                Ok(AgentReadiness::NotReady { reason }) => (
+                    TRANSIENT_RPC_CODE_AGENT_NOT_READY,
+                    HerdrError::Rpc {
+                        method: "agent.get".to_string(),
+                        code: TRANSIENT_RPC_CODE_AGENT_NOT_READY.to_string(),
+                        message: reason,
+                    },
+                ),
                 Err(err) => {
-                    return Err(LaunchDeliveryError {
-                        stage: LaunchFailureStage::Readiness,
-                        attempts: budget.attempts,
-                        error: err,
-                    });
+                    if let Some(kind) = transient_readiness_error_kind(&err) {
+                        (kind, err)
+                    } else {
+                        return Err(LaunchDeliveryError {
+                            stage: LaunchFailureStage::Readiness,
+                            attempts: budget.attempts,
+                            retries: budget.retries.clone(),
+                            error: err,
+                        });
+                    }
                 }
             };
 
@@ -454,9 +518,11 @@ async fn start_agent_until_ready(
                 return Err(LaunchDeliveryError {
                     stage: LaunchFailureStage::Readiness,
                     attempts: budget.attempts,
+                    retries: budget.retries.clone(),
                     error: not_ready_err,
                 });
             }
+            budget.record_retry(retry_kind);
             continue;
         }
 
@@ -480,43 +546,54 @@ async fn start_agent_until_ready(
                 wait_until_agent_ready(herdr, &req.agent_name, &req.pane_id, budget).await?;
                 return Ok(Some(started));
             }
-            Err(err) if is_transient_not_ready(&err) => {
+            Err(err) => {
+                let Some(retry_kind) = transient_readiness_error_kind(&err) else {
+                    return Err(LaunchDeliveryError {
+                        stage: LaunchFailureStage::AgentStart,
+                        attempts: budget.attempts,
+                        retries: budget.retries.clone(),
+                        error: err,
+                    });
+                };
+
                 if !budget.sleep_or_exhausted().await {
                     return Err(LaunchDeliveryError {
                         stage: LaunchFailureStage::AgentStart,
                         attempts: budget.attempts,
+                        retries: budget.retries.clone(),
                         error: err,
                     });
                 }
+                budget.record_retry(retry_kind);
 
-                // Herdr may have already launched the agent in the pane while
-                // returning `agent_not_ready` (e.g. startup dialog); probe
-                // readiness before issuing a second `agent.start`.
-                match herdr
-                    .check_agent_readiness(&req.agent_name, &req.pane_id)
-                    .await
-                {
-                    Ok(AgentReadiness::Ready) => return Ok(None),
-                    Ok(AgentReadiness::NotReady { .. }) => {
-                        observed_in_pane = true;
-                    }
-                    Ok(AgentReadiness::NotFound | AgentReadiness::Unsupported) => {}
-                    Err(probe_err) if is_transient_not_ready(&probe_err) => {}
-                    Err(probe_err) => {
-                        return Err(LaunchDeliveryError {
-                            stage: LaunchFailureStage::Readiness,
-                            attempts: budget.attempts,
-                            error: probe_err,
-                        });
+                // On `agent_not_ready`, Herdr may have already launched the agent
+                // in the pane (e.g. startup dialog); probe readiness before
+                // issuing a second `agent.start`. On `agent_pane_busy`, Herdr
+                // rejected `agent.start` before launching any agent because the
+                // target pane was not yet an available shell, so retry
+                // `agent.start` directly without probing the pane (which could
+                // match an unrelated agent).
+                if retry_kind == TRANSIENT_RPC_CODE_AGENT_NOT_READY {
+                    match herdr
+                        .check_agent_readiness(&req.agent_name, &req.pane_id)
+                        .await
+                    {
+                        Ok(AgentReadiness::Ready) => return Ok(None),
+                        Ok(AgentReadiness::NotReady { .. }) => {
+                            observed_in_pane = true;
+                        }
+                        Ok(AgentReadiness::NotFound | AgentReadiness::Unsupported) => {}
+                        Err(probe_err) if is_transient_readiness_error(&probe_err) => {}
+                        Err(probe_err) => {
+                            return Err(LaunchDeliveryError {
+                                stage: LaunchFailureStage::Readiness,
+                                attempts: budget.attempts,
+                                retries: budget.retries.clone(),
+                                error: probe_err,
+                            });
+                        }
                     }
                 }
-            }
-            Err(err) => {
-                return Err(LaunchDeliveryError {
-                    stage: LaunchFailureStage::AgentStart,
-                    attempts: budget.attempts,
-                    error: err,
-                });
             }
         }
     }
@@ -533,23 +610,27 @@ async fn deliver_prompt_with_readiness(
         budget.attempts += 1;
         match herdr.prompt_agent_once(agent_name, text).await {
             Ok(()) => return Ok(()),
-            Err(err) if is_transient_not_ready(&err) => {
+            Err(err) => {
+                let Some(retry_kind) = transient_readiness_error_kind(&err) else {
+                    return Err(LaunchDeliveryError {
+                        stage: LaunchFailureStage::PromptDelivery,
+                        attempts: budget.attempts,
+                        retries: budget.retries.clone(),
+                        error: err,
+                    });
+                };
+
                 if !budget.sleep_or_exhausted().await {
                     return Err(LaunchDeliveryError {
                         stage: LaunchFailureStage::PromptDelivery,
                         attempts: budget.attempts,
+                        retries: budget.retries.clone(),
                         error: err,
                     });
                 }
+                budget.record_retry(retry_kind);
 
                 wait_until_agent_ready(herdr, agent_name, pane_id, budget).await?;
-            }
-            Err(err) => {
-                return Err(LaunchDeliveryError {
-                    stage: LaunchFailureStage::PromptDelivery,
-                    attempts: budget.attempts,
-                    error: err,
-                });
             }
         }
     }
@@ -557,13 +638,13 @@ async fn deliver_prompt_with_readiness(
 
 /// Starts the worker agent, waits for pane interactive readiness, and delivers
 /// the initial prompt using a single overall bounded timeout and exponential
-/// backoff across transient `agent_not_ready` responses.
+/// backoff across transient `agent_not_ready` and `agent_pane_busy` responses.
 pub async fn start_and_deliver_prompt(
     herdr: &dyn HerdrBackend,
     start_req: &StartAgentRequest,
     prompt_text: &str,
     policy: ReadinessPolicy,
-) -> Result<(), LaunchDeliveryError> {
+) -> Result<LaunchDeliveryOutcome, LaunchDeliveryError> {
     let mut budget = RetryBudget::new(policy);
 
     let _ = start_agent_until_ready(herdr, start_req, &mut budget).await?;
@@ -577,7 +658,12 @@ pub async fn start_and_deliver_prompt(
         prompt_text,
         &mut budget,
     )
-    .await
+    .await?;
+
+    Ok(LaunchDeliveryOutcome {
+        attempts: budget.attempts,
+        retries: budget.retries,
+    })
 }
 
 /// Production [`HerdrBackend`] talking directly over Herdr's Unix socket.

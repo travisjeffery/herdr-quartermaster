@@ -6,10 +6,10 @@ use qm_core::{
     format_dispatch_failed_note, format_dispatch_note, format_system_time_rfc3339, require_task_id,
     sort_prime_dependencies, truncate_to_micros, validate_claim_ttl, ActiveDispatch,
     AttachDispatchResult, ClaimTaskInput, DispatchFailureRecord, DispatchMode, DispatchRecord,
-    DomainError, PrimeData, PrimeDependency, RecordDispatchAttachInput, RecordDispatchFailureInput,
-    RecordDispatchInput, TaskClaim, TaskDetail, TaskHold, TaskNote, TaskRelationSummary,
-    WorkerIdentity, DEFAULT_PRIME_CHILDREN_LIMIT, DEP_BLOCKS, EVENT_TASK_DISPATCHED,
-    EVENT_TASK_DISPATCH_ATTACHED, EVENT_TASK_DISPATCH_FAILED,
+    DispatchRetrySummary, DomainError, PrimeData, PrimeDependency, RecordDispatchAttachInput,
+    RecordDispatchFailureInput, RecordDispatchInput, TaskClaim, TaskDetail, TaskHold, TaskNote,
+    TaskRelationSummary, WorkerIdentity, DEFAULT_PRIME_CHILDREN_LIMIT, DEP_BLOCKS,
+    EVENT_TASK_DISPATCHED, EVENT_TASK_DISPATCH_ATTACHED, EVENT_TASK_DISPATCH_FAILED,
 };
 use serde_json::{json, Value};
 use tokio_postgres::{IsolationLevel, Transaction};
@@ -344,6 +344,7 @@ impl WriteStore {
             worktree_path,
             branch,
             input.claim_fencing,
+            &input.retries,
         );
 
         let event_id = append_event_tx(
@@ -441,6 +442,7 @@ impl WriteStore {
             worktree_path: worktree_path.to_string(),
             branch: branch.to_string(),
             claim_fencing: input.claim_fencing,
+            retries: input.retries.clone(),
         })
     }
 
@@ -799,6 +801,7 @@ impl WriteStore {
             worktree_path,
             branch,
             claim_fencing,
+            &d.retries,
         );
         let event_id = append_event_tx(
             &tx,
@@ -855,6 +858,7 @@ impl WriteStore {
             worktree_path: worktree_path.to_string(),
             branch: branch.to_string(),
             claim_fencing,
+            retries: d.retries.clone(),
             now: Some(now),
         };
         let note_body = format_dispatch_attach_note(&finalized_dispatch_input, &input.fence);
@@ -932,6 +936,7 @@ impl WriteStore {
                 worktree_path: worktree_path.to_string(),
                 branch: branch.to_string(),
                 claim_fencing,
+                retries: d.retries.clone(),
             },
             attach_event_id,
             fence: input.fence.clone(),
@@ -1046,7 +1051,7 @@ impl WriteStore {
             })?;
         }
 
-        let payload = json!({
+        let mut payload = json!({
             "agent_name": agent_name,
             "agent_kind": agent_kind,
             "model": input.model.as_deref().map(str::trim).filter(|s| !s.is_empty()),
@@ -1062,6 +1067,11 @@ impl WriteStore {
             "prime_delivered": false,
             "error": error,
         });
+        if !input.retries.is_empty() {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("retries".to_string(), json!(input.retries));
+            }
+        }
 
         let event_id = append_event_tx(
             &tx,
@@ -1736,6 +1746,10 @@ pub(crate) fn decode_dispatch_record(
         Some("verify") => DispatchMode::Verify,
         _ => DispatchMode::Work,
     };
+    let retries = payload
+        .get("retries")
+        .and_then(|v| serde_json::from_value::<DispatchRetrySummary>(v.clone()).ok())
+        .unwrap_or_default();
     Ok(DispatchRecord {
         task_id: task_id.to_string(),
         event_id,
@@ -1757,6 +1771,7 @@ pub(crate) fn decode_dispatch_record(
         worktree_path: payload["worktree_path"].as_str().unwrap_or("").to_string(),
         branch: payload["branch"].as_str().unwrap_or("").to_string(),
         claim_fencing: payload["claim_fencing"].as_i64().unwrap_or(0),
+        retries,
     })
 }
 
@@ -1772,8 +1787,9 @@ fn build_dispatch_event_payload(
     worktree_path: &str,
     branch: &str,
     claim_fencing: i64,
+    retries: &DispatchRetrySummary,
 ) -> Value {
-    json!({
+    let mut payload = json!({
         "agent_name": agent_name,
         "agent_kind": agent_kind,
         "model": model.map(str::trim).filter(|s| !s.is_empty()),
@@ -1784,7 +1800,13 @@ fn build_dispatch_event_payload(
         "worktree_path": worktree_path,
         "branch": branch,
         "claim_fencing": claim_fencing,
-    })
+    });
+    if !retries.is_empty() {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("retries".to_string(), json!(retries));
+        }
+    }
+    payload
 }
 
 async fn find_conflicting_active_dispatch_tx(

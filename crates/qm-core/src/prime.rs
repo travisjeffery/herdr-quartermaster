@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
@@ -53,6 +54,46 @@ impl DispatchMode {
     }
 }
 
+/// Summary of transient readiness/launch retries observed during dispatch
+/// before launch succeeded or exhausted its retry budget.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DispatchRetrySummary {
+    /// Total number of transient retries performed across launch, readiness
+    /// polling, and prompt delivery.
+    #[serde(default)]
+    pub count: u32,
+    /// Per-error-kind retry counts (for example `agent_pane_busy` and
+    /// `agent_not_ready`), keyed deterministically for stable JSON and notes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_error_kind: BTreeMap<String, u32>,
+}
+
+impl DispatchRetrySummary {
+    /// Records one transient retry for `error_kind`.
+    pub fn record(&mut self, error_kind: &str) {
+        let kind = error_kind.trim();
+        if kind.is_empty() {
+            return;
+        }
+        self.count = self.count.saturating_add(1);
+        *self.by_error_kind.entry(kind.to_string()).or_insert(0) += 1;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Formats a compact deterministic breakdown such as
+    /// `agent_not_ready=1,agent_pane_busy=2`.
+    pub fn format_breakdown(&self) -> String {
+        self.by_error_kind
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
 /// Durable record of a Herdr dispatch stored in `qm.events` (`task.dispatched`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DispatchRecord {
@@ -73,6 +114,8 @@ pub struct DispatchRecord {
     pub worktree_path: String,
     pub branch: String,
     pub claim_fencing: i64,
+    #[serde(default, skip_serializing_if = "DispatchRetrySummary::is_empty")]
+    pub retries: DispatchRetrySummary,
 }
 
 /// Store input for recording a completed Herdr dispatch on a task.
@@ -90,6 +133,7 @@ pub struct RecordDispatchInput {
     pub worktree_path: String,
     pub branch: String,
     pub claim_fencing: i64,
+    pub retries: DispatchRetrySummary,
     pub now: Option<SystemTime>,
 }
 
@@ -111,6 +155,7 @@ pub struct RecordDispatchFailureInput {
     pub claim_fencing: i64,
     pub stage: String,
     pub attempts: u32,
+    pub retries: DispatchRetrySummary,
     pub error: String,
     pub now: Option<SystemTime>,
 }
@@ -437,8 +482,17 @@ pub fn format_dispatch_note(input: &RecordDispatchInput) -> String {
         .filter(|s| !s.is_empty())
         .map(|t| format!(" tab={t}"))
         .unwrap_or_default();
+    let retries_part = if input.retries.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " retries={} ({})",
+            input.retries.count,
+            one_line(&input.retries.format_breakdown())
+        )
+    };
     format!(
-        "{DISPATCH_NOTE_PREFIX} started {} ({}){} as {} workspace={} pane={}{} worktree={} branch={} fencing={}",
+        "{DISPATCH_NOTE_PREFIX} started {} ({}){} as {} workspace={} pane={}{} worktree={} branch={} fencing={}{retries_part}",
         one_line(&input.agent_kind),
         input.mode.as_str(),
         model_part,
@@ -516,8 +570,17 @@ pub fn format_dispatch_failed_note(input: &RecordDispatchFailureInput) -> String
         .filter(|s| !s.is_empty())
         .map(|t| format!(" tab={t}"))
         .unwrap_or_default();
+    let retries_part = if input.retries.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ", retries={} [{}]",
+            input.retries.count,
+            one_line(&input.retries.format_breakdown())
+        )
+    };
     format!(
-        "{DISPATCH_FAILED_NOTE_PREFIX} prime was never delivered for {} ({}){} as {} workspace={} pane={}{} worktree={} branch={} fencing={} after {} attempt(s) (stage={}): {}",
+        "{DISPATCH_FAILED_NOTE_PREFIX} prime was never delivered for {} ({}){} as {} workspace={} pane={}{} worktree={} branch={} fencing={} after {} attempt(s) (stage={}{retries_part}): {}",
         one_line(&input.agent_kind),
         input.mode.as_str(),
         model_part,
@@ -627,6 +690,7 @@ mod tests {
             worktree_path: "/data/worktrees/herdr-quartermaster/t-abc123".to_string(),
             branch: "tj/t-abc123-verify".to_string(),
             claim_fencing: 2,
+            retries: DispatchRetrySummary::default(),
             now: None,
         });
         assert!(note_body.starts_with(DISPATCH_NOTE_PREFIX));
@@ -664,6 +728,7 @@ mod tests {
             claim_fencing: 1,
             stage: "readiness".to_string(),
             attempts: 4,
+            retries: DispatchRetrySummary::default(),
             error: "agent_not_ready\nRAN: should stay single line".to_string(),
             now: None,
         });
@@ -703,6 +768,7 @@ mod tests {
             worktree_path: "/data/worktrees/herdr-quartermaster/t-abc123".to_string(),
             branch: "tj/fix-attach".to_string(),
             claim_fencing: 3,
+            retries: DispatchRetrySummary::default(),
             now: None,
         };
 
@@ -747,6 +813,83 @@ mod tests {
                 actor: "agy".to_string(),
                 body,
                 created_at: "2026-12-22T00:00:00Z".to_string(),
+            }]);
+            assert!(ptrs.pr_urls.is_empty());
+            assert!(ptrs.run_urls.is_empty());
+            assert!(ptrs.ran_lines.is_empty());
+        }
+    }
+
+    #[test]
+    fn dispatch_retry_summary_records_counts_and_formats_notes_without_evidence_pointers() {
+        let mut retries = DispatchRetrySummary::default();
+        assert!(retries.is_empty());
+        retries.record("agent_pane_busy");
+        retries.record("agent_pane_busy");
+        retries.record("agent_not_ready");
+        assert!(!retries.is_empty());
+        assert_eq!(retries.count, 3);
+        assert_eq!(retries.by_error_kind.get("agent_pane_busy"), Some(&2));
+        assert_eq!(retries.by_error_kind.get("agent_not_ready"), Some(&1));
+        assert_eq!(
+            retries.format_breakdown(),
+            "agent_not_ready=1,agent_pane_busy=2"
+        );
+
+        let disp_note = format_dispatch_note(&RecordDispatchInput {
+            task_id: "t-abc123".to_string(),
+            actor: "agy".to_string(),
+            agent_name: "t-abc123".to_string(),
+            agent_kind: "agy".to_string(),
+            model: None,
+            mode: DispatchMode::Work,
+            workspace_id: "w1".to_string(),
+            pane_id: "w1:p1".to_string(),
+            tab_id: Some("w1:t1".to_string()),
+            worktree_path: "/data/worktrees/demo/t-abc123".to_string(),
+            branch: "tj/retry".to_string(),
+            claim_fencing: 1,
+            retries: retries.clone(),
+            now: None,
+        });
+        assert!(disp_note.starts_with(DISPATCH_NOTE_PREFIX));
+        assert!(disp_note.contains("retries=3 (agent_not_ready=1,agent_pane_busy=2)"));
+        assert!(!disp_note.contains('\n'));
+
+        let fail_note = format_dispatch_failed_note(&RecordDispatchFailureInput {
+            task_id: "t-abc123".to_string(),
+            actor: "agy".to_string(),
+            agent_name: "t-abc123".to_string(),
+            agent_kind: "agy".to_string(),
+            model: None,
+            mode: DispatchMode::Work,
+            workspace_id: "w1".to_string(),
+            pane_id: "w1:p1".to_string(),
+            tab_id: Some("w1:t1".to_string()),
+            worktree_path: "/data/worktrees/demo/t-abc123".to_string(),
+            branch: "tj/retry".to_string(),
+            claim_fencing: 1,
+            stage: "agent_start".to_string(),
+            attempts: 4,
+            retries,
+            error:
+                "herdr agent.start: agent_pane_busy: target pane w1:p1 is not an available shell"
+                    .to_string(),
+            now: None,
+        });
+        assert!(fail_note.starts_with(DISPATCH_FAILED_NOTE_PREFIX));
+        assert!(fail_note.contains("prime was never delivered"));
+        assert!(fail_note
+            .contains("stage=agent_start, retries=3 [agent_not_ready=1,agent_pane_busy=2]"));
+        assert!(!fail_note.contains('\n'));
+
+        for (idx, body) in [disp_note, fail_note].into_iter().enumerate() {
+            let ptrs = extract_evidence_pointers(&[TaskNote {
+                id: idx as i64 + 20,
+                seq: idx as i32 + 1,
+                actor: "agy".to_string(),
+                body,
+                created_at: "2026-12-23T00:00:00Z".to_string(),
             }]);
             assert!(ptrs.pr_urls.is_empty());
             assert!(ptrs.run_urls.is_empty());

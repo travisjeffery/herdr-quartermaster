@@ -3,19 +3,21 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use qm_herdr::{
-    AgentInfo, BoxFuture, HerdrBackend, HerdrError, OpenPaneRequest, OpenedPane, RunningAgent,
-    StartAgentRequest, StartedAgent, WorktreePrep,
+    AgentInfo, BoxFuture, HerdrBackend, HerdrError, OpenPaneRequest, OpenedPane, ReadinessPolicy,
+    RunningAgent, StartAgentRequest, StartedAgent, WorktreePrep,
 };
 use qm_schedule_runner::{
-    execute_schedule_dry_run, execute_schedule_run, ScheduleRunRequest, ScheduleWorktreePreparer,
+    execute_schedule_dry_run, execute_schedule_run, execute_schedule_run_with_policy,
+    ScheduleRunRequest, ScheduleWorktreePreparer,
 };
 use qm_store::{
     clean_posix_path, ConnectConfig, QmConfig, Store, WriteStore, DEFAULT_PG_DB, DEFAULT_PG_SOCKET,
-    DEFAULT_PG_USER, QM_WORKER_TASK_ENV, SCHEDULE_OUTCOME_CREATED, SCHEDULE_OUTCOME_DISABLED,
-    SCHEDULE_OUTCOME_DISPATCHED, SCHEDULE_OUTCOME_ERROR, SCHEDULE_OUTCOME_SKIPPED_ACTIVE,
+    DEFAULT_PG_USER, EVENT_SCHEDULE_EVALUATED, EVENT_TASK_DISPATCHED, QM_WORKER_TASK_ENV,
+    SCHEDULE_OUTCOME_CREATED, SCHEDULE_OUTCOME_DISABLED, SCHEDULE_OUTCOME_DISPATCHED,
+    SCHEDULE_OUTCOME_ERROR, SCHEDULE_OUTCOME_SKIPPED_ACTIVE,
 };
 use tokio_postgres::{Config as PgConfig, NoTls};
 
@@ -46,6 +48,9 @@ struct FakeHerdrState {
     start_requests: Vec<StartAgentRequest>,
     prompts: Vec<(String, String)>,
     fail_next_start: Option<String>,
+    fail_start_pane_busy_remaining: usize,
+    fail_start_pane_busy_forever: bool,
+    fail_prompt_pane_busy_remaining: usize,
     next_ws: usize,
 }
 
@@ -89,10 +94,27 @@ impl HerdrBackend for FakeHerdr {
         let res = {
             let mut st = self.state.lock().unwrap();
             st.start_requests.push(req.clone());
-            if let Some(msg) = st.fail_next_start.take() {
+            let fail_busy = if st.fail_start_pane_busy_forever {
+                true
+            } else if st.fail_start_pane_busy_remaining > 0 {
+                st.fail_start_pane_busy_remaining -= 1;
+                true
+            } else {
+                false
+            };
+            if fail_busy {
                 Err(HerdrError::Rpc {
                     method: "agent.start".to_string(),
-                    code: "agent_not_ready".to_string(),
+                    code: "agent_pane_busy".to_string(),
+                    message: format!(
+                        "agent target pane {} is not an available shell",
+                        req.pane_id
+                    ),
+                })
+            } else if let Some(msg) = st.fail_next_start.take() {
+                Err(HerdrError::Rpc {
+                    method: "agent.start".to_string(),
+                    code: "agent_blocked".to_string(),
                     message: msg,
                 })
             } else {
@@ -120,12 +142,21 @@ impl HerdrBackend for FakeHerdr {
         target: &'a str,
         text: &'a str,
     ) -> BoxFuture<'a, Result<(), HerdrError>> {
-        self.state
-            .lock()
-            .unwrap()
-            .prompts
-            .push((target.to_string(), text.to_string()));
-        Box::pin(async { Ok(()) })
+        let res = {
+            let mut st = self.state.lock().unwrap();
+            if st.fail_prompt_pane_busy_remaining > 0 {
+                st.fail_prompt_pane_busy_remaining -= 1;
+                Err(HerdrError::Rpc {
+                    method: "agent.prompt".to_string(),
+                    code: "agent_pane_busy".to_string(),
+                    message: "target pane is busy".to_string(),
+                })
+            } else {
+                st.prompts.push((target.to_string(), text.to_string()));
+                Ok(())
+            }
+        };
+        Box::pin(async move { res })
     }
 
     fn focus_dispatch<'a>(
@@ -571,6 +602,180 @@ auto_dispatch = true
         lint_detail.claim.claimed_by.is_empty(),
         "failed dispatch must roll back newly acquired claim"
     );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn schedule_runner_retries_transient_agent_pane_busy_and_bounds_permanent_busy() {
+    let Some((store, writer, _admin, _driver)) = setup_runner_db(
+        "schedule_runner_retries_transient_agent_pane_busy_and_bounds_permanent_busy",
+    )
+    .await
+    else {
+        return;
+    };
+
+    let tmp = make_temp_dir("pane-busy");
+    let sched_dir = tmp.join("schedules");
+    let state_dir = tmp.join("state");
+    let wt_root = tmp.join("worktrees");
+    let repo_dir = tmp.join("repo-app");
+    fs::create_dir_all(&sched_dir).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&wt_root).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    let cfg = QmConfig::parse_str(&format!(
+        r#"
+repo = "{repo}"
+worker_agent = "claude"
+branch_prefix = "tj/"
+
+[repos]
+app = "{repo}"
+
+[schedules.transient-busy]
+title = "Schedule with transient pane busy"
+description = "Test transient pane busy recovery.\n\n## Acceptance\n- Dispatched cleanly\n"
+role = "rollout"
+auto_dispatch = true
+
+[schedules.permanent-busy]
+title = "Schedule with persistent pane busy"
+description = "Test persistent pane busy bound."
+role = "rollout"
+auto_dispatch = true
+"#,
+        repo = repo_dir.display(),
+    ))
+    .unwrap();
+
+    let herdr = FakeHerdr::default();
+    let worktrees = FakeWorktrees {
+        root: wt_root.clone(),
+        calls: Mutex::new(Vec::new()),
+    };
+
+    // 1. Transient agent_pane_busy (2x start + 1x prompt) succeeds with one claim
+    //    and records retry count & error kind in dispatch event, note, output, and schedule_runs.
+    {
+        let mut st = herdr.state.lock().unwrap();
+        st.fail_start_pane_busy_remaining = 2;
+        st.fail_prompt_pane_busy_remaining = 1;
+    }
+    let fast_ok_policy = ReadinessPolicy {
+        initial_backoff: Duration::from_millis(10),
+        max_backoff: Duration::from_millis(25),
+        timeout: Duration::from_secs(2),
+    };
+    let dispatched = execute_schedule_run_with_policy(
+        &writer,
+        &cfg,
+        &sched_dir,
+        &state_dir,
+        &wt_root,
+        &herdr,
+        &worktrees,
+        &ScheduleRunRequest {
+            name: "transient-busy".to_string(),
+            ..Default::default()
+        },
+        fast_ok_policy,
+    )
+    .await
+    .expect("schedule runner must retry transient agent_pane_busy");
+
+    assert_eq!(dispatched.outcome, SCHEDULE_OUTCOME_DISPATCHED);
+    assert_eq!(dispatched.retries.count, 3);
+    assert_eq!(
+        dispatched.retries.by_error_kind.get("agent_pane_busy"),
+        Some(&3)
+    );
+    let task_id = dispatched.task_id.clone().expect("task_id");
+
+    let events = store
+        .list_events(0, Some("task"), Some(&task_id), 50)
+        .await
+        .unwrap();
+    assert_eq!(
+        events.iter().filter(|e| e.kind == "task.claimed").count(),
+        1
+    );
+    assert!(!events.iter().any(|e| e.kind == "task.unclaimed"));
+    let disp_ev = events
+        .iter()
+        .find(|e| e.kind == EVENT_TASK_DISPATCHED)
+        .expect("task.dispatched event");
+    assert_eq!(disp_ev.payload["retries"]["count"], 3);
+    assert_eq!(
+        disp_ev.payload["retries"]["by_error_kind"]["agent_pane_busy"],
+        3
+    );
+    let sched_events = store
+        .list_events(0, Some("schedule"), Some("transient-busy"), 20)
+        .await
+        .unwrap();
+    let eval_ev = sched_events
+        .iter()
+        .rfind(|e| e.kind == EVENT_SCHEDULE_EVALUATED)
+        .expect("schedule.evaluated event for transient-busy");
+    assert_eq!(eval_ev.payload["state"]["retries"]["count"], 3);
+    assert_eq!(
+        eval_ev.payload["state"]["retries"]["by_error_kind"]["agent_pane_busy"],
+        3
+    );
+
+    // 2. Persistent agent_pane_busy exhausts the bound, unclaims, and records error + retries.
+    herdr.state.lock().unwrap().fail_start_pane_busy_forever = true;
+    let fast_fail_policy = ReadinessPolicy {
+        initial_backoff: Duration::from_millis(10),
+        max_backoff: Duration::from_millis(20),
+        timeout: Duration::from_millis(80),
+    };
+    let err = execute_schedule_run_with_policy(
+        &writer,
+        &cfg,
+        &sched_dir,
+        &state_dir,
+        &wt_root,
+        &herdr,
+        &worktrees,
+        &ScheduleRunRequest {
+            name: "permanent-busy".to_string(),
+            ..Default::default()
+        },
+        fast_fail_policy,
+    )
+    .await
+    .expect_err("persistent agent_pane_busy must fail within bound");
+    assert!(err.to_string().contains("agent_pane_busy"));
+
+    let runs_by_name: BTreeMap<String, _> = store
+        .schedule_runs()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.name.clone(), r))
+        .collect();
+    let perm_run = &runs_by_name["permanent-busy"];
+    assert_eq!(perm_run.last_outcome, SCHEDULE_OUTCOME_ERROR);
+    let perm_sched_events = store
+        .list_events(0, Some("schedule"), Some("permanent-busy"), 20)
+        .await
+        .unwrap();
+    let perm_eval_ev = perm_sched_events
+        .iter()
+        .rfind(|e| e.kind == EVENT_SCHEDULE_EVALUATED)
+        .expect("schedule.evaluated event for permanent-busy");
+    assert!(
+        perm_eval_ev.payload["state"]["retries"]["by_error_kind"]["agent_pane_busy"]
+            .as_u64()
+            .is_some_and(|n| n >= 1)
+    );
+    let perm_task_id = perm_run.last_task_id.as_ref().unwrap();
+    let perm_detail = store.task_detail(perm_task_id, 5).await.unwrap();
+    assert!(perm_detail.claim.claimed_by.is_empty());
 
     let _ = fs::remove_dir_all(&tmp);
 }

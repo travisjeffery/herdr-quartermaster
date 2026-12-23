@@ -1810,6 +1810,7 @@ mod tests {
             worktree_path: wt.to_string_lossy().to_string(),
             branch: branch.to_string(),
             claim_fencing: 1,
+            retries: Default::default(),
         }
     }
 
