@@ -36,9 +36,17 @@ pub enum HerdrError {
 }
 
 impl HerdrError {
+    /// Returns the structured Herdr RPC error code when this is an [`Self::Rpc`] error.
+    pub fn rpc_code(&self) -> Option<&str> {
+        match self {
+            Self::Rpc { code, .. } => Some(code.as_str()),
+            _ => None,
+        }
+    }
+
     /// Returns true if this is a structured Herdr RPC error matching `code`.
     pub fn is_rpc_code(&self, want: &str) -> bool {
-        matches!(self, Self::Rpc { code, .. } if code == want)
+        self.rpc_code() == Some(want)
     }
 }
 

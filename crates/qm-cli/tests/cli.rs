@@ -5696,3 +5696,470 @@ async fn cleanup_sweep_retries_deferred_suppresses_duplicates_and_surfaces_in_ca
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dispatch_and_review_start_retry_agent_pane_busy_and_record_observability_via_cli() {
+    let Some((host, user)) = scratch_socket_or_skip(
+        "dispatch_and_review_start_retry_agent_pane_busy_and_record_observability_via_cli",
+    ) else {
+        return;
+    };
+    if !ensure_database(&host, &user, DEFAULT_CLI_TEST_DB)
+        .await
+        .expect("ensure cli test database")
+    {
+        eprintln!(
+            "skipping dispatch_and_review_start_retry_agent_pane_busy_and_record_observability_via_cli: cannot connect to {host}"
+        );
+        return;
+    }
+
+    let mut pg_cfg = PgConfig::new();
+    pg_cfg.host(&host);
+    pg_cfg.dbname(DEFAULT_CLI_TEST_DB);
+    pg_cfg.user(&user);
+    let (admin, conn) = pg_cfg.connect(NoTls).await.expect("connect cli admin");
+    let _driver = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    admin
+        .execute("SELECT pg_advisory_lock($1)", &[&CLI_TEST_LOCK_KEY])
+        .await
+        .expect("acquire cli test lock");
+    admin
+        .batch_execute("DROP SCHEMA IF EXISTS qm CASCADE")
+        .await
+        .expect("reset qm schema");
+
+    let tmp = make_temp_dir("pane-busy");
+    let repo_dir = tmp.join("sample-repo");
+    let wt_root = tmp.join("worktrees");
+    init_scratch_git_repo(&repo_dir);
+
+    let cfg_path = tmp.join("config.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"
+repo = "{repo}"
+worker_agent = "claude"
+branch_prefix = "tj/"
+
+[repos]
+sample-repo = "{repo}"
+"#,
+            repo = repo_dir.display()
+        ),
+    )
+    .unwrap();
+
+    #[derive(Default)]
+    struct PaneBusyFakeState {
+        next_ws: usize,
+        workspaces: Vec<Value>,
+        agents: BTreeMap<String, Value>,
+        start_busy_left: usize,
+        start_busy_forever: bool,
+        prompt_busy_left: usize,
+        prompts_delivered: Vec<(String, String)>,
+    }
+
+    let sock_path = tmp.join("h.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind fake herdr socket");
+    let state = Arc::new(Mutex::new(PaneBusyFakeState::default()));
+    let state_srv = Arc::clone(&state);
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let st = Arc::clone(&state_srv);
+            tokio::spawn(async move {
+                let (reader, mut writer) = stream.into_split();
+                let mut buf_reader = BufReader::new(reader);
+                let mut line = String::new();
+                if buf_reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                    return;
+                };
+                let id = req["id"].as_str().unwrap_or("").to_string();
+                let method = req["method"].as_str().unwrap_or("").to_string();
+                let params = req["params"].clone();
+
+                let resp = {
+                    let mut guard = st.lock().unwrap();
+                    match method.as_str() {
+                        "agent.list" => json!({
+                            "id": id,
+                            "result": {
+                                "type": "agent_list",
+                                "agents": guard.agents.values().cloned().collect::<Vec<_>>()
+                            }
+                        }),
+                        "workspace.list" => json!({
+                            "id": id,
+                            "result": {
+                                "type": "workspace_list",
+                                "workspaces": guard.workspaces
+                            }
+                        }),
+                        "workspace.create" => {
+                            guard.next_ws += 1;
+                            let n = guard.next_ws;
+                            let ws_id = format!("w{n}");
+                            let tab_id = format!("{ws_id}:t1");
+                            let pane_id = format!("{ws_id}:p1");
+                            let cwd = params["cwd"].as_str().unwrap_or("").to_string();
+                            let label = params["label"].as_str().unwrap_or("").to_string();
+                            let ws_info = json!({
+                                "workspace_id": ws_id,
+                                "label": label,
+                                "focused": false,
+                                "pane_count": 1,
+                                "tab_count": 1,
+                                "active_tab_id": tab_id,
+                                "worktree": {
+                                    "repo_key": "sample-repo",
+                                    "repo_name": "sample-repo",
+                                    "repo_root": cwd,
+                                    "checkout_path": cwd,
+                                    "is_linked_worktree": true
+                                }
+                            });
+                            guard.workspaces.push(ws_info.clone());
+                            json!({
+                                "id": id,
+                                "result": {
+                                    "workspace": ws_info,
+                                    "tab": { "tab_id": tab_id, "workspace_id": ws_id, "label": label },
+                                    "root_pane": { "pane_id": pane_id, "workspace_id": ws_id, "tab_id": tab_id, "cwd": cwd }
+                                }
+                            })
+                        }
+                        "tab.create" => {
+                            let ws_id = params["workspace_id"].as_str().unwrap_or("w1").to_string();
+                            let tab_id = format!("{ws_id}:t2");
+                            let pane_id = format!("{ws_id}:p2");
+                            let cwd = params["cwd"].as_str().unwrap_or("").to_string();
+                            json!({
+                                "id": id,
+                                "result": {
+                                    "tab": { "tab_id": tab_id, "workspace_id": ws_id, "label": "rev" },
+                                    "root_pane": { "pane_id": pane_id, "workspace_id": ws_id, "tab_id": tab_id, "cwd": cwd }
+                                }
+                            })
+                        }
+                        "agent.start" => {
+                            let pane_id = params["pane_id"].as_str().unwrap_or("").to_string();
+                            if guard.start_busy_forever {
+                                json!({
+                                    "id": id,
+                                    "error": {
+                                        "code": "agent_pane_busy",
+                                        "message": format!("agent target pane {pane_id} is not an available shell")
+                                    }
+                                })
+                            } else if guard.start_busy_left > 0 {
+                                guard.start_busy_left -= 1;
+                                json!({
+                                    "id": id,
+                                    "error": {
+                                        "code": "agent_pane_busy",
+                                        "message": format!("agent target pane {pane_id} is not an available shell")
+                                    }
+                                })
+                            } else {
+                                let name = params["name"].as_str().unwrap_or("").to_string();
+                                let kind = params["kind"].as_str().unwrap_or("").to_string();
+                                let ws_id = pane_id.split(':').next().unwrap_or("w1").to_string();
+                                let agent = json!({
+                                    "name": name,
+                                    "agent": kind,
+                                    "agent_status": "idle",
+                                    "pane_id": pane_id,
+                                    "tab_id": format!("{ws_id}:t1"),
+                                    "workspace_id": ws_id,
+                                    "interactive_ready": true
+                                });
+                                guard.agents.insert(name, agent.clone());
+                                json!({
+                                    "id": id,
+                                    "result": {
+                                        "agent": agent,
+                                        "argv": params.get("args").cloned().unwrap_or_else(|| json!([]))
+                                    }
+                                })
+                            }
+                        }
+                        "agent.get" => {
+                            let target = params["target"].as_str().unwrap_or("");
+                            if let Some(agent) = guard.agents.get(target).cloned() {
+                                json!({ "id": id, "result": { "agent": agent } })
+                            } else {
+                                json!({
+                                    "id": id,
+                                    "error": { "code": "agent_not_found", "message": "not found" }
+                                })
+                            }
+                        }
+                        "agent.prompt" => {
+                            if guard.prompt_busy_left > 0 {
+                                guard.prompt_busy_left -= 1;
+                                json!({
+                                    "id": id,
+                                    "error": {
+                                        "code": "agent_pane_busy",
+                                        "message": "target pane busy"
+                                    }
+                                })
+                            } else {
+                                let target = params["target"].as_str().unwrap_or("").to_string();
+                                let text = params["text"].as_str().unwrap_or("").to_string();
+                                guard.prompts_delivered.push((target.clone(), text));
+                                json!({
+                                    "id": id,
+                                    "result": { "agent": { "name": target, "agent_status": "working" } }
+                                })
+                            }
+                        }
+                        _ => json!({ "id": id, "result": {} }),
+                    }
+                };
+                let mut out = serde_json::to_vec(&resp).unwrap();
+                out.push(b'\n');
+                let _ = writer.write_all(&out).await;
+                let _ = writer.flush().await;
+            });
+        }
+    });
+
+    let run_cli = |args: &[&str]| {
+        Command::new(bin_path())
+            .args(args)
+            .env("QM_PG_SOCKET", &host)
+            .env("QM_PG_DB", DEFAULT_CLI_TEST_DB)
+            .env("QM_PG_USER", &user)
+            .env("QM_CONFIG", &cfg_path)
+            .env("QM_WORKTREES_DIR", &wt_root)
+            .env("HERDR_SOCKET_PATH", &sock_path)
+            .env("QM_DISPATCH_READY_TIMEOUT_MS", "200")
+            .env("QM_DISPATCH_READY_BACKOFF_MS", "15")
+            .env_remove("HERDR_SESSION")
+            .env_remove("QUARTERMASTER_TASK")
+            .output()
+            .expect("spawn quartermaster-rs")
+    };
+
+    let res: Result<(), String> = (|| {
+        if !run_cli(&["init"]).status.success() {
+            return Err("init failed".to_string());
+        }
+
+        // 1. Dispatch recovers from transient agent_pane_busy (2x start + 1x prompt)
+        //    and records retries in JSON output, task.dispatched event, and DISPATCH note.
+        let t1_json: Value = serde_json::from_slice(
+            &run_cli(&[
+                "create",
+                "CLI transient pane_busy task",
+                "--repo",
+                "sample-repo",
+                "--acceptance",
+                "- Recovers from agent_pane_busy",
+                "--json",
+            ])
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        let t1_id = t1_json["id"].as_str().ok_or("missing t1 id")?.to_string();
+        {
+            let mut guard = state.lock().unwrap();
+            guard.start_busy_left = 2;
+            guard.prompt_busy_left = 1;
+        }
+
+        let d1_out = run_cli(&["dispatch", &t1_id, "--json"]);
+        if !d1_out.status.success() {
+            return Err(format!(
+                "transient agent_pane_busy dispatch should succeed: {}",
+                String::from_utf8_lossy(&d1_out.stderr)
+            ));
+        }
+        let d1: Value = serde_json::from_slice(&d1_out.stdout).map_err(|e| e.to_string())?;
+        if d1["claim_fencing"] != 1
+            || d1["retries"]["count"] != 3
+            || d1["retries"]["by_error_kind"]["agent_pane_busy"] != 3
+        {
+            return Err(format!("unexpected dispatch retries output: {d1}"));
+        }
+
+        let t1_events: Value = serde_json::from_slice(
+            &run_cli(&[
+                "events",
+                "--entity-type",
+                "task",
+                "--entity-id",
+                &t1_id,
+                "--json",
+            ])
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        let t1_disp = t1_events
+            .as_array()
+            .ok_or("t1 events not array")?
+            .iter()
+            .find(|e| e["kind"] == "task.dispatched")
+            .ok_or("missing task.dispatched for t1")?;
+        if t1_disp["payload"]["retries"]["count"] != 3
+            || t1_disp["payload"]["retries"]["by_error_kind"]["agent_pane_busy"] != 3
+        {
+            return Err(format!(
+                "task.dispatched missing retries breakdown: {t1_disp}"
+            ));
+        }
+
+        // 2. Worker finishes; `review start` ALSO recovers from transient agent_pane_busy
+        //    through the shared start_and_deliver_prompt path and records retries.
+        {
+            let mut guard = state.lock().unwrap();
+            guard.agents.remove(&t1_id);
+            guard.start_busy_left = 2;
+        }
+        let rev_out = run_cli(&["review", "start", &t1_id, "--agent", "codex", "--json"]);
+        if !rev_out.status.success() {
+            return Err(format!(
+                "review start should recover from transient agent_pane_busy: {}",
+                String::from_utf8_lossy(&rev_out.stderr)
+            ));
+        }
+        let rev: Value = serde_json::from_slice(&rev_out.stdout).map_err(|e| e.to_string())?;
+        if rev["outcome"] != "dispatched"
+            || rev["retries"]["count"] != 2
+            || rev["retries"]["by_error_kind"]["agent_pane_busy"] != 2
+        {
+            return Err(format!("unexpected review start retries output: {rev}"));
+        }
+        let t1_events_after_rev: Value = serde_json::from_slice(
+            &run_cli(&[
+                "events",
+                "--entity-type",
+                "task",
+                "--entity-id",
+                &t1_id,
+                "--json",
+            ])
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        let rev_disp = t1_events_after_rev
+            .as_array()
+            .ok_or("t1 review events not array")?
+            .iter()
+            .rfind(|e| e["kind"] == "task.dispatched")
+            .ok_or("missing review task.dispatched")?;
+        if rev_disp["payload"]["mode"] != "verify"
+            || rev_disp["payload"]["retries"]["count"] != 2
+            || rev_disp["payload"]["retries"]["by_error_kind"]["agent_pane_busy"] != 2
+        {
+            return Err(format!(
+                "review task.dispatched missing retries breakdown: {rev_disp}"
+            ));
+        }
+
+        // 3. Persistent agent_pane_busy past the bound fails loudly and releases claim AFTER recording.
+        let t2_json: Value = serde_json::from_slice(
+            &run_cli(&[
+                "create",
+                "CLI persistent pane_busy task",
+                "--repo",
+                "sample-repo",
+                "--json",
+            ])
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        let t2_id = t2_json["id"].as_str().ok_or("missing t2 id")?.to_string();
+        state.lock().unwrap().start_busy_forever = true;
+
+        let d2_out = run_cli(&["dispatch", &t2_id]);
+        if d2_out.status.success() {
+            return Err("persistent agent_pane_busy dispatch unexpectedly succeeded".to_string());
+        }
+        let d2_stderr = String::from_utf8_lossy(&d2_out.stderr);
+        if !d2_stderr.contains("prime was never delivered")
+            || !d2_stderr.contains("agent_pane_busy")
+        {
+            return Err(format!(
+                "expected loud agent_pane_busy failure stderr, got: {d2_stderr}"
+            ));
+        }
+
+        let t2_detail: Value = serde_json::from_slice(&run_cli(&["task", &t2_id, "--json"]).stdout)
+            .map_err(|e| e.to_string())?;
+        if t2_detail["status"] != "needs_me"
+            || t2_detail["claim"]["claimed_by"] != ""
+            || t2_detail["claim"]["fencing"] != 1
+        {
+            return Err(format!("unexpected t2 task state: {t2_detail}"));
+        }
+
+        let t2_events: Value = serde_json::from_slice(
+            &run_cli(&[
+                "events",
+                "--entity-type",
+                "task",
+                "--entity-id",
+                &t2_id,
+                "--json",
+            ])
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        let evs = t2_events.as_array().ok_or("t2 events not array")?;
+        let fail_ev = evs
+            .iter()
+            .find(|e| e["kind"] == "task.dispatch_failed")
+            .ok_or("missing t2 task.dispatch_failed")?;
+        let fail_seq = fail_ev["seq"].as_i64().ok_or("missing fail seq")?;
+        let note_seq = evs
+            .iter()
+            .find(|e| e["kind"] == "task.note_added")
+            .and_then(|e| e["seq"].as_i64())
+            .ok_or("missing t2 task.note_added")?;
+        let unclaim_seq = evs
+            .iter()
+            .find(|e| e["kind"] == "task.unclaimed")
+            .and_then(|e| e["seq"].as_i64())
+            .ok_or("missing t2 task.unclaimed")?;
+        if !(fail_seq < unclaim_seq && note_seq < unclaim_seq) {
+            return Err(format!(
+                "claim released before failure recorded: fail={fail_seq} note={note_seq} unclaim={unclaim_seq}"
+            ));
+        }
+        if fail_ev["payload"]["retries"]["by_error_kind"]["agent_pane_busy"]
+            .as_u64()
+            .is_none_or(|n| n < 1)
+        {
+            return Err(format!(
+                "task.dispatch_failed missing agent_pane_busy retries: {fail_ev}"
+            ));
+        }
+
+        Ok(())
+    })();
+
+    server_task.abort();
+    let _ = fs::remove_dir_all(&tmp);
+    let _ = admin
+        .execute("SELECT pg_advisory_unlock($1)", &[&CLI_TEST_LOCK_KEY])
+        .await;
+
+    if let Err(msg) = res {
+        panic!(
+            "dispatch_and_review_start_retry_agent_pane_busy_and_record_observability_via_cli failed: {msg}"
+        );
+    }
+}

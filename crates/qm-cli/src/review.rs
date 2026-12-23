@@ -3,16 +3,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use qm_herdr::{
-    ensure_agy_trusted_workspace_for_agent, HerdrBackend, HerdrError, OpenPaneRequest,
-    RunningAgent, StartAgentRequest, DEFAULT_AGENT_START_TIMEOUT_MS,
+    ensure_agy_trusted_workspace_for_agent, start_and_deliver_prompt, HerdrBackend, HerdrError,
+    OpenPaneRequest, ReadinessPolicy, RunningAgent, StartAgentRequest,
+    DEFAULT_AGENT_START_TIMEOUT_MS,
 };
 use qm_store::{
     agent_name_for_task, is_live_worker_status, is_valid_head_sha, require_head_sha,
     resolve_repo_path, resolve_role_instructions, reviewer_agent_name_for_task, short_title,
-    validate_agent_kind, DispatchMode, DomainError, DoorbellOutcome, QmConfig, RecordDispatchInput,
-    RequestReviewInput, RequestReviewOutcome, ReviewAskInput, ReviewAskResult, ReviewLoop,
-    ReviewVerdictInput, ReviewVerdictResult, StoreError, TaskCleanupReport, WriteStore,
-    DEFAULT_REVIEWER_ROLE, QM_WORKER_TASK_ENV,
+    validate_agent_kind, DispatchMode, DispatchRetrySummary, DomainError, DoorbellOutcome,
+    QmConfig, RecordDispatchInput, RequestReviewInput, RequestReviewOutcome, ReviewAskInput,
+    ReviewAskResult, ReviewLoop, ReviewVerdictInput, ReviewVerdictResult, StoreError,
+    TaskCleanupReport, WriteStore, DEFAULT_REVIEWER_ROLE, QM_WORKER_TASK_ENV,
 };
 use serde::Serialize;
 
@@ -119,6 +120,8 @@ pub struct ReviewStartOutput {
     pub focused: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loop_state: Option<ReviewLoop>,
+    #[serde(default, skip_serializing_if = "DispatchRetrySummary::is_empty")]
+    pub retries: DispatchRetrySummary,
 }
 
 /// Structured output returned by `quartermaster-rs review ask <id>`.
@@ -158,6 +161,26 @@ pub async fn execute_review_start(
     state_dir: &Path,
     herdr: &dyn HerdrBackend,
     req: &ReviewStartRequest,
+) -> Result<ReviewStartOutput, CliError> {
+    execute_review_start_with_policy(
+        writer,
+        cfg,
+        state_dir,
+        herdr,
+        req,
+        ReadinessPolicy::from_env(),
+    )
+    .await
+}
+
+/// Variant of [`execute_review_start`] accepting an explicit [`ReadinessPolicy`].
+pub async fn execute_review_start_with_policy(
+    writer: &WriteStore,
+    cfg: &QmConfig,
+    state_dir: &Path,
+    herdr: &dyn HerdrBackend,
+    req: &ReviewStartRequest,
+    readiness: ReadinessPolicy,
 ) -> Result<ReviewStartOutput, CliError> {
     if req.notes_limit < 0 {
         return Err(
@@ -215,6 +238,7 @@ pub async fn execute_review_start(
                 dispatch_event_id: None,
                 focused: false,
                 loop_state: existing_loop,
+                retries: DispatchRetrySummary::default(),
             });
         }
         Ok(_) => {}
@@ -320,9 +344,10 @@ pub async fn execute_review_start(
                     pane_id: Some(running_rev.pane_id),
                     tab_id: non_empty_opt(&running_rev.tab_id),
                     workdir: running_rev.cwd,
-                    dispatch_event_id: verify_dispatch.map(|d| d.event_id),
+                    dispatch_event_id: verify_dispatch.as_ref().map(|d| d.event_id.clone()),
                     focused: req.focus,
                     loop_state: existing_loop,
+                    retries: verify_dispatch.map(|d| d.retries).unwrap_or_default(),
                 });
             }
         }
@@ -365,6 +390,7 @@ pub async fn execute_review_start(
             dispatch_event_id: None,
             focused: false,
             loop_state: Some(round_res.loop_state),
+            retries: DispatchRetrySummary::default(),
         });
     }
 
@@ -389,6 +415,7 @@ pub async fn execute_review_start(
             dispatch_event_id: None,
             focused: false,
             loop_state: Some(round_res.loop_state),
+            retries: DispatchRetrySummary::default(),
         });
     }
 
@@ -450,17 +477,16 @@ pub async fn execute_review_start(
         .await?;
 
     let args = cfg.agent_args(&kind, model.as_deref());
-    let _started = herdr
-        .start_agent(&StartAgentRequest {
-            agent_name: final_agent_name.clone(),
-            kind: kind.clone(),
-            pane_id: opened.pane_id.clone(),
-            args,
-            timeout_ms: DEFAULT_AGENT_START_TIMEOUT_MS,
-        })
-        .await?;
-
-    herdr.prompt_agent(&final_agent_name, &brief_text).await?;
+    let start_req = StartAgentRequest {
+        agent_name: final_agent_name.clone(),
+        kind: kind.clone(),
+        pane_id: opened.pane_id.clone(),
+        args,
+        timeout_ms: DEFAULT_AGENT_START_TIMEOUT_MS,
+    };
+    let launch_outcome = start_and_deliver_prompt(herdr, &start_req, &brief_text, readiness)
+        .await
+        .map_err(|launch_err| launch_err.error)?;
 
     let record = writer
         .record_dispatch(&RecordDispatchInput {
@@ -476,6 +502,7 @@ pub async fn execute_review_start(
             worktree_path: workdir_str.clone(),
             branch: branch.clone(),
             claim_fencing: task.claim.fencing,
+            retries: launch_outcome.retries,
             now: None,
         })
         .await?;
@@ -500,6 +527,7 @@ pub async fn execute_review_start(
         dispatch_event_id: Some(record.event_id),
         focused: req.focus,
         loop_state: Some(round_res.loop_state),
+        retries: record.retries,
     })
 }
 

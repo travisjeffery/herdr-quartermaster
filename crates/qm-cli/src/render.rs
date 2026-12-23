@@ -222,9 +222,18 @@ pub fn render_task_detail(task: &TaskDetail) -> String {
             .as_deref()
             .map(|m| format!(" model={m}"))
             .unwrap_or_default();
+        let retries_part = if disp.retries.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "  retries={}({})",
+                disp.retries.count,
+                disp.retries.format_breakdown()
+            )
+        };
         let _ = writeln!(
             out,
-            "Dispatch: {} ({}){}  workspace={}  pane={}  worktree={}  branch={}",
+            "Dispatch: {} ({}){}  workspace={}  pane={}  worktree={}  branch={}{retries_part}",
             disp.agent_kind,
             disp.mode.as_str(),
             model_part,
@@ -1515,9 +1524,18 @@ pub fn render_prime(data: &PrimeData) -> String {
             .as_deref()
             .map(|m| format!(" model={m}"))
             .unwrap_or_default();
+        let retries_part = if disp.retries.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "  retries={}({})",
+                disp.retries.count,
+                disp.retries.format_breakdown()
+            )
+        };
         let _ = writeln!(
             out,
-            "Dispatch:  {} ({}){}  workspace={}  pane={}  worktree={}  branch={}",
+            "Dispatch:  {} ({}){}  workspace={}  pane={}  worktree={}  branch={}{retries_part}",
             disp.agent_kind,
             disp.mode.as_str(),
             model_part,
@@ -1883,6 +1901,14 @@ pub fn render_dispatch_output(out_data: &DispatchOutput) -> String {
     }
     if let Some(ev) = &out_data.event_id {
         let _ = writeln!(out, "  event:     {ev}");
+    }
+    if !out_data.retries.is_empty() {
+        let _ = writeln!(
+            out,
+            "  retries:   {} ({})",
+            out_data.retries.count,
+            out_data.retries.format_breakdown()
+        );
     }
     if let Some(attach_ev) = &out_data.attach_event_id {
         let _ = writeln!(out, "  attach:    {attach_ev}");
@@ -2439,6 +2465,14 @@ pub fn render_review_start_output(out_data: &ReviewStartOutput) -> String {
             }
             if let Some(ref ev) = out_data.dispatch_event_id {
                 let _ = writeln!(out, "  event:     {ev}");
+            }
+            if !out_data.retries.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "  retries:   {} ({})",
+                    out_data.retries.count,
+                    out_data.retries.format_breakdown()
+                );
             }
         }
         ReviewStartOutcome::Recorded => {

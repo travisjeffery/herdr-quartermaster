@@ -12,18 +12,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use qm_herdr::{
-    ensure_agy_trusted_workspace_for_agent, prepare_task_worktree, HerdrBackend, HerdrError,
-    OpenPaneRequest, StartAgentRequest, WorktreePrep, DEFAULT_AGENT_START_TIMEOUT_MS,
+    ensure_agy_trusted_workspace_for_agent, prepare_task_worktree, start_and_deliver_prompt,
+    HerdrBackend, HerdrError, OpenPaneRequest, ReadinessPolicy, StartAgentRequest, WorktreePrep,
+    DEFAULT_AGENT_START_TIMEOUT_MS,
 };
 use qm_store::{
     agent_name_for_task, clean_labels, expand_home, is_valid_schedule_name, resolve_repo_path,
     resolve_role_instructions, short_title, split_schedule_acceptance, validate_claim_ttl,
-    ActiveScheduleTask, ClaimTaskInput, ConfigError, CreateTaskInput, DispatchMode, DomainError,
-    PrimeData, QmConfig, RecordDispatchInput, RecordScheduleRunInput, ScheduleConfig, ScheduleRun,
-    ScheduleTaskCreation, Store, StoreError, UnclaimTaskInput, WriteStore,
-    DEFAULT_PRIME_NOTES_LIMIT, DEFAULT_TASK_PRIORITY, QM_WORKER_TASK_ENV, SCHEDULE_LABEL_PREFIX,
-    SCHEDULE_OUTCOME_CREATED, SCHEDULE_OUTCOME_DISABLED, SCHEDULE_OUTCOME_DISPATCHED,
-    SCHEDULE_OUTCOME_ERROR, SCHEDULE_OUTCOME_SKIPPED_ACTIVE,
+    ActiveScheduleTask, ClaimTaskInput, ConfigError, CreateTaskInput, DispatchMode,
+    DispatchRetrySummary, DomainError, PrimeData, QmConfig, RecordDispatchInput,
+    RecordScheduleRunInput, ScheduleConfig, ScheduleRun, ScheduleTaskCreation, Store, StoreError,
+    UnclaimTaskInput, WriteStore, DEFAULT_PRIME_NOTES_LIMIT, DEFAULT_TASK_PRIORITY,
+    QM_WORKER_TASK_ENV, SCHEDULE_LABEL_PREFIX, SCHEDULE_OUTCOME_CREATED, SCHEDULE_OUTCOME_DISABLED,
+    SCHEDULE_OUTCOME_DISPATCHED, SCHEDULE_OUTCOME_ERROR, SCHEDULE_OUTCOME_SKIPPED_ACTIVE,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -198,6 +199,8 @@ pub struct ScheduleRunOutput {
     pub run: Option<ScheduleRun>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "DispatchRetrySummary::is_empty")]
+    pub retries: DispatchRetrySummary,
 }
 
 /// Resolves one named schedule definition from `[schedules.<name>]` in `cfg`
@@ -368,6 +371,7 @@ pub async fn execute_schedule_dry_run(
             branch: None,
             run: None,
             reason: Some("schedule is disabled in config (pass --force to override)".to_string()),
+            retries: DispatchRetrySummary::default(),
         });
     }
 
@@ -390,6 +394,7 @@ pub async fn execute_schedule_dry_run(
                 "active task {} ({}) already carries {}{}",
                 active.id, active.status, SCHEDULE_LABEL_PREFIX, sched.name
             )),
+            retries: DispatchRetrySummary::default(),
         });
     }
 
@@ -429,6 +434,7 @@ pub async fn execute_schedule_dry_run(
         branch: None,
         run: None,
         reason: Some(reason),
+        retries: DispatchRetrySummary::default(),
     })
 }
 
@@ -452,6 +458,33 @@ pub async fn execute_schedule_run(
     herdr: &dyn HerdrBackend,
     worktrees: &dyn ScheduleWorktreePreparer,
     req: &ScheduleRunRequest,
+) -> Result<ScheduleRunOutput, RunnerError> {
+    execute_schedule_run_with_policy(
+        writer,
+        cfg,
+        schedules_dir,
+        state_dir,
+        worktree_root,
+        herdr,
+        worktrees,
+        req,
+        ReadinessPolicy::from_env(),
+    )
+    .await
+}
+
+/// Variant of [`execute_schedule_run`] accepting an explicit [`ReadinessPolicy`].
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_schedule_run_with_policy(
+    writer: &WriteStore,
+    cfg: &QmConfig,
+    schedules_dir: &Path,
+    state_dir: &Path,
+    worktree_root: &Path,
+    herdr: &dyn HerdrBackend,
+    worktrees: &dyn ScheduleWorktreePreparer,
+    req: &ScheduleRunRequest,
+    readiness: ReadinessPolicy,
 ) -> Result<ScheduleRunOutput, RunnerError> {
     if req.notes_limit < 0 {
         return Err(
@@ -497,6 +530,7 @@ pub async fn execute_schedule_run(
             branch: None,
             run: Some(run),
             reason: Some("schedule is disabled in config (pass --force to override)".to_string()),
+            retries: DispatchRetrySummary::default(),
         });
     }
 
@@ -544,6 +578,7 @@ pub async fn execute_schedule_run(
                     "active task {} ({}) already carries {}{}",
                     active.id, active.status, SCHEDULE_LABEL_PREFIX, sched.name
                 )),
+                retries: DispatchRetrySummary::default(),
             });
         }
         ScheduleTaskCreation::Created(task) => *task,
@@ -579,6 +614,7 @@ pub async fn execute_schedule_run(
             branch: None,
             run: Some(run),
             reason: Some("created open task (auto_dispatch disabled)".to_string()),
+            retries: DispatchRetrySummary::default(),
         });
     }
 
@@ -609,27 +645,34 @@ pub async fn execute_schedule_run(
         claim_res.fencing,
         req.focus,
         req.notes_limit,
+        readiness,
     )
     .await;
 
     match launch_res {
         Ok(dispatched) => {
+            let mut state_json = json!({
+                "agent_name": dispatched.agent_name,
+                "agent_kind": dispatched.agent_kind,
+                "model": dispatched.model,
+                "workspace_id": dispatched.workspace_id,
+                "pane_id": dispatched.pane_id,
+                "workdir": dispatched.workdir,
+                "branch": dispatched.branch,
+                "role": sched.role,
+                "uses_worktree": sched.uses_worktree,
+            });
+            if !dispatched.retries.is_empty() {
+                if let Some(obj) = state_json.as_object_mut() {
+                    obj.insert("retries".to_string(), json!(dispatched.retries));
+                }
+            }
             let run = writer
                 .record_schedule_run(&RecordScheduleRunInput {
                     name: sched.name.clone(),
                     outcome: SCHEDULE_OUTCOME_DISPATCHED.to_string(),
                     task_id: Some(task.id.clone()),
-                    state_json: json!({
-                        "agent_name": dispatched.agent_name,
-                        "agent_kind": dispatched.agent_kind,
-                        "model": dispatched.model,
-                        "workspace_id": dispatched.workspace_id,
-                        "pane_id": dispatched.pane_id,
-                        "workdir": dispatched.workdir,
-                        "branch": dispatched.branch,
-                        "role": sched.role,
-                        "uses_worktree": sched.uses_worktree,
-                    }),
+                    state_json,
                     actor: runner_actor,
                     now: None,
                 })
@@ -653,9 +696,11 @@ pub async fn execute_schedule_run(
                 },
                 run: Some(run),
                 reason: None,
+                retries: dispatched.retries,
             })
         }
-        Err(err) => {
+        Err(ScheduleLaunchError { err, retries }) => {
+            let err = *err;
             if claim_res.acquired_new_claim {
                 let _ = writer
                     .unclaim_task(&UnclaimTaskInput {
@@ -665,19 +710,39 @@ pub async fn execute_schedule_run(
                     })
                     .await;
             }
+            let mut state_json = json!({
+                "error": err.to_string(),
+            });
+            if !retries.is_empty() {
+                if let Some(obj) = state_json.as_object_mut() {
+                    obj.insert("retries".to_string(), json!(retries));
+                }
+            }
             let _ = writer
                 .record_schedule_run(&RecordScheduleRunInput {
                     name: sched.name.clone(),
                     outcome: SCHEDULE_OUTCOME_ERROR.to_string(),
                     task_id: Some(task.id.clone()),
-                    state_json: json!({
-                        "error": err.to_string(),
-                    }),
+                    state_json,
                     actor: runner_actor,
                     now: None,
                 })
                 .await;
             Err(err)
+        }
+    }
+}
+
+struct ScheduleLaunchError {
+    err: Box<RunnerError>,
+    retries: DispatchRetrySummary,
+}
+
+impl<E: Into<RunnerError>> From<E> for ScheduleLaunchError {
+    fn from(err: E) -> Self {
+        Self {
+            err: Box::new(err.into()),
+            retries: DispatchRetrySummary::default(),
         }
     }
 }
@@ -690,6 +755,7 @@ struct DispatchedSchedulePane {
     pane_id: String,
     workdir: String,
     branch: String,
+    retries: DispatchRetrySummary,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -708,7 +774,8 @@ async fn launch_scheduled_task(
     fencing: i64,
     focus: bool,
     notes_limit: i64,
-) -> Result<DispatchedSchedulePane, RunnerError> {
+    readiness: ReadinessPolicy,
+) -> Result<DispatchedSchedulePane, ScheduleLaunchError> {
     let (workdir, branch, readonly_repo_ref) = if sched.uses_worktree {
         let (_label, repo_path) = resolve_repo_path(cfg, sched.repo.as_deref())?;
         if !repo_path.is_dir() {
@@ -788,17 +855,19 @@ async fn launch_scheduled_task(
         .await?;
 
     let args = cfg.agent_args(&sched.agent_kind, sched.model.as_deref());
-    let _started = herdr
-        .start_agent(&StartAgentRequest {
-            agent_name: agent_name.to_string(),
-            kind: sched.agent_kind.clone(),
-            pane_id: opened.pane_id.clone(),
-            args,
-            timeout_ms: DEFAULT_AGENT_START_TIMEOUT_MS,
-        })
-        .await?;
-
-    herdr.prompt_agent(agent_name, &brief_text).await?;
+    let start_req = StartAgentRequest {
+        agent_name: agent_name.to_string(),
+        kind: sched.agent_kind.clone(),
+        pane_id: opened.pane_id.clone(),
+        args,
+        timeout_ms: DEFAULT_AGENT_START_TIMEOUT_MS,
+    };
+    let launch_outcome = start_and_deliver_prompt(herdr, &start_req, &brief_text, readiness)
+        .await
+        .map_err(|launch_err| ScheduleLaunchError {
+            err: Box::new(launch_err.error.into()),
+            retries: launch_err.retries,
+        })?;
 
     let _record = writer
         .record_dispatch(&RecordDispatchInput {
@@ -814,6 +883,7 @@ async fn launch_scheduled_task(
             worktree_path: workdir.clone(),
             branch: branch.clone(),
             claim_fencing: fencing,
+            retries: launch_outcome.retries.clone(),
             now: None,
         })
         .await?;
@@ -826,6 +896,7 @@ async fn launch_scheduled_task(
         pane_id: opened.pane_id,
         workdir,
         branch,
+        retries: launch_outcome.retries,
     })
 }
 

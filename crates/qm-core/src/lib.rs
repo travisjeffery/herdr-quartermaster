@@ -97,11 +97,12 @@ pub use models::{
 pub use prime::{
     format_dispatch_attach_note, format_dispatch_failed_note, format_dispatch_note,
     sort_prime_dependencies, ActiveDispatch, AttachDispatchResult, AttachFenceState,
-    AttachFenceStatus, DispatchFailureRecord, DispatchMode, DispatchRecord, PrimeData,
-    PrimeDependency, RecordDispatchAttachInput, RecordDispatchFailureInput, RecordDispatchInput,
-    TaskRelationSummary, VerifyPrimeData, WorkerIdentity, DEFAULT_PRIME_CHILDREN_LIMIT,
-    DEFAULT_PRIME_NOTES_LIMIT, DISPATCH_FAILED_NOTE_PREFIX, DISPATCH_NOTE_PREFIX,
-    EVENT_TASK_DISPATCHED, EVENT_TASK_DISPATCH_ATTACHED, EVENT_TASK_DISPATCH_FAILED,
+    AttachFenceStatus, DispatchFailureRecord, DispatchMode, DispatchRecord, DispatchRetrySummary,
+    PrimeData, PrimeDependency, RecordDispatchAttachInput, RecordDispatchFailureInput,
+    RecordDispatchInput, TaskRelationSummary, VerifyPrimeData, WorkerIdentity,
+    DEFAULT_PRIME_CHILDREN_LIMIT, DEFAULT_PRIME_NOTES_LIMIT, DISPATCH_FAILED_NOTE_PREFIX,
+    DISPATCH_NOTE_PREFIX, EVENT_TASK_DISPATCHED, EVENT_TASK_DISPATCH_ATTACHED,
+    EVENT_TASK_DISPATCH_FAILED,
 };
 pub use review::{
     format_review_question_note, format_review_request_note, format_review_verdict_note,

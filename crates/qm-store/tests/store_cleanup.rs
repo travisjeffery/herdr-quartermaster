@@ -181,6 +181,7 @@ async fn cleanup_store_records_outcomes_without_altering_task_verdict_or_dispatc
             worktree_path: "/data/worktrees/herdr-quartermaster/t-one".to_string(),
             branch: "tj/one".to_string(),
             claim_fencing: cl1.fencing,
+            retries: Default::default(),
             now: None,
         })
         .await
@@ -199,6 +200,7 @@ async fn cleanup_store_records_outcomes_without_altering_task_verdict_or_dispatc
             worktree_path: "/data/worktrees/herdr-quartermaster/t-one".to_string(),
             branch: "tj/one".to_string(),
             claim_fencing: cl1.fencing,
+            retries: Default::default(),
             now: None,
         })
         .await
@@ -228,6 +230,7 @@ async fn cleanup_store_records_outcomes_without_altering_task_verdict_or_dispatc
             worktree_path: "/data/worktrees/herdr-quartermaster/t-active".to_string(),
             branch: "tj/active".to_string(),
             claim_fencing: cl_act.fencing,
+            retries: Default::default(),
             now: None,
         })
         .await
@@ -451,6 +454,7 @@ async fn cleanup_store_suppresses_unchanged_duplicates_and_surfaces_pending_clea
                     worktree_path: wt.to_string(),
                     branch: format!("tj/{}", task.id),
                     claim_fencing: cl.fencing,
+                    retries: Default::default(),
                     now: None,
                 })
                 .await

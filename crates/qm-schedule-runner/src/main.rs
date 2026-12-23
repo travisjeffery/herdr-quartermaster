@@ -216,6 +216,14 @@ fn render_run_output(out: &ScheduleRunOutput) -> String {
     if let Some(ref br) = out.branch {
         let _ = writeln!(s, "  branch:    {br}");
     }
+    if !out.retries.is_empty() {
+        let _ = writeln!(
+            s,
+            "  retries:   {} ({})",
+            out.retries.count,
+            out.retries.format_breakdown()
+        );
+    }
     s
 }
 

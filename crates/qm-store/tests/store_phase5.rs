@@ -674,6 +674,7 @@ async fn review_loop_self_review_refusal_reviewer_ask_findings_attestation_and_v
             worktree_path: "/tmp/wt1".to_string(),
             branch: "tj/retry".to_string(),
             claim_fencing: claimed.claim.fencing,
+            retries: Default::default(),
             now: None,
         })
         .await

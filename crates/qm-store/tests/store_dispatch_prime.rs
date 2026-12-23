@@ -541,6 +541,7 @@ async fn dispatch_store_refusals_claim_fencing_and_recording() {
             worktree_path: "/data/worktrees/demo/t-demo".to_string(),
             branch: "tj/t-demo".to_string(),
             claim_fencing: claimed.fencing,
+            retries: Default::default(),
             now: None,
         })
         .await
@@ -628,6 +629,7 @@ async fn attach_dispatch_matches_clean_shape_preserves_fencing_and_records_fence
             worktree_path: "/data/worktrees/demo/clean".to_string(),
             branch: "tj/clean".to_string(),
             claim_fencing: clean_claim.fencing,
+            retries: Default::default(),
             now: None,
         })
         .await
@@ -670,6 +672,7 @@ async fn attach_dispatch_matches_clean_shape_preserves_fencing_and_records_fence
             claim_fencing: fail_claim.fencing,
             stage: "readiness".to_string(),
             attempts: 3,
+            retries: Default::default(),
             error: "agent_not_ready".to_string(),
             now: None,
         })
@@ -710,6 +713,7 @@ async fn attach_dispatch_matches_clean_shape_preserves_fencing_and_records_fence
                 worktree_path: "/data/worktrees/demo/recover".to_string(),
                 branch: "tj/recover".to_string(),
                 claim_fencing: 0,
+                retries: Default::default(),
                 now: None,
             },
             ttl_seconds: None,
@@ -846,6 +850,7 @@ async fn attach_dispatch_matches_clean_shape_preserves_fencing_and_records_fence
                 worktree_path: "/data/worktrees/demo/manual".to_string(),
                 branch: "tj/manual".to_string(),
                 claim_fencing: 0,
+                retries: Default::default(),
                 now: None,
             },
             ttl_seconds: None,
@@ -894,6 +899,7 @@ async fn attach_dispatch_matches_clean_shape_preserves_fencing_and_records_fence
                 worktree_path: "/data/worktrees/demo/bystander".to_string(),
                 branch: "tj/bystander".to_string(),
                 claim_fencing: 0,
+                retries: Default::default(),
                 now: None,
             },
             ttl_seconds: None,
@@ -919,6 +925,7 @@ async fn attach_dispatch_matches_clean_shape_preserves_fencing_and_records_fence
                 worktree_path: "/data/worktrees/demo/recover".to_string(),
                 branch: "tj/bystander".to_string(),
                 claim_fencing: 0,
+                retries: Default::default(),
                 now: None,
             },
             ttl_seconds: None,
