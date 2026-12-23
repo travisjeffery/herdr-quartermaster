@@ -3,9 +3,10 @@ use std::time::SystemTime;
 
 use qm_core::{
     advisory_lock_id, format_cleanup_note, format_system_time_rfc3339, require_task_id,
-    truncate_to_micros, ActiveDispatch, CleanupEventSummary, CleanupOverallOutcome,
-    ClosedDispatchedTask, DispatchRecord, DomainError, RecordCleanupInput, RecordedCleanup,
-    EVENT_TASK_CLEANUP, EVENT_TASK_DISPATCHED,
+    summarize_pending_cleanup_reason, truncate_to_micros, ActiveDispatch, BranchCleanupOutcome,
+    CleanupEventSummary, CleanupOutcomeFingerprint, CleanupOverallOutcome, ClosedDispatchedTask,
+    DispatchRecord, DomainError, HerdrCleanupOutcome, PendingCleanupTask, RecordCleanupInput,
+    RecordedCleanup, WorktreeCleanupOutcome, EVENT_TASK_CLEANUP, EVENT_TASK_DISPATCHED,
 };
 use serde_json::{json, Value};
 use tokio_postgres::{IsolationLevel, Transaction};
@@ -91,12 +92,17 @@ impl WriteStore {
     /// recording the outcome of a post-close, standalone, or sweep cleanup
     /// attempt.
     ///
+    /// Suppresses duplicate recording when the attempt performed no mutations
+    /// and its canonical per-dispatch outcome fingerprint matches the latest
+    /// recorded `task.cleanup` event for the task, returning `Ok(None)` without
+    /// inserting any event or note.
+    ///
     /// Never modifies or deletes `qm.tasks`, `qm.close_verdicts`, prior notes,
     /// or prior `task.dispatched` events.
     pub async fn record_cleanup(
         &self,
         input: &RecordCleanupInput,
-    ) -> Result<RecordedCleanup, StoreError> {
+    ) -> Result<Option<RecordedCleanup>, StoreError> {
         let task_id = require_task_id(&input.task_id, "task id")?;
         let actor = input.actor.trim();
         let now = truncate_to_micros(input.now.unwrap_or_else(SystemTime::now));
@@ -130,6 +136,21 @@ impl WriteStore {
         if exists.is_none() {
             tx.rollback().await.ok();
             return Err(StoreError::TaskNotFound(task_id));
+        }
+
+        if !input.report.has_mutation() {
+            if let Some(prev) = load_latest_cleanup_event_tx(&tx, &task_id).await? {
+                let incoming_fp = input.report.outcome_fingerprint();
+                let same_fingerprint = prev.fingerprint.as_ref() == Some(&incoming_fp);
+                let redundant_already_clean = prev.dispatch_event_id
+                    == input.report.dispatch_event_id
+                    && prev.outcome.is_clean_terminal()
+                    && input.report.outcome.is_clean_terminal();
+                if same_fingerprint || redundant_already_clean {
+                    tx.rollback().await.ok();
+                    return Ok(None);
+                }
+            }
         }
 
         let payload = json!({
@@ -202,12 +223,12 @@ impl WriteStore {
             source,
         })?;
 
-        Ok(RecordedCleanup {
+        Ok(Some(RecordedCleanup {
             event_id,
             note_id,
             note_seq,
             recorded_at,
-        })
+        }))
     }
 }
 
@@ -509,12 +530,73 @@ async fn load_latest_cleanup_event_tx(
     ))
 }
 
-fn decode_cleanup_event(
-    event_id: String,
-    actor: String,
-    raw_payload: &str,
-    created_at: SystemTime,
-) -> Option<CleanupEventSummary> {
+/// Loads closed tasks whose latest recorded `task.cleanup` event is still
+/// pending retry (`skipped_live_worker`, `partial`, or `failed`), ordered
+/// most-recently-closed first. Used by `Store::catchup`.
+pub(crate) async fn load_pending_cleanups_tx(
+    tx: &Transaction<'_>,
+) -> Result<Vec<PendingCleanupTask>, StoreError> {
+    let rows = tx
+        .query(
+            "SELECT t.id, t.title, t.repo, t.closed_at, \
+                    lc.event_id, lc.payload::text, lc.created_at \
+             FROM qm.tasks t \
+             JOIN ( \
+                 SELECT DISTINCT ON (entity_id) entity_id, event_id, payload, created_at \
+                 FROM qm.events \
+                 WHERE entity_type = 'task' \
+                   AND kind = $1 \
+                 ORDER BY entity_id, seq DESC \
+             ) lc ON lc.entity_id = t.id \
+             WHERE t.status = 'closed' \
+             ORDER BY t.closed_at DESC NULLS LAST, t.id ASC",
+            &[&EVENT_TASK_CLEANUP],
+        )
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "load pending cleanups for catchup",
+            source,
+        })?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let task_id: String = row.get(0);
+        let title: String = row.get(1);
+        let repo: Option<String> = row.get(2);
+        let closed_at: Option<SystemTime> = row.get(3);
+        let event_id: String = row.get(4);
+        let raw_payload: String = row.get(5);
+        let created_at: SystemTime = row.get(6);
+
+        let Some(decoded) = decode_cleanup_payload(&raw_payload) else {
+            continue;
+        };
+        if !decoded.outcome.is_pending_cleanup() {
+            continue;
+        }
+        out.push(PendingCleanupTask {
+            task_id,
+            title,
+            repo,
+            closed_at: closed_at.map(format_system_time_rfc3339),
+            outcome: decoded.outcome,
+            cleaned_at: format_system_time_rfc3339(created_at),
+            event_id,
+            dispatch_event_id: decoded.dispatch_event_id,
+            reason: decoded.pending_reason,
+        });
+    }
+    Ok(out)
+}
+
+struct DecodedCleanupPayload {
+    outcome: CleanupOverallOutcome,
+    dispatch_event_id: Option<String>,
+    fingerprint: Option<CleanupOutcomeFingerprint>,
+    pending_reason: Option<String>,
+}
+
+fn decode_cleanup_payload(raw_payload: &str) -> Option<DecodedCleanupPayload> {
     let payload: Value = serde_json::from_str(raw_payload).ok()?;
     let outcome: CleanupOverallOutcome = serde_json::from_value(payload.get("outcome")?.clone())
         .unwrap_or(CleanupOverallOutcome::Failed);
@@ -523,11 +605,52 @@ fn decode_cleanup_event(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(ToString::to_string);
+
+    let herdr: Option<Vec<HerdrCleanupOutcome>> = payload
+        .get("herdr")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let worktree: Option<WorktreeCleanupOutcome> = payload
+        .get("worktree")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let branch: Option<BranchCleanupOutcome> = payload
+        .get("branch")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+
+    let (fingerprint, pending_reason) = match (herdr, worktree, branch) {
+        (Some(h), Some(w), Some(b)) => (
+            Some(CleanupOutcomeFingerprint::from_parts(
+                dispatch_event_id.as_deref(),
+                outcome,
+                &h,
+                &w,
+                &b,
+            )),
+            summarize_pending_cleanup_reason(&h, &w, &b),
+        ),
+        _ => (None, None),
+    };
+
+    Some(DecodedCleanupPayload {
+        outcome,
+        dispatch_event_id,
+        fingerprint,
+        pending_reason,
+    })
+}
+
+fn decode_cleanup_event(
+    event_id: String,
+    actor: String,
+    raw_payload: &str,
+    created_at: SystemTime,
+) -> Option<CleanupEventSummary> {
+    let decoded = decode_cleanup_payload(raw_payload)?;
     Some(CleanupEventSummary {
         event_id,
         cleaned_at: format_system_time_rfc3339(created_at),
         actor,
-        dispatch_event_id,
-        outcome,
+        dispatch_event_id: decoded.dispatch_event_id,
+        outcome: decoded.outcome,
+        fingerprint: decoded.fingerprint,
     })
 }

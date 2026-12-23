@@ -112,16 +112,23 @@ Cleanup tears down the live machinery recorded by `dispatch` (and `dispatch
    items are retryable (refuses non-closed tasks). `--dry-run` is strictly
    read-only and reports what would happen without mutating Herdr, git, or the
    store.
-3. **Sweep mode (backlog / optional future timer):**
+3. **Sweep mode and hourly systemd timer:**
    ```sh
    quartermaster-rs cleanup --sweep [--dry-run] [--repo KEY] [--limit N] [--actor ACTOR] [--json]
    ```
    Finds closed tasks whose recorded dispatches still have live Herdr or git
    machinery. `--dry-run` previews candidates without changing anything;
-   without `--dry-run`, applies the same rails to each candidate. If scheduled
-   later, it can run as a one-shot systemd timer invoking
-   `quartermaster cleanup --sweep` (no systemd unit is installed or enabled by
-   default).
+   without `--dry-run`, applies the same rails to each candidate. Deferred
+   cleanups (such as `skipped_live_worker`, which is the normal case when an
+   interactive harness session stays sitting at its prompt after finishing)
+   are retried automatically by the oneshot systemd user timer/service pair
+   `systemd/quartermaster-cleanup-sweep.{timer,service}` (`OnCalendar=hourly`,
+   `Persistent=true`, invoking `%h/.local/bin/quartermaster cleanup --sweep`),
+   with no daemon or polling loop. `quartermaster catchup` surfaces closed
+   tasks whose latest cleanup outcome is still pending retry
+   (`skipped_live_worker`, `partial`, or `failed`) in a dedicated
+   `Pending cleanups` section (`pending_cleanups` / `pending_cleanups_count`
+   in `--json`).
 
 #### Safety rails and recording
 
@@ -146,13 +153,19 @@ Cleanup tears down the live machinery recorded by `dispatch` (and `dispatch
   `--force`), and local task branches are deleted only when strictly merged
   and after their worktree is removed (never protected branches or branches
   checked out elsewhere).
-- **Failure policy, preservation, and idempotency:** every non-noop attempt
+- **Failure policy, preservation, and idempotency:** every changed attempt
   appends a `task.cleanup` event (referencing the recorded `dispatch_event_id`)
   and a single-line `CLEANUP:` note (introducing zero `PR:`/`RUN:`/`RAN:`
   evidence pointers) without modifying or deleting the task row, close
   verdict, prior notes, prior events, or `task.dispatched` record.
-  Already-gone workspaces, panes, worktrees, and branches count as success,
-  and a second cleanup run on an already-clean task is a clean no-op.
+  Repeated runs whose per-dispatch outcome fingerprint is unchanged (for
+  example, consecutive hourly sweeps observing the same `skipped_live_worker`,
+  `preserved`, or unchanged `failed` state with no mutations) suppress
+  duplicate recording and append zero new events or notes; a changed outcome
+  (such as `skipped_live_worker` -> `cleaned`, `preserved`, or `failed` with
+  a new reason) is recorded exactly once. Already-gone workspaces, panes,
+  worktrees, and branches count as success, and a second cleanup run on an
+  already-clean task is a clean no-op.
 
 ## Session hook shapes (cutover reference)
 

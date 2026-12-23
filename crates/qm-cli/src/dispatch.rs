@@ -2442,6 +2442,8 @@ mod tests {
             other_open_decisions: vec![],
             active_review_loops: vec![],
             active_dispatches: vec![],
+            pending_cleanups_count: 0,
+            pending_cleanups: vec![],
             overdue_handoffs: vec![],
             recent_sibling_activity: vec![SiblingActivityItem {
                 seq: 42,

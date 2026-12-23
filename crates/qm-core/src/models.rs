@@ -4,6 +4,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::cleanup::PendingCleanupTask;
 use crate::close::{PendingAttestation, TaskEvaluationEntry};
 use crate::error::DomainError;
 use crate::messages::{Message, SiblingActivityItem};
@@ -424,6 +425,10 @@ pub struct CatchupData {
     pub active_review_loops: Vec<ReviewLoopSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_dispatches: Vec<ActiveDispatch>,
+    #[serde(default)]
+    pub pending_cleanups_count: usize,
+    #[serde(default)]
+    pub pending_cleanups: Vec<PendingCleanupTask>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overdue_handoffs: Vec<Message>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

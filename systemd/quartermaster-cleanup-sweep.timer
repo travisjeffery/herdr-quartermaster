@@ -1,0 +1,11 @@
+[Unit]
+Description=quartermaster: hourly sweep of deferred post-close cleanups
+
+[Timer]
+OnCalendar=hourly
+# A sweep missed while the machine slept or was off runs at the next boot.
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

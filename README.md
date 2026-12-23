@@ -39,7 +39,13 @@ systemd schedule units are Linux-shaped).
   and dirty or unmerged worktrees are preserved in place and recorded on the
   task. `quartermaster cleanup <id>` retries or cleans an already-closed
   task, and `quartermaster cleanup --sweep [--dry-run]` lists or cleans
-  closed tasks whose dispatch records still have live machinery.
+  closed tasks whose dispatch records still have live machinery. An hourly
+  systemd timer (`systemd/quartermaster-cleanup-sweep.{timer,service}`)
+  re-runs `quartermaster cleanup --sweep` so cleanups deferred while an
+  interactive worker session lingers finish automatically once that session
+  exits, suppressing duplicate `task.cleanup` events and `CLEANUP:` notes
+  when an outcome is unchanged, while `quartermaster catchup` surfaces
+  closed tasks with pending cleanups.
 - **Schedules without a daemon.** Five standing schedules run as systemd
   timers invoking `qm-schedule-runner` (units under `systemd/`); the
   legacy `quartermaster-digest` units remain disabled and untouched.
@@ -86,8 +92,9 @@ The legacy lesson pool is kept as a historical export at
   timers invoke.
 - `docs/rust-reimplementation-plan.md` — the design and the record of the
   Go-to-Rust reimplementation, phase by phase.
-- `systemd/` — the five schedule timers and template service, the Postgres
-  service, the store backup units, and the disabled digest units.
+- `systemd/` — the five schedule timers and template service, the hourly
+  post-close cleanup sweep timer and service, the Postgres service, the
+  store backup units, and the disabled digest units.
 - `scripts/clone-store.sh` — clones the live store into an isolated scratch
   Postgres for tests and rehearsals.
 

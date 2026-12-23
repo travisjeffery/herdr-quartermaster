@@ -18,10 +18,12 @@ pub mod review;
 pub mod time;
 
 pub use cleanup::{
-    format_cleanup_note, is_live_worker_status, BranchCleanupAction, BranchCleanupOutcome,
-    CleanupEventSummary, CleanupOverallOutcome, CleanupSweepReport, CleanupTrigger,
-    ClosedDispatchedTask, HerdrCleanupAction, HerdrCleanupOutcome, RecordCleanupInput,
-    RecordedCleanup, TaskCleanupReport, WorktreeCleanupAction, WorktreeCleanupOutcome,
+    format_cleanup_note, is_live_worker_status, summarize_pending_cleanup_reason,
+    BranchCleanupAction, BranchCleanupOutcome, BranchOutcomeFingerprint, CleanupEventSummary,
+    CleanupOutcomeFingerprint, CleanupOverallOutcome, CleanupSweepReport, CleanupTrigger,
+    ClosedDispatchedTask, HerdrCleanupAction, HerdrCleanupOutcome, HerdrOutcomeFingerprint,
+    PendingCleanupTask, RecordCleanupInput, RecordedCleanup, TaskCleanupReport,
+    WorktreeCleanupAction, WorktreeCleanupOutcome, WorktreeOutcomeFingerprint,
     WorktreePreserveReason, CLEANUP_NOTE_PREFIX, EVENT_TASK_CLEANUP,
 };
 

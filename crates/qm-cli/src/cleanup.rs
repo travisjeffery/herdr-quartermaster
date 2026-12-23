@@ -168,6 +168,7 @@ pub async fn execute_cleanup_task(
             trigger,
             dry_run,
             noop: true,
+            record_suppressed: false,
             outcome: CleanupOverallOutcome::NoDispatch,
             dispatch_event_id: None,
             dispatches_evaluated: 0,
@@ -196,8 +197,86 @@ pub async fn execute_cleanup_task(
     let latest_dispatch_event_id = Some(dispatches[0].event_id.clone());
     let dispatches_evaluated = dispatches.len();
 
+    let previously_clean_for_dispatch = latest_cleanup.as_ref().is_some_and(|prev| {
+        prev.dispatch_event_id == latest_dispatch_event_id && prev.outcome.is_clean_terminal()
+    });
+    let previously_herdr_clean_for_dispatch = latest_cleanup.as_ref().is_some_and(|prev| {
+        prev.dispatch_event_id == latest_dispatch_event_id
+            && prev
+                .fingerprint
+                .as_ref()
+                .is_some_and(|fp| fp.herdr_all_clean)
+    });
+
+    // During scheduled/backlog sweeps, skip tasks whose latest dispatch is
+    // already terminally clean without re-probing Herdr or git. This keeps
+    // sweeps bounded to active candidates and prevents a transient Herdr outage
+    // from recording spurious `failed` events onto already-cleaned tasks.
+    if trigger == CleanupTrigger::Sweep && previously_clean_for_dispatch {
+        return Ok(TaskCleanupReport {
+            task_id: resolved_id,
+            task_title,
+            trigger,
+            dry_run,
+            noop: true,
+            record_suppressed: false,
+            outcome: CleanupOverallOutcome::AlreadyClean,
+            dispatch_event_id: latest_dispatch_event_id,
+            dispatches_evaluated,
+            herdr: vec![HerdrCleanupOutcome {
+                action: HerdrCleanupAction::AlreadyGone,
+                workspace_id: non_empty_opt(&dispatches[0].workspace_id),
+                pane_id: non_empty_opt(&dispatches[0].pane_id),
+                agent_name: non_empty_opt(&dispatches[0].agent_name),
+                live_agent_status: None,
+                shared_workspace: false,
+                reason: "already cleaned in prior cleanup".to_string(),
+            }],
+            worktree: WorktreeCleanupOutcome {
+                action: WorktreeCleanupAction::AlreadyGone,
+                path: non_empty_opt(&dispatches[0].worktree_path),
+                preserve_reason: None,
+                dirty: false,
+                unmerged: false,
+                checked_out_branch: None,
+                main_ref: None,
+                reason: "already cleaned in prior cleanup".to_string(),
+            },
+            branch: BranchCleanupOutcome {
+                action: BranchCleanupAction::AlreadyGone,
+                branch: non_empty_opt(&dispatches[0].branch),
+                deleted_branches: Vec::new(),
+                preserved_branches: Vec::new(),
+                reason: "already cleaned in prior cleanup".to_string(),
+            },
+            event_id: None,
+            note_seq: None,
+            warnings: Vec::new(),
+        });
+    }
+
     // 1. Herdr workspace/pane inspection & teardown under live-worker + shared-workspace rails.
-    let herdr_eval = evaluate_herdr_cleanup(&dispatches, &other_active, herdr, dry_run).await;
+    //    During sweeps, if Herdr was already confirmed clean/closed for this
+    //    exact dispatch (e.g. a task whose workspace closed and whose dirty
+    //    worktree was preserved), don't re-probe Herdr so transient Herdr
+    //    unavailability cannot overwrite its preserved state with a failure.
+    let herdr_eval = if trigger == CleanupTrigger::Sweep && previously_herdr_clean_for_dispatch {
+        HerdrEvalResult {
+            outcomes: vec![HerdrCleanupOutcome {
+                action: HerdrCleanupAction::AlreadyGone,
+                workspace_id: non_empty_opt(&dispatches[0].workspace_id),
+                pane_id: non_empty_opt(&dispatches[0].pane_id),
+                agent_name: non_empty_opt(&dispatches[0].agent_name),
+                live_agent_status: None,
+                shared_workspace: false,
+                reason: "Herdr targets already cleaned in prior cleanup".to_string(),
+            }],
+            any_live_worker: false,
+            any_liveness_check_failed: false,
+        }
+    } else {
+        evaluate_herdr_cleanup(&dispatches, &other_active, herdr, dry_run).await
+    };
 
     // 2. Git worktree & branch inspection / removal under live-worker + dirty/unmerged rails.
     let base_branch = cfg
@@ -226,6 +305,7 @@ pub async fn execute_cleanup_task(
         trigger,
         dry_run,
         noop: false,
+        record_suppressed: false,
         outcome: CleanupOverallOutcome::Cleaned,
         dispatch_event_id: latest_dispatch_event_id.clone(),
         dispatches_evaluated,
@@ -237,13 +317,7 @@ pub async fn execute_cleanup_task(
         warnings: Vec::new(),
     };
 
-    let mutated = report.herdr.iter().any(|h| {
-        matches!(
-            h.action,
-            HerdrCleanupAction::WorkspaceClosed | HerdrCleanupAction::PaneClosed
-        )
-    }) || report.worktree.action == WorktreeCleanupAction::Removed
-        || report.branch.action == BranchCleanupAction::Deleted;
+    let mutated = report.has_mutation();
 
     let has_failure = report.has_failure();
     let has_live_skip = report
@@ -261,10 +335,6 @@ pub async fn execute_cleanup_task(
     let all_clean_or_gone = report.herdr.iter().all(|h| h.action.is_clean_or_gone())
         && report.worktree.action.is_clean_or_gone()
         && report.branch.action.is_clean_or_gone();
-
-    let previously_clean_for_dispatch = latest_cleanup.as_ref().is_some_and(|prev| {
-        prev.dispatch_event_id == latest_dispatch_event_id && prev.outcome.is_clean_terminal()
-    });
 
     if dry_run {
         if !report.has_live_machinery() {
@@ -301,7 +371,14 @@ pub async fn execute_cleanup_task(
         CleanupOverallOutcome::Cleaned
     };
 
-    if let CleanupStore::Write(writer) = store {
+    let unchanged_from_latest = !mutated
+        && latest_cleanup
+            .as_ref()
+            .is_some_and(|prev| prev.fingerprint.as_ref() == Some(&report.outcome_fingerprint()));
+
+    if unchanged_from_latest {
+        report.record_suppressed = true;
+    } else if let CleanupStore::Write(writer) = store {
         match writer
             .record_cleanup(&RecordCleanupInput {
                 task_id: resolved_id,
@@ -311,9 +388,12 @@ pub async fn execute_cleanup_task(
             })
             .await
         {
-            Ok(rec) => {
+            Ok(Some(rec)) => {
                 report.event_id = Some(rec.event_id);
                 report.note_seq = Some(rec.note_seq);
+            }
+            Ok(None) => {
+                report.record_suppressed = true;
             }
             Err(err) => {
                 report
@@ -1460,6 +1540,7 @@ fn failed_post_close_report(task_id: &str, msg: String) -> TaskCleanupReport {
         trigger: CleanupTrigger::PostClose,
         dry_run: false,
         noop: false,
+        record_suppressed: false,
         outcome: CleanupOverallOutcome::Failed,
         dispatch_event_id: None,
         dispatches_evaluated: 0,
@@ -2085,5 +2166,113 @@ mod tests {
         assert!(clean_wt.path.exists());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn catchup_renderer_surfaces_pending_cleanups_section_when_non_empty() {
+        use std::collections::BTreeMap;
+
+        use qm_store::{CatchupData, PendingCleanupTask};
+
+        use crate::render::{render_catchup, render_cleanup_report};
+
+        let empty = CatchupData {
+            status_counts: BTreeMap::new(),
+            total_non_closed: 0,
+            held_count: 0,
+            needs_you_count: 0,
+            needs_you: vec![],
+            awaiting_attestation: vec![],
+            other_open_decisions_count: 0,
+            other_open_decisions: vec![],
+            active_review_loops: vec![],
+            active_dispatches: vec![],
+            pending_cleanups_count: 0,
+            pending_cleanups: vec![],
+            overdue_handoffs: vec![],
+            recent_sibling_activity: vec![],
+            recently_closed: vec![],
+        };
+        assert!(!render_catchup(&empty).contains("Pending cleanups"));
+
+        let mut with_pending = empty;
+        with_pending.pending_cleanups_count = 2;
+        with_pending.pending_cleanups = vec![
+            PendingCleanupTask {
+                task_id: "t-def001".to_string(),
+                title: "Deferred worker session".to_string(),
+                repo: Some("demo".to_string()),
+                closed_at: Some("2026-12-23T00:51:21Z".to_string()),
+                outcome: CleanupOverallOutcome::SkippedLiveWorker,
+                cleaned_at: "2026-12-23T00:51:21Z".to_string(),
+                event_id: "evt-000000000001".to_string(),
+                dispatch_event_id: Some("evt-000000000000".to_string()),
+                reason: Some(
+                    "live worker t-def001 (status=done) still attached in pane w1:p1; skipping teardown"
+                        .to_string(),
+                ),
+            },
+            PendingCleanupTask {
+                task_id: "t-fail02".to_string(),
+                title: "Failed herdr socket".to_string(),
+                repo: Some("demo".to_string()),
+                closed_at: Some("2026-12-23T00:40:00Z".to_string()),
+                outcome: CleanupOverallOutcome::Failed,
+                cleaned_at: "2026-12-23T00:40:01Z".to_string(),
+                event_id: "evt-000000000002".to_string(),
+                dispatch_event_id: Some("evt-000000000003".to_string()),
+                reason: Some("herdr liveness check failed: socket unreachable".to_string()),
+            },
+        ];
+
+        let rendered = render_catchup(&with_pending);
+        assert!(rendered.contains("Pending cleanups (2):"));
+        assert!(rendered.contains("t-def001"));
+        assert!(rendered.contains("[skipped_live_worker]"));
+        assert!(rendered.contains("still attached in pane w1:p1"));
+        assert!(rendered.contains("t-fail02"));
+        assert!(rendered.contains("[failed]"));
+
+        // Suppressed duplicate report renders cleanly without a fake event id.
+        let suppressed_report = TaskCleanupReport {
+            task_id: "t-def001".to_string(),
+            task_title: Some("Deferred worker session".to_string()),
+            trigger: CleanupTrigger::Sweep,
+            dry_run: false,
+            noop: false,
+            record_suppressed: true,
+            outcome: CleanupOverallOutcome::SkippedLiveWorker,
+            dispatch_event_id: Some("evt-000000000000".to_string()),
+            dispatches_evaluated: 1,
+            herdr: vec![],
+            worktree: WorktreeCleanupOutcome::not_applicable("deferred"),
+            branch: BranchCleanupOutcome::not_applicable("deferred"),
+            event_id: None,
+            note_seq: None,
+            warnings: vec![],
+        };
+        let rendered_rep = render_cleanup_report(&suppressed_report);
+        assert!(rendered_rep.contains("unchanged (suppressed duplicate)"));
+    }
+
+    #[test]
+    fn systemd_cleanup_sweep_units_match_oneshot_hourly_contract() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let service = fs::read_to_string(root.join("systemd/quartermaster-cleanup-sweep.service"))
+            .expect("read systemd/quartermaster-cleanup-sweep.service");
+        let timer = fs::read_to_string(root.join("systemd/quartermaster-cleanup-sweep.timer"))
+            .expect("read systemd/quartermaster-cleanup-sweep.timer");
+
+        assert!(service.contains("Type=oneshot"));
+        assert!(service.contains("ExecStart=%h/.local/bin/quartermaster cleanup --sweep"));
+        assert!(service.contains("After=quartermaster-postgres.service herdr.service"));
+
+        assert!(timer.contains("OnCalendar=hourly"));
+        assert!(timer.contains("Persistent=true"));
+        assert!(timer.contains("WantedBy=timers.target"));
     }
 }

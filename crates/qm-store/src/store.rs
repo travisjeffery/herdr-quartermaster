@@ -12,6 +12,7 @@ use qm_core::{
 use serde_json::Value;
 use tokio_postgres::{Config as PgConfig, IsolationLevel, NoTls, Row};
 
+use crate::cleanup::load_pending_cleanups_tx;
 use crate::close::load_task_detail_verification_tx;
 use crate::dispatch::{load_active_dispatches_tx, load_latest_dispatch_tx};
 use crate::error::StoreError;
@@ -477,6 +478,7 @@ impl Store {
             })?;
         let recently_closed: Vec<TaskSummary> = closed_rows.iter().map(scan_task_summary).collect();
         let active_dispatches = load_active_dispatches_tx(&tx).await?;
+        let pending_cleanups = load_pending_cleanups_tx(&tx).await?;
         let awaiting_attestation = load_awaiting_attestation_tasks_tx(&tx).await?;
         let active_review_loops = load_review_loop_summaries_tx(&tx, false).await?;
         let (overdue_handoffs, recent_sibling_activity) =
@@ -498,6 +500,8 @@ impl Store {
             other_open_decisions,
             active_review_loops,
             active_dispatches,
+            pending_cleanups_count: pending_cleanups.len(),
+            pending_cleanups,
             overdue_handoffs,
             recent_sibling_activity,
             recently_closed,
