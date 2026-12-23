@@ -1,0 +1,18 @@
+# Periodic oneshot sweep retrying deferred post-close cleanups for closed
+# tasks with recorded v1 dispatches.
+# Install both unit files into ~/.config/systemd/user/, then:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now quartermaster-cleanup-sweep.timer
+[Unit]
+Description=quartermaster: sweep deferred post-close cleanups
+Documentation=https://github.com/travisjeffery/herdr-quartermaster/blob/main/docs/rust-phase4.md
+After=quartermaster-postgres.service herdr.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/quartermaster cleanup --sweep
+# Optional machine-local overrides (e.g. QM_CONFIG, QM_PG_SOCKET, HERDR_SOCKET_PATH). Absent is fine.
+EnvironmentFile=-%h/.config/quartermaster/cleanup-sweep.env
+Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
+TimeoutStartSec=2min
+Nice=10

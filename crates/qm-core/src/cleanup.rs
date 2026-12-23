@@ -295,6 +295,281 @@ impl CleanupOverallOutcome {
     pub fn is_clean_terminal(self) -> bool {
         matches!(self, Self::Cleaned | Self::AlreadyClean)
     }
+
+    /// Reports whether this recorded cleanup outcome still needs a future retry
+    /// sweep (deferred because a live worker was still attached, partially
+    /// completed, or failed). Deliberately preserved dirty/unmerged worktrees
+    /// and clean terminal outcomes are not pending retries.
+    pub fn is_pending_cleanup(self) -> bool {
+        matches!(self, Self::SkippedLiveWorker | Self::Partial | Self::Failed)
+    }
+}
+
+/// Normalized Herdr cleanup state for duplicate-record suppression.
+/// Collapses clean/gone actions so a subsequent observation of an
+/// already-closed target matches the prior closing event, and ignores
+/// transient live-agent status wording (`working`/`idle`/`done`) while
+/// preserving target identity and failure/shared reasons.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HerdrOutcomeFingerprint {
+    Clean,
+    SkippedLiveWorker {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pane_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_name: Option<String>,
+    },
+    SkippedSharedTarget {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pane_id: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        shared_workspace: bool,
+        reason: String,
+    },
+    Failed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pane_id: Option<String>,
+        reason: String,
+    },
+    Other {
+        action: HerdrCleanupAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pane_id: Option<String>,
+        reason: String,
+    },
+}
+
+impl HerdrOutcomeFingerprint {
+    pub fn from_outcome(o: &HerdrCleanupOutcome) -> Self {
+        if o.action.is_clean_or_gone() {
+            return Self::Clean;
+        }
+        match o.action {
+            HerdrCleanupAction::SkippedLiveWorker => Self::SkippedLiveWorker {
+                workspace_id: norm_opt_str(o.workspace_id.as_deref()),
+                pane_id: norm_opt_str(o.pane_id.as_deref()),
+                agent_name: norm_opt_str(o.agent_name.as_deref()),
+            },
+            HerdrCleanupAction::SkippedSharedTarget => Self::SkippedSharedTarget {
+                workspace_id: norm_opt_str(o.workspace_id.as_deref()),
+                pane_id: norm_opt_str(o.pane_id.as_deref()),
+                shared_workspace: o.shared_workspace,
+                reason: one_line_safe(&o.reason),
+            },
+            HerdrCleanupAction::Failed => Self::Failed {
+                workspace_id: norm_opt_str(o.workspace_id.as_deref()),
+                pane_id: norm_opt_str(o.pane_id.as_deref()),
+                reason: one_line_safe(&o.reason),
+            },
+            other => Self::Other {
+                action: other,
+                workspace_id: norm_opt_str(o.workspace_id.as_deref()),
+                pane_id: norm_opt_str(o.pane_id.as_deref()),
+                reason: one_line_safe(&o.reason),
+            },
+        }
+    }
+}
+
+/// Normalized git worktree cleanup state for duplicate-record suppression.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorktreeOutcomeFingerprint {
+    Clean,
+    Preserved {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preserve_reason: Option<WorktreePreserveReason>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        dirty: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        unmerged: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checked_out_branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        main_ref: Option<String>,
+        reason: String,
+    },
+    SkippedLiveWorker {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    SkippedHerdrUnverified {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    Failed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        reason: String,
+    },
+    Other {
+        action: WorktreeCleanupAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        reason: String,
+    },
+}
+
+impl WorktreeOutcomeFingerprint {
+    pub fn from_outcome(o: &WorktreeCleanupOutcome) -> Self {
+        if o.action.is_clean_or_gone() {
+            return Self::Clean;
+        }
+        match o.action {
+            WorktreeCleanupAction::Preserved => Self::Preserved {
+                path: norm_opt_str(o.path.as_deref()),
+                preserve_reason: o.preserve_reason,
+                dirty: o.dirty,
+                unmerged: o.unmerged,
+                checked_out_branch: norm_opt_str(o.checked_out_branch.as_deref()),
+                main_ref: norm_opt_str(o.main_ref.as_deref()),
+                reason: one_line_safe(&o.reason),
+            },
+            WorktreeCleanupAction::SkippedLiveWorker => Self::SkippedLiveWorker {
+                path: norm_opt_str(o.path.as_deref()),
+            },
+            WorktreeCleanupAction::SkippedHerdrUnverified => Self::SkippedHerdrUnverified {
+                path: norm_opt_str(o.path.as_deref()),
+            },
+            WorktreeCleanupAction::Failed => Self::Failed {
+                path: norm_opt_str(o.path.as_deref()),
+                reason: one_line_safe(&o.reason),
+            },
+            other => Self::Other {
+                action: other,
+                path: norm_opt_str(o.path.as_deref()),
+                reason: one_line_safe(&o.reason),
+            },
+        }
+    }
+}
+
+/// Normalized git branch cleanup state for duplicate-record suppression.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BranchOutcomeFingerprint {
+    Clean,
+    Preserved {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        preserved_branches: Vec<String>,
+        reason: String,
+    },
+    SkippedLiveWorker {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+    },
+    SkippedHerdrUnverified {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+    },
+    Failed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        reason: String,
+    },
+    Other {
+        action: BranchCleanupAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        reason: String,
+    },
+}
+
+impl BranchOutcomeFingerprint {
+    pub fn from_outcome(o: &BranchCleanupOutcome) -> Self {
+        if o.action.is_clean_or_gone() {
+            return Self::Clean;
+        }
+        match o.action {
+            BranchCleanupAction::Preserved => Self::Preserved {
+                branch: norm_opt_str(o.branch.as_deref()),
+                preserved_branches: o
+                    .preserved_branches
+                    .iter()
+                    .map(|b| b.trim().to_string())
+                    .filter(|b| !b.is_empty())
+                    .collect(),
+                reason: one_line_safe(&o.reason),
+            },
+            BranchCleanupAction::SkippedLiveWorker => Self::SkippedLiveWorker {
+                branch: norm_opt_str(o.branch.as_deref()),
+            },
+            BranchCleanupAction::SkippedHerdrUnverified => Self::SkippedHerdrUnverified {
+                branch: norm_opt_str(o.branch.as_deref()),
+            },
+            BranchCleanupAction::Failed => Self::Failed {
+                branch: norm_opt_str(o.branch.as_deref()),
+                reason: one_line_safe(&o.reason),
+            },
+            other => Self::Other {
+                action: other,
+                branch: norm_opt_str(o.branch.as_deref()),
+                reason: one_line_safe(&o.reason),
+            },
+        }
+    }
+}
+
+/// Canonical per-dispatch outcome fingerprint used to suppress duplicate
+/// `task.cleanup` events and `CLEANUP:` notes across repeated sweeps when the
+/// observed outcome has not changed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CleanupOutcomeFingerprint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_event_id: Option<String>,
+    pub outcome: CleanupOverallOutcome,
+    pub herdr_all_clean: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub herdr: Vec<HerdrOutcomeFingerprint>,
+    pub worktree: WorktreeOutcomeFingerprint,
+    pub branch: BranchOutcomeFingerprint,
+}
+
+impl CleanupOutcomeFingerprint {
+    pub fn from_parts(
+        dispatch_event_id: Option<&str>,
+        outcome: CleanupOverallOutcome,
+        herdr: &[HerdrCleanupOutcome],
+        worktree: &WorktreeCleanupOutcome,
+        branch: &BranchCleanupOutcome,
+    ) -> Self {
+        let herdr_all_clean = herdr.iter().all(|h| h.action.is_clean_or_gone());
+        let norm_herdr = if herdr_all_clean {
+            Vec::new()
+        } else {
+            herdr
+                .iter()
+                .map(HerdrOutcomeFingerprint::from_outcome)
+                .collect()
+        };
+        Self {
+            dispatch_event_id: norm_opt_str(dispatch_event_id),
+            outcome,
+            herdr_all_clean,
+            herdr: norm_herdr,
+            worktree: WorktreeOutcomeFingerprint::from_outcome(worktree),
+            branch: BranchOutcomeFingerprint::from_outcome(branch),
+        }
+    }
+}
+
+fn norm_opt_str(s: Option<&str>) -> Option<String> {
+    s.map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string)
 }
 
 /// Complete report for cleaning up one task's recorded dispatch machinery.
@@ -308,6 +583,8 @@ pub struct TaskCleanupReport {
     pub dry_run: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub noop: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub record_suppressed: bool,
     pub outcome: CleanupOverallOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_event_id: Option<String>,
@@ -334,6 +611,30 @@ impl TaskCleanupReport {
                 .any(|h| h.action == HerdrCleanupAction::Failed)
             || self.worktree.action == WorktreeCleanupAction::Failed
             || self.branch.action == BranchCleanupAction::Failed
+    }
+
+    /// Returns true if this execution closed a Herdr workspace/pane, removed a
+    /// git worktree, or deleted a local branch.
+    pub fn has_mutation(&self) -> bool {
+        self.herdr.iter().any(|h| {
+            matches!(
+                h.action,
+                HerdrCleanupAction::WorkspaceClosed | HerdrCleanupAction::PaneClosed
+            )
+        }) || self.worktree.action == WorktreeCleanupAction::Removed
+            || self.branch.action == BranchCleanupAction::Deleted
+    }
+
+    /// Computes the canonical per-dispatch outcome fingerprint used to suppress
+    /// duplicate cleanup records across repeated runs with unchanged outcomes.
+    pub fn outcome_fingerprint(&self) -> CleanupOutcomeFingerprint {
+        CleanupOutcomeFingerprint::from_parts(
+            self.dispatch_event_id.as_deref(),
+            self.outcome,
+            &self.herdr,
+            &self.worktree,
+            &self.branch,
+        )
     }
 
     /// Returns true when the task still appears to have live machinery (or an
@@ -380,6 +681,49 @@ pub struct CleanupEventSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_event_id: Option<String>,
     pub outcome: CleanupOverallOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<CleanupOutcomeFingerprint>,
+}
+
+/// Closed task whose latest recorded `task.cleanup` outcome is still
+/// deferred/pending retry (e.g. `skipped_live_worker`, `partial`, `failed`),
+/// surfaced by `quartermaster catchup`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingCleanupTask {
+    pub task_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<String>,
+    pub outcome: CleanupOverallOutcome,
+    pub cleaned_at: String,
+    pub event_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Extracts a concise single-line reason explaining why a cleanup outcome is
+/// still pending retry.
+pub fn summarize_pending_cleanup_reason(
+    herdr: &[HerdrCleanupOutcome],
+    worktree: &WorktreeCleanupOutcome,
+    branch: &BranchCleanupOutcome,
+) -> Option<String> {
+    for h in herdr {
+        if !h.action.is_clean_or_gone() && !h.reason.trim().is_empty() {
+            return Some(one_line_safe(&h.reason));
+        }
+    }
+    if !worktree.action.is_clean_or_gone() && !worktree.reason.trim().is_empty() {
+        return Some(one_line_safe(&worktree.reason));
+    }
+    if !branch.action.is_clean_or_gone() && !branch.reason.trim().is_empty() {
+        return Some(one_line_safe(&branch.reason));
+    }
+    None
 }
 
 /// Closed task carrying at least one recorded `task.dispatched` event (input to
@@ -527,6 +871,7 @@ mod tests {
             trigger: CleanupTrigger::PostClose,
             dry_run: false,
             noop: false,
+            record_suppressed: false,
             outcome: CleanupOverallOutcome::Preserved,
             dispatch_event_id: Some("evt-0123456789ab".to_string()),
             dispatches_evaluated: 1,
@@ -580,5 +925,187 @@ mod tests {
         assert!(ptrs.pr_urls.is_empty());
         assert!(ptrs.run_urls.is_empty());
         assert!(ptrs.ran_lines.is_empty());
+    }
+
+    #[test]
+    fn outcome_fingerprint_suppresses_unchanged_and_distinguishes_changes() {
+        let skipped_post_close = TaskCleanupReport {
+            task_id: "t-abc123".to_string(),
+            task_title: Some("Example".to_string()),
+            trigger: CleanupTrigger::PostClose,
+            dry_run: false,
+            noop: false,
+            record_suppressed: false,
+            outcome: CleanupOverallOutcome::SkippedLiveWorker,
+            dispatch_event_id: Some("evt-0123456789ab".to_string()),
+            dispatches_evaluated: 1,
+            herdr: vec![HerdrCleanupOutcome {
+                action: HerdrCleanupAction::SkippedLiveWorker,
+                workspace_id: Some("w1".to_string()),
+                pane_id: Some("w1:p1".to_string()),
+                agent_name: Some("t-abc123".to_string()),
+                live_agent_status: Some("done".to_string()),
+                shared_workspace: false,
+                reason: "live worker t-abc123 (status=done) still attached in pane w1:p1; skipping teardown".to_string(),
+            }],
+            worktree: WorktreeCleanupOutcome {
+                action: WorktreeCleanupAction::SkippedLiveWorker,
+                path: Some("/data/worktrees/repo/t-abc123".to_string()),
+                preserve_reason: None,
+                dirty: false,
+                unmerged: false,
+                checked_out_branch: None,
+                main_ref: None,
+                reason: "live worker still attached; worktree evaluation deferred".to_string(),
+            },
+            branch: BranchCleanupOutcome {
+                action: BranchCleanupAction::SkippedLiveWorker,
+                branch: Some("tj/t-abc123".to_string()),
+                deleted_branches: Vec::new(),
+                preserved_branches: Vec::new(),
+                reason: "live worker still attached; branch evaluation deferred".to_string(),
+            },
+            event_id: None,
+            note_seq: None,
+            warnings: Vec::new(),
+        };
+
+        // Sweep observation with transient idle status matches PostClose done observation.
+        let mut skipped_sweep_idle = skipped_post_close.clone();
+        skipped_sweep_idle.trigger = CleanupTrigger::Sweep;
+        skipped_sweep_idle.herdr[0].live_agent_status = Some("idle".to_string());
+        skipped_sweep_idle.herdr[0].reason =
+            "live worker t-abc123 (status=idle) still attached in pane w1:p1; skipping teardown"
+                .to_string();
+        assert_eq!(
+            skipped_post_close.outcome_fingerprint(),
+            skipped_sweep_idle.outcome_fingerprint()
+        );
+        assert!(!skipped_sweep_idle.has_mutation());
+
+        // Different dispatch_event_id produces a distinct fingerprint.
+        let mut new_dispatch = skipped_sweep_idle.clone();
+        new_dispatch.dispatch_event_id = Some("evt-ffffffffffff".to_string());
+        assert_ne!(
+            skipped_post_close.outcome_fingerprint(),
+            new_dispatch.outcome_fingerprint()
+        );
+
+        // Preserved dirty after WorkspaceClosed matches Preserved dirty after AlreadyGone.
+        let preserved_close = TaskCleanupReport {
+            task_id: "t-abc123".to_string(),
+            task_title: None,
+            trigger: CleanupTrigger::PostClose,
+            dry_run: false,
+            noop: false,
+            record_suppressed: false,
+            outcome: CleanupOverallOutcome::Preserved,
+            dispatch_event_id: Some("evt-0123456789ab".to_string()),
+            dispatches_evaluated: 1,
+            herdr: vec![HerdrCleanupOutcome {
+                action: HerdrCleanupAction::WorkspaceClosed,
+                workspace_id: Some("w1".to_string()),
+                pane_id: Some("w1:p1".to_string()),
+                agent_name: Some("t-abc123".to_string()),
+                live_agent_status: None,
+                shared_workspace: false,
+                reason: "closed workspace w1".to_string(),
+            }],
+            worktree: WorktreeCleanupOutcome {
+                action: WorktreeCleanupAction::Preserved,
+                path: Some("/data/worktrees/repo/t-abc123".to_string()),
+                preserve_reason: Some(WorktreePreserveReason::Dirty),
+                dirty: true,
+                unmerged: false,
+                checked_out_branch: Some("tj/t-abc123".to_string()),
+                main_ref: Some("refs/heads/main".to_string()),
+                reason: "preserved: dirty (1 modified)".to_string(),
+            },
+            branch: BranchCleanupOutcome {
+                action: BranchCleanupAction::Preserved,
+                branch: Some("tj/t-abc123".to_string()),
+                deleted_branches: Vec::new(),
+                preserved_branches: vec!["tj/t-abc123".to_string()],
+                reason: "worktree preserved (dirty)".to_string(),
+            },
+            event_id: None,
+            note_seq: None,
+            warnings: Vec::new(),
+        };
+        assert!(preserved_close.has_mutation());
+
+        let mut preserved_sweep = preserved_close.clone();
+        preserved_sweep.trigger = CleanupTrigger::Sweep;
+        preserved_sweep.herdr[0].action = HerdrCleanupAction::AlreadyGone;
+        preserved_sweep.herdr[0].reason = "workspace w1 already gone".to_string();
+        assert!(!preserved_sweep.has_mutation());
+        assert_eq!(
+            preserved_close.outcome_fingerprint(),
+            preserved_sweep.outcome_fingerprint()
+        );
+        assert_ne!(
+            skipped_post_close.outcome_fingerprint(),
+            preserved_close.outcome_fingerprint()
+        );
+
+        // Changed preserve reason (dirty -> dirty+unmerged) differs.
+        let mut preserved_both = preserved_sweep.clone();
+        preserved_both.worktree.preserve_reason = Some(WorktreePreserveReason::Both);
+        preserved_both.worktree.unmerged = true;
+        preserved_both.worktree.reason = "preserved: dirty+unmerged".to_string();
+        assert_ne!(
+            preserved_sweep.outcome_fingerprint(),
+            preserved_both.outcome_fingerprint()
+        );
+
+        // Failed with a new reason differs, while identical failure reason matches.
+        let mut failed_a = skipped_post_close.clone();
+        failed_a.outcome = CleanupOverallOutcome::Failed;
+        failed_a.herdr[0].action = HerdrCleanupAction::Failed;
+        failed_a.herdr[0].reason = "herdr liveness check failed: connection refused".to_string();
+        failed_a.worktree.action = WorktreeCleanupAction::SkippedHerdrUnverified;
+        failed_a.branch.action = BranchCleanupAction::SkippedHerdrUnverified;
+
+        let mut failed_a_repeat = failed_a.clone();
+        failed_a_repeat.trigger = CleanupTrigger::Sweep;
+        assert_eq!(
+            failed_a.outcome_fingerprint(),
+            failed_a_repeat.outcome_fingerprint()
+        );
+
+        let mut failed_b = failed_a_repeat.clone();
+        failed_b.herdr[0].reason = "herdr liveness check failed: permission denied".to_string();
+        assert_ne!(
+            failed_a.outcome_fingerprint(),
+            failed_b.outcome_fingerprint()
+        );
+    }
+
+    #[test]
+    fn pending_cleanup_classification_and_reason_summary() {
+        assert!(CleanupOverallOutcome::SkippedLiveWorker.is_pending_cleanup());
+        assert!(CleanupOverallOutcome::Partial.is_pending_cleanup());
+        assert!(CleanupOverallOutcome::Failed.is_pending_cleanup());
+        assert!(!CleanupOverallOutcome::Cleaned.is_pending_cleanup());
+        assert!(!CleanupOverallOutcome::AlreadyClean.is_pending_cleanup());
+        assert!(!CleanupOverallOutcome::Preserved.is_pending_cleanup());
+        assert!(!CleanupOverallOutcome::NoDispatch.is_pending_cleanup());
+        assert!(!CleanupOverallOutcome::DryRun.is_pending_cleanup());
+
+        let herdr = vec![HerdrCleanupOutcome {
+            action: HerdrCleanupAction::SkippedLiveWorker,
+            workspace_id: Some("w1".to_string()),
+            pane_id: Some("w1:p1".to_string()),
+            agent_name: Some("t-1".to_string()),
+            live_agent_status: Some("done".to_string()),
+            shared_workspace: false,
+            reason: "live worker t-1 (status=done) still attached".to_string(),
+        }];
+        let wt = WorktreeCleanupOutcome::not_applicable("unused");
+        let br = BranchCleanupOutcome::not_applicable("unused");
+        assert_eq!(
+            summarize_pending_cleanup_reason(&herdr, &wt, &br).as_deref(),
+            Some("live worker t-1 (status=done) still attached")
+        );
     }
 }

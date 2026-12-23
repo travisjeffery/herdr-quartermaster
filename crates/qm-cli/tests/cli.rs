@@ -4923,3 +4923,776 @@ async fn cleanup_end_to_end_via_cli_covers_post_close_rails_retry_idempotency_an
         panic!("cleanup_end_to_end_via_cli failed: {msg}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cleanup_sweep_retries_deferred_suppresses_duplicates_and_surfaces_in_catchup() {
+    let Some((host, user)) = scratch_socket_or_skip(
+        "cleanup_sweep_retries_deferred_suppresses_duplicates_and_surfaces_in_catchup",
+    ) else {
+        return;
+    };
+    if !ensure_database(&host, &user, DEFAULT_CLI_TEST_DB)
+        .await
+        .expect("ensure cli test database")
+    {
+        eprintln!(
+            "skipping cleanup_sweep_retries_deferred_suppresses_duplicates_and_surfaces_in_catchup: cannot connect to {host}"
+        );
+        return;
+    }
+
+    let mut pg_cfg = PgConfig::new();
+    pg_cfg.host(&host);
+    pg_cfg.dbname(DEFAULT_CLI_TEST_DB);
+    pg_cfg.user(&user);
+    let (admin, conn) = pg_cfg.connect(NoTls).await.expect("connect cli admin");
+    let _driver = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    admin
+        .execute("SELECT pg_advisory_lock($1)", &[&CLI_TEST_LOCK_KEY])
+        .await
+        .expect("acquire cli test lock");
+    admin
+        .batch_execute("DROP SCHEMA IF EXISTS qm CASCADE")
+        .await
+        .expect("reset qm schema");
+
+    let tmp = make_temp_dir("cleanup-sweep-retry");
+    let repo_dir = tmp.join("sample-repo");
+    let wt_root = tmp.join("worktrees");
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git -C {} {args:?} failed: {}",
+            cwd.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
+    run_git(&repo_dir, &["config", "user.name", "Test User"]);
+    fs::write(repo_dir.join("README.md"), "hello\n").unwrap();
+    run_git(&repo_dir, &["add", "README.md"]);
+    run_git(&repo_dir, &["commit", "-m", "initial"]);
+
+    let cfg_path = tmp.join("config.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            "worker_agent = \"claude\"\nbase_branch = \"main\"\nbranch_prefix = \"tj/\"\n\n[repos]\nsample-repo = \"{}\"\n",
+            repo_dir.display()
+        ),
+    )
+    .unwrap();
+
+    #[derive(Default)]
+    struct SweepHerdrState {
+        next_ws: usize,
+        workspaces: Vec<Value>,
+        panes: Vec<Value>,
+        agents: BTreeMap<String, Value>,
+        closed_workspaces: Vec<String>,
+        fail_message: Option<String>,
+    }
+
+    let state = Arc::new(Mutex::new(SweepHerdrState {
+        workspaces: vec![json!({
+            "workspace_id": "w-legacy-undispatched",
+            "label": "legacy-dead-shell",
+            "focused": false,
+            "pane_count": 1,
+            "tab_count": 1,
+        })],
+        panes: vec![json!({
+            "pane_id": "w-legacy-undispatched:p1",
+            "workspace_id": "w-legacy-undispatched",
+            "tab_id": "w-legacy-undispatched:t1",
+            "cwd": "/tmp",
+            "focused": false,
+        })],
+        ..Default::default()
+    }));
+
+    let sock_path = tmp.join("herdr.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind fake herdr socket");
+    let state_srv = Arc::clone(&state);
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let state = Arc::clone(&state_srv);
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                    return;
+                };
+                let id = req["id"].as_str().unwrap_or("").to_string();
+                let method = req["method"].as_str().unwrap_or("");
+                let params = &req["params"];
+
+                let resp = {
+                    let mut guard = state.lock().unwrap();
+                    if let Some(ref msg) = guard.fail_message {
+                        json!({
+                            "id": id,
+                            "error": { "code": "server_unavailable", "message": msg }
+                        })
+                    } else {
+                        match method {
+                            "agent.list" => json!({
+                                "id": id,
+                                "result": {
+                                    "agents": guard.agents.values().cloned().collect::<Vec<_>>()
+                                }
+                            }),
+                            "agent.get" => {
+                                let target = params["target"].as_str().unwrap_or("");
+                                if let Some(a) = guard.agents.values().find(|a| {
+                                    a["name"].as_str() == Some(target)
+                                        || a["pane_id"].as_str() == Some(target)
+                                }) {
+                                    json!({ "id": id, "result": { "agent": a.clone() } })
+                                } else {
+                                    json!({
+                                        "id": id,
+                                        "error": { "code": "agent_not_found", "message": "not found" }
+                                    })
+                                }
+                            }
+                            "workspace.list" => json!({
+                                "id": id,
+                                "result": { "workspaces": guard.workspaces.clone() }
+                            }),
+                            "workspace.get" => {
+                                let ws_id = params["workspace_id"].as_str().unwrap_or("");
+                                if let Some(ws) = guard
+                                    .workspaces
+                                    .iter()
+                                    .find(|w| w["workspace_id"].as_str() == Some(ws_id))
+                                {
+                                    json!({ "id": id, "result": { "workspace": ws.clone() } })
+                                } else {
+                                    json!({
+                                        "id": id,
+                                        "error": { "code": "workspace_not_found", "message": "not found" }
+                                    })
+                                }
+                            }
+                            "workspace.create" => {
+                                guard.next_ws += 1;
+                                let ws_id = format!("w{}", guard.next_ws);
+                                let tab_id = format!("{ws_id}:t1");
+                                let pane_id = format!("{ws_id}:p1");
+                                let cwd = params["cwd"].as_str().unwrap_or("").to_string();
+                                let label = params["label"].as_str().unwrap_or("").to_string();
+                                let ws_val = json!({
+                                    "workspace_id": ws_id,
+                                    "label": label,
+                                    "focused": false,
+                                    "pane_count": 1,
+                                    "tab_count": 1,
+                                    "active_tab_id": tab_id,
+                                    "worktree": {
+                                        "repo_key": "sample-repo",
+                                        "repo_name": "sample-repo",
+                                        "repo_root": cwd,
+                                        "checkout_path": cwd,
+                                        "is_linked_worktree": true,
+                                    }
+                                });
+                                let pane_val = json!({
+                                    "pane_id": pane_id,
+                                    "workspace_id": ws_id,
+                                    "tab_id": tab_id,
+                                    "cwd": cwd,
+                                    "focused": false
+                                });
+                                guard.workspaces.push(ws_val.clone());
+                                guard.panes.push(pane_val.clone());
+                                json!({
+                                    "id": id,
+                                    "result": {
+                                        "workspace": ws_val,
+                                        "tab": { "tab_id": tab_id, "workspace_id": ws_id, "label": label },
+                                        "root_pane": pane_val
+                                    }
+                                })
+                            }
+                            "pane.list" => {
+                                let ws_filter = params["workspace_id"].as_str();
+                                if let Some(ws_id) = ws_filter {
+                                    if !guard
+                                        .workspaces
+                                        .iter()
+                                        .any(|w| w["workspace_id"].as_str() == Some(ws_id))
+                                    {
+                                        json!({
+                                            "id": id,
+                                            "error": { "code": "workspace_not_found", "message": "not found" }
+                                        })
+                                    } else {
+                                        let panes: Vec<Value> = guard
+                                            .panes
+                                            .iter()
+                                            .filter(|p| p["workspace_id"].as_str() == Some(ws_id))
+                                            .cloned()
+                                            .collect();
+                                        json!({ "id": id, "result": { "panes": panes } })
+                                    }
+                                } else {
+                                    json!({ "id": id, "result": { "panes": guard.panes.clone() } })
+                                }
+                            }
+                            "agent.start" => {
+                                let name = params["name"].as_str().unwrap_or("").to_string();
+                                let kind = params["kind"].as_str().unwrap_or("").to_string();
+                                let pane_id = params["pane_id"].as_str().unwrap_or("").to_string();
+                                let ws_id = pane_id.split(':').next().unwrap_or("w1").to_string();
+                                let agent_val = json!({
+                                    "name": name,
+                                    "agent": kind,
+                                    "agent_status": "idle",
+                                    "pane_id": pane_id,
+                                    "tab_id": format!("{ws_id}:t1"),
+                                    "workspace_id": ws_id,
+                                    "interactive_ready": true
+                                });
+                                guard.agents.insert(name, agent_val.clone());
+                                json!({
+                                    "id": id,
+                                    "result": { "agent": agent_val, "argv": [] }
+                                })
+                            }
+                            "agent.prompt" => {
+                                let target = params["target"].as_str().unwrap_or("");
+                                if let Some(a) = guard.agents.get_mut(target) {
+                                    a["agent_status"] = json!("done");
+                                    json!({ "id": id, "result": { "agent": a.clone() } })
+                                } else {
+                                    json!({ "id": id, "result": { "agent": { "name": target, "agent_status": "done" } } })
+                                }
+                            }
+                            "workspace.close" => {
+                                let ws_id =
+                                    params["workspace_id"].as_str().unwrap_or("").to_string();
+                                let before = guard.workspaces.len();
+                                guard
+                                    .workspaces
+                                    .retain(|w| w["workspace_id"].as_str() != Some(ws_id.as_str()));
+                                if guard.workspaces.len() == before {
+                                    json!({
+                                        "id": id,
+                                        "error": { "code": "workspace_not_found", "message": "already gone" }
+                                    })
+                                } else {
+                                    guard.panes.retain(|p| {
+                                        p["workspace_id"].as_str() != Some(ws_id.as_str())
+                                    });
+                                    guard.agents.retain(|_, a| {
+                                        a["workspace_id"].as_str() != Some(ws_id.as_str())
+                                    });
+                                    guard.closed_workspaces.push(ws_id);
+                                    json!({ "id": id, "result": {} })
+                                }
+                            }
+                            "tab.rename" | "agent.focus" | "pane.focus" | "workspace.focus" => {
+                                json!({ "id": id, "result": {} })
+                            }
+                            _ => json!({
+                                "id": id,
+                                "error": { "code": "unknown_method", "message": "unsupported" }
+                            }),
+                        }
+                    }
+                };
+                let mut bytes = serde_json::to_vec(&resp).unwrap();
+                bytes.push(b'\n');
+                let _ = w.write_all(&bytes).await;
+                let _ = w.flush().await;
+            });
+        }
+    });
+
+    let run_cli = |args: &[&str]| {
+        Command::new(bin_path())
+            .args(args)
+            .env("QM_PG_SOCKET", &host)
+            .env("QM_PG_DB", DEFAULT_CLI_TEST_DB)
+            .env("QM_PG_USER", &user)
+            .env("QM_CONFIG", &cfg_path)
+            .env("QM_WORKTREES_DIR", &wt_root)
+            .env("HERDR_SOCKET_PATH", &sock_path)
+            .env_remove("HERDR_SESSION")
+            .env_remove("QUARTERMASTER_TASK")
+            .output()
+            .expect("spawn quartermaster-rs")
+    };
+
+    let res: Result<(), String> = (|| {
+        let init = run_cli(&["init", "--json"]);
+        if !init.status.success() {
+            return Err(format!(
+                "init failed: {}",
+                String::from_utf8_lossy(&init.stderr)
+            ));
+        }
+
+        let count_cleanup_events = |task_id: &str| -> Result<usize, String> {
+            let out = run_cli(&["events", "--entity-id", task_id, "--json"]);
+            if !out.status.success() {
+                return Err(format!(
+                    "events failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            let evs: Vec<Value> = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+            Ok(evs.iter().filter(|e| e["kind"] == "task.cleanup").count())
+        };
+        let count_cleanup_notes = |task_id: &str| -> Result<usize, String> {
+            let out = run_cli(&["task", task_id, "--notes-limit", "100", "--json"]);
+            if !out.status.success() {
+                return Err(format!(
+                    "task failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            let detail: Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+            Ok(detail["notes"]
+                .as_array()
+                .map(|notes| {
+                    notes
+                        .iter()
+                        .filter(|n| {
+                            n["body"]
+                                .as_str()
+                                .is_some_and(|b| b.starts_with("CLEANUP:"))
+                        })
+                        .count()
+                })
+                .unwrap_or(0))
+        };
+
+        // 1. Create a closed task with NO dispatch record; sweep must ignore it and
+        //    must never touch the unrecorded foreign workspace w-legacy-undispatched.
+        let undispatched: Value = serde_json::from_slice(
+            &run_cli(&[
+                "create",
+                "Closed without dispatch",
+                "--repo",
+                "sample-repo",
+                "--json",
+            ])
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        let t_nodisp = undispatched["id"].as_str().unwrap().to_string();
+        let close_nodisp = run_cli(&[
+            "close",
+            &t_nodisp,
+            "--by-operator",
+            "--reason",
+            "manual",
+            "--actor",
+            "tj",
+            "--json",
+        ]);
+        if !close_nodisp.status.success() {
+            return Err("closing undispatched task failed".to_string());
+        }
+
+        // 2. Dispatch a real task whose worker finishes (status=done), merge its branch,
+        //    and close while its worker session is still sitting at its prompt (live under D4).
+        let created: Value = serde_json::from_slice(
+            &run_cli(&[
+                "create",
+                "Deferred self-healing task",
+                "--repo",
+                "sample-repo",
+                "--acceptance",
+                "- Ships cleanly",
+                "--json",
+            ])
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        let t_def = created["id"].as_str().unwrap().to_string();
+
+        let disp: Value = serde_json::from_slice(
+            &run_cli(&["dispatch", &t_def, "--agent", "claude", "--json"]).stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        let def_wt = PathBuf::from(disp["worktree_path"].as_str().unwrap());
+        let def_ws = disp["workspace_id"].as_str().unwrap().to_string();
+        let def_branch = disp["branch"].as_str().unwrap().to_string();
+
+        // Commit & merge the branch to main while worker sits at status=done.
+        fs::write(def_wt.join("feature.txt"), "shipped\n").unwrap();
+        run_git(&def_wt, &["add", "feature.txt"]);
+        run_git(&def_wt, &["commit", "-m", "ship deferred feature"]);
+        run_git(
+            &repo_dir,
+            &[
+                "merge",
+                "--no-ff",
+                &def_branch,
+                "-m",
+                "merge deferred feature",
+            ],
+        );
+
+        let eval_file = tmp.join("eval-pass.json");
+        fs::write(
+            &eval_file,
+            r#"{"criteria":[{"criterion":"Ships cleanly","status":"passed","evidence":"merged","source":"git"}]}"#,
+        )
+        .unwrap();
+        let close_out = run_cli(&[
+            "close",
+            &t_def,
+            "--eval",
+            eval_file.to_str().unwrap(),
+            "--actor",
+            "verifier",
+            "--json",
+        ]);
+        if !close_out.status.success() {
+            return Err(format!(
+                "close failed: {}",
+                String::from_utf8_lossy(&close_out.stderr)
+            ));
+        }
+        let close_json: Value =
+            serde_json::from_slice(&close_out.stdout).map_err(|e| e.to_string())?;
+        if close_json["closed"] != true || close_json["cleanup"]["outcome"] != "skipped_live_worker"
+        {
+            return Err(format!(
+                "expected deferred post-close cleanup: {close_json}"
+            ));
+        }
+        if count_cleanup_events(&t_def)? != 1 || count_cleanup_notes(&t_def)? != 1 {
+            return Err(
+                "expected exactly 1 cleanup event and 1 CLEANUP: note on close".to_string(),
+            );
+        }
+
+        // 3. `catchup` surfaces the deferred task in both JSON and human text output.
+        let cu_json_out = run_cli(&["catchup", "--json"]);
+        if !cu_json_out.status.success() {
+            return Err("catchup --json failed".to_string());
+        }
+        let cu_json: Value =
+            serde_json::from_slice(&cu_json_out.stdout).map_err(|e| e.to_string())?;
+        if cu_json["pending_cleanups_count"].as_u64() != Some(1)
+            || cu_json["pending_cleanups"][0]["task_id"] != t_def
+            || cu_json["pending_cleanups"][0]["outcome"] != "skipped_live_worker"
+        {
+            return Err(format!(
+                "catchup --json did not surface pending cleanup: {cu_json}"
+            ));
+        }
+
+        let cu_text_out = run_cli(&["catchup"]);
+        if !cu_text_out.status.success() {
+            return Err("catchup text failed".to_string());
+        }
+        let cu_text = String::from_utf8_lossy(&cu_text_out.stdout);
+        if !cu_text.contains("Pending cleanups (1):")
+            || !cu_text.contains(&t_def)
+            || !cu_text.contains("[skipped_live_worker]")
+        {
+            return Err(format!(
+                "catchup text did not surface pending cleanup:\n{cu_text}"
+            ));
+        }
+
+        // 4. Two consecutive sweeps while worker is still live (done, then idle) add ZERO
+        //    duplicate task.cleanup events or CLEANUP: notes.
+        for status in ["done", "idle"] {
+            {
+                let mut g = state.lock().unwrap();
+                if let Some(a) = g.agents.get_mut(&t_def) {
+                    a["agent_status"] = json!(status);
+                }
+            }
+            let sweep_out = run_cli(&["cleanup", "--sweep", "--json"]);
+            if !sweep_out.status.success() {
+                return Err(format!(
+                    "sweep failed: {}",
+                    String::from_utf8_lossy(&sweep_out.stderr)
+                ));
+            }
+            let sweep: Value =
+                serde_json::from_slice(&sweep_out.stdout).map_err(|e| e.to_string())?;
+            if sweep["skipped_live_worker"].as_u64() != Some(1)
+                || sweep["tasks"][0]["record_suppressed"] != true
+                || !sweep["tasks"][0]["event_id"].is_null()
+            {
+                return Err(format!(
+                    "expected suppressed duplicate skip in sweep ({status}): {sweep}"
+                ));
+            }
+        }
+        if count_cleanup_events(&t_def)? != 1 || count_cleanup_notes(&t_def)? != 1 {
+            return Err(format!(
+                "consecutive sweeps added duplicate cleanup records: events={}, notes={}",
+                count_cleanup_events(&t_def)?,
+                count_cleanup_notes(&t_def)?
+            ));
+        }
+        if !def_wt.exists() {
+            return Err("worktree was removed while worker was live!".to_string());
+        }
+
+        // 5. Worker session exits -> next sweep completes teardown and records completion ONCE.
+        {
+            let mut g = state.lock().unwrap();
+            if let Some(a) = g.agents.get_mut(&t_def) {
+                a["agent_status"] = json!("exited");
+            }
+        }
+        let heal_out = run_cli(&["cleanup", "--sweep", "--json"]);
+        if !heal_out.status.success() {
+            return Err(format!(
+                "healing sweep failed: {}",
+                String::from_utf8_lossy(&heal_out.stderr)
+            ));
+        }
+        let heal: Value = serde_json::from_slice(&heal_out.stdout).map_err(|e| e.to_string())?;
+        if heal["cleaned"].as_u64() != Some(1)
+            || heal["skipped_live_worker"].as_u64() != Some(0)
+            || heal["tasks"][0]["outcome"] != "cleaned"
+            || heal["tasks"][0]["herdr"][0]["action"] != "workspace_closed"
+            || heal["tasks"][0]["worktree"]["action"] != "removed"
+            || heal["tasks"][0]["branch"]["action"] != "deleted"
+            || heal["tasks"][0]["event_id"].is_null()
+        {
+            return Err(format!("healing sweep did not complete teardown: {heal}"));
+        }
+        if def_wt.exists() {
+            return Err("worktree still exists after healing sweep".to_string());
+        }
+        {
+            let g = state.lock().unwrap();
+            if !g.closed_workspaces.contains(&def_ws) {
+                return Err("exclusive workspace was not closed by healing sweep".to_string());
+            }
+            if g.closed_workspaces
+                .iter()
+                .any(|w| w == "w-legacy-undispatched")
+            {
+                return Err("sweep touched unrecorded legacy workspace!".to_string());
+            }
+        }
+        // Verify merged branch was deleted.
+        let branch_check = Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["show-ref", "--verify", &format!("refs/heads/{def_branch}")])
+            .output()
+            .expect("git show-ref");
+        if branch_check.status.success() {
+            return Err(format!("branch {def_branch} was not deleted by sweep"));
+        }
+        if count_cleanup_events(&t_def)? != 2 || count_cleanup_notes(&t_def)? != 2 {
+            return Err("expected exactly 2 cleanup records (deferred + cleaned)".to_string());
+        }
+
+        // 6. Catchup no longer lists t_def under pending cleanups, and a follow-up sweep is a
+        //    clean already_clean no-op with zero additional records.
+        let cu_after: Value = serde_json::from_slice(&run_cli(&["catchup", "--json"]).stdout)
+            .map_err(|e| e.to_string())?;
+        if cu_after["pending_cleanups_count"].as_u64() != Some(0) {
+            return Err(format!(
+                "cleaned task still listed as pending in catchup: {cu_after}"
+            ));
+        }
+        let cu_after_text = String::from_utf8_lossy(&run_cli(&["catchup"]).stdout).to_string();
+        if cu_after_text.contains("Pending cleanups") {
+            return Err(format!(
+                "empty Pending cleanups section should be omitted:\n{cu_after_text}"
+            ));
+        }
+
+        let after_sweep: Value =
+            serde_json::from_slice(&run_cli(&["cleanup", "--sweep", "--json"]).stdout)
+                .map_err(|e| e.to_string())?;
+        if after_sweep["candidates"].as_u64() != Some(0)
+            || after_sweep["already_clean"].as_u64() != Some(1)
+        {
+            return Err(format!(
+                "follow-up sweep should see already_clean no-op: {after_sweep}"
+            ));
+        }
+        if count_cleanup_events(&t_def)? != 2 || count_cleanup_notes(&t_def)? != 2 {
+            return Err("follow-up sweep added unexpected cleanup records".to_string());
+        }
+
+        // 7. Preserved dirty worktree suppresses duplicate records across repeated sweeps and
+        //    is not flagged as a pending cleanup in catchup; failed cleanup suppresses identical
+        //    errors, surfaces in catchup, and records once when the failure reason changes.
+        let dirty_created: Value = serde_json::from_slice(
+            &run_cli(&[
+                "create",
+                "Dirty preserved sweep task",
+                "--repo",
+                "sample-repo",
+                "--json",
+            ])
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        let t_dirty = dirty_created["id"].as_str().unwrap().to_string();
+        let dirty_disp: Value = serde_json::from_slice(
+            &run_cli(&["dispatch", &t_dirty, "--agent", "claude", "--json"]).stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        let dirty_wt = PathBuf::from(dirty_disp["worktree_path"].as_str().unwrap());
+        fs::write(dirty_wt.join("dirty.txt"), "keep\n").unwrap();
+        {
+            let mut g = state.lock().unwrap();
+            g.agents.remove(&t_dirty);
+        }
+        let close_dirty = run_cli(&[
+            "close",
+            &t_dirty,
+            "--by-operator",
+            "--reason",
+            "preserve dirty",
+            "--actor",
+            "tj",
+            "--json",
+        ]);
+        if !close_dirty.status.success() {
+            return Err("close dirty task failed".to_string());
+        }
+        if count_cleanup_events(&t_dirty)? != 1 {
+            return Err("expected 1 preserved cleanup record on close".to_string());
+        }
+
+        // Two consecutive sweeps against preserved dirty task add zero duplicate records.
+        for _ in 0..2 {
+            let sw = run_cli(&["cleanup", "--sweep", "--json"]);
+            if !sw.status.success() {
+                return Err("sweep on dirty task failed".to_string());
+            }
+            let sw_json: Value = serde_json::from_slice(&sw.stdout).map_err(|e| e.to_string())?;
+            let entry = sw_json["tasks"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|t| t["task_id"] == t_dirty))
+                .ok_or_else(|| format!("t_dirty missing from sweep output: {sw_json}"))?;
+            if entry["outcome"] != "preserved" || entry["record_suppressed"] != true {
+                return Err(format!("expected suppressed preserved entry: {entry}"));
+            }
+        }
+        if count_cleanup_events(&t_dirty)? != 1 || count_cleanup_notes(&t_dirty)? != 1 {
+            return Err("repeated sweeps duplicated preserved cleanup records".to_string());
+        }
+        let cu_dirty: Value = serde_json::from_slice(&run_cli(&["catchup", "--json"]).stdout)
+            .map_err(|e| e.to_string())?;
+        if cu_dirty["pending_cleanups_count"].as_u64() != Some(0) {
+            return Err(format!(
+                "preserved dirty task should not be listed as pending cleanup: {cu_dirty}"
+            ));
+        }
+
+        // Failed cleanup: same failure suppressed, new failure reason recorded once.
+        let fail_created: Value = serde_json::from_slice(
+            &run_cli(&[
+                "create",
+                "Failed cleanup sweep task",
+                "--repo",
+                "sample-repo",
+                "--json",
+            ])
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        let t_fail = fail_created["id"].as_str().unwrap().to_string();
+        let _fail_disp = run_cli(&["dispatch", &t_fail, "--agent", "claude", "--json"]);
+        {
+            let mut g = state.lock().unwrap();
+            g.agents.remove(&t_fail);
+            g.fail_message = Some("socket timeout A".to_string());
+        }
+        let close_fail = run_cli(&[
+            "close",
+            &t_fail,
+            "--by-operator",
+            "--reason",
+            "close while herdr down",
+            "--actor",
+            "tj",
+            "--json",
+        ]);
+        if !close_fail.status.success() {
+            return Err("close during herdr failure should succeed".to_string());
+        }
+        if count_cleanup_events(&t_fail)? != 1 {
+            return Err("expected 1 failed cleanup record on close".to_string());
+        }
+        // Same error on sweep -> suppressed (zero new records), surfaces in catchup.
+        let sw_fail_same = run_cli(&["cleanup", "--sweep", "--json"]);
+        if sw_fail_same.status.success() {
+            return Err("sweep with failing task should exit non-zero".to_string());
+        }
+        if count_cleanup_events(&t_fail)? != 1 || count_cleanup_notes(&t_fail)? != 1 {
+            return Err("identical failure reason duplicated cleanup records".to_string());
+        }
+        let cu_fail: Value = serde_json::from_slice(&run_cli(&["catchup", "--json"]).stdout)
+            .map_err(|e| e.to_string())?;
+        if cu_fail["pending_cleanups_count"].as_u64() != Some(1)
+            || cu_fail["pending_cleanups"][0]["task_id"] != t_fail
+            || cu_fail["pending_cleanups"][0]["outcome"] != "failed"
+        {
+            return Err(format!(
+                "failed task missing from catchup pending_cleanups: {cu_fail}"
+            ));
+        }
+
+        // New error reason -> recorded exactly once (count 1 -> 2), then repeat suppressed.
+        {
+            let mut g = state.lock().unwrap();
+            g.fail_message = Some("socket timeout B".to_string());
+        }
+        let _ = run_cli(&["cleanup", "--sweep", "--json"]);
+        if count_cleanup_events(&t_fail)? != 2 || count_cleanup_notes(&t_fail)? != 2 {
+            return Err("changed failure reason should be recorded exactly once".to_string());
+        }
+        let _ = run_cli(&["cleanup", "--sweep", "--json"]);
+        if count_cleanup_events(&t_fail)? != 2 || count_cleanup_notes(&t_fail)? != 2 {
+            return Err("repeated new failure reason should be suppressed".to_string());
+        }
+
+        Ok(())
+    })();
+
+    server_task.abort();
+    let _ = fs::remove_dir_all(&tmp);
+    let _ = admin
+        .execute("SELECT pg_advisory_unlock($1)", &[&CLI_TEST_LOCK_KEY])
+        .await;
+
+    if let Err(msg) = res {
+        panic!(
+            "cleanup_sweep_retries_deferred_suppresses_duplicates_and_surfaces_in_catchup failed: {msg}"
+        );
+    }
+}

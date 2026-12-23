@@ -289,6 +289,7 @@ async fn cleanup_store_records_outcomes_without_altering_task_verdict_or_dispatc
         trigger: CleanupTrigger::PostClose,
         dry_run: false,
         noop: false,
+        record_suppressed: false,
         outcome: CleanupOverallOutcome::Preserved,
         dispatch_event_id: Some(verify_disp.event_id.clone()),
         dispatches_evaluated: 2,
@@ -332,7 +333,8 @@ async fn cleanup_store_records_outcomes_without_altering_task_verdict_or_dispatc
             now: None,
         })
         .await
-        .unwrap();
+        .unwrap()
+        .expect("first cleanup record should persist");
 
     // Verify task record, updated_at, closed_at, verdict, and latest_dispatch are untouched.
     let after_detail = store.task_detail(&closed_dispatched.id, 100).await.unwrap();
@@ -398,6 +400,433 @@ async fn cleanup_store_records_outcomes_without_altering_task_verdict_or_dispatc
             .map(|c| c.event_id.as_str()),
         Some(rec.event_id.as_str())
     );
+
+    let _ = admin
+        .execute("SELECT pg_advisory_unlock($1)", &[&CLEANUP_LOCK_KEY])
+        .await;
+}
+
+#[tokio::test]
+async fn cleanup_store_suppresses_unchanged_duplicates_and_surfaces_pending_cleanups_in_catchup() {
+    let Some((store, writer, admin, _driver)) = setup_fresh_store(
+        "cleanup_store_suppresses_unchanged_duplicates_and_surfaces_pending_cleanups_in_catchup",
+    )
+    .await
+    else {
+        return;
+    };
+
+    let make_closed_dispatched = |title: &'static str, ws: &'static str, wt: &'static str| {
+        let writer = writer.clone();
+        async move {
+            let task = writer
+                .create_task(&CreateTaskInput {
+                    title: title.to_string(),
+                    repo: Some("herdr-quartermaster".to_string()),
+                    actor: "tj".to_string(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let cl = writer
+                .claim_for_dispatch(&ClaimTaskInput {
+                    task_id: task.id.clone(),
+                    actor: "claude".to_string(),
+                    ttl_seconds: None,
+                    now: None,
+                })
+                .await
+                .unwrap();
+            let disp = writer
+                .record_dispatch(&RecordDispatchInput {
+                    task_id: task.id.clone(),
+                    actor: "claude".to_string(),
+                    agent_name: task.id.clone(),
+                    agent_kind: "claude".to_string(),
+                    model: None,
+                    mode: DispatchMode::Work,
+                    workspace_id: ws.to_string(),
+                    pane_id: format!("{ws}:p1"),
+                    tab_id: Some(format!("{ws}:t1")),
+                    worktree_path: wt.to_string(),
+                    branch: format!("tj/{}", task.id),
+                    claim_fencing: cl.fencing,
+                    now: None,
+                })
+                .await
+                .unwrap();
+            writer
+                .close_by_operator(&OperatorCloseInput {
+                    task_id: task.id.clone(),
+                    actor: "tj".to_string(),
+                    reason: "done".to_string(),
+                    now: None,
+                })
+                .await
+                .unwrap();
+            (task, disp)
+        }
+    };
+
+    let (t_deferred, d_deferred) = make_closed_dispatched(
+        "Deferred live worker task",
+        "w30",
+        "/data/worktrees/herdr-quartermaster/t-def",
+    )
+    .await;
+    let (t_preserved, d_preserved) = make_closed_dispatched(
+        "Preserved dirty worktree task",
+        "w31",
+        "/data/worktrees/herdr-quartermaster/t-pres",
+    )
+    .await;
+    let (t_failed, d_failed) = make_closed_dispatched(
+        "Failed herdr cleanup task",
+        "w32",
+        "/data/worktrees/herdr-quartermaster/t-fail",
+    )
+    .await;
+
+    // 1. Initial post-close SkippedLiveWorker records once and surfaces in catchup.
+    let deferred_report = TaskCleanupReport {
+        task_id: t_deferred.id.clone(),
+        task_title: Some(t_deferred.title.clone()),
+        trigger: CleanupTrigger::PostClose,
+        dry_run: false,
+        noop: false,
+        record_suppressed: false,
+        outcome: CleanupOverallOutcome::SkippedLiveWorker,
+        dispatch_event_id: Some(d_deferred.event_id.clone()),
+        dispatches_evaluated: 1,
+        herdr: vec![HerdrCleanupOutcome {
+            action: HerdrCleanupAction::SkippedLiveWorker,
+            workspace_id: Some("w30".to_string()),
+            pane_id: Some("w30:p1".to_string()),
+            agent_name: Some(t_deferred.id.clone()),
+            live_agent_status: Some("done".to_string()),
+            shared_workspace: false,
+            reason: format!(
+                "live worker {} (status=done) still attached in pane w30:p1; skipping teardown",
+                t_deferred.id
+            ),
+        }],
+        worktree: WorktreeCleanupOutcome {
+            action: WorktreeCleanupAction::SkippedLiveWorker,
+            path: Some("/data/worktrees/herdr-quartermaster/t-def".to_string()),
+            preserve_reason: None,
+            dirty: false,
+            unmerged: false,
+            checked_out_branch: None,
+            main_ref: None,
+            reason: "live worker still attached; worktree evaluation deferred".to_string(),
+        },
+        branch: BranchCleanupOutcome {
+            action: BranchCleanupAction::SkippedLiveWorker,
+            branch: Some(format!("tj/{}", t_deferred.id)),
+            deleted_branches: Vec::new(),
+            preserved_branches: Vec::new(),
+            reason: "live worker still attached; branch evaluation deferred".to_string(),
+        },
+        event_id: None,
+        note_seq: None,
+        warnings: Vec::new(),
+    };
+    let rec1 = writer
+        .record_cleanup(&RecordCleanupInput {
+            task_id: t_deferred.id.clone(),
+            actor: "tj".to_string(),
+            report: deferred_report.clone(),
+            now: None,
+        })
+        .await
+        .unwrap()
+        .expect("initial deferred cleanup must be recorded");
+
+    let count_cleanup_events = |task_id: String| {
+        let store = store.clone();
+        async move {
+            store
+                .list_events(0, Some("task"), Some(&task_id), 200)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.kind == EVENT_TASK_CLEANUP)
+                .count()
+        }
+    };
+    let count_cleanup_notes = |task_id: String| {
+        let store = store.clone();
+        async move {
+            store
+                .list_notes(&task_id)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|n| n.body.starts_with("CLEANUP:"))
+                .count()
+        }
+    };
+
+    assert_eq!(count_cleanup_events(t_deferred.id.clone()).await, 1);
+    assert_eq!(count_cleanup_notes(t_deferred.id.clone()).await, 1);
+
+    // Two consecutive unchanged sweep attempts (including done -> idle status jitter) add zero records.
+    for status in ["done", "idle"] {
+        let mut repeat = deferred_report.clone();
+        repeat.trigger = CleanupTrigger::Sweep;
+        repeat.herdr[0].live_agent_status = Some(status.to_string());
+        repeat.herdr[0].reason = format!(
+            "live worker {} (status={status}) still attached in pane w30:p1; skipping teardown",
+            t_deferred.id
+        );
+        let res = writer
+            .record_cleanup(&RecordCleanupInput {
+                task_id: t_deferred.id.clone(),
+                actor: "tj".to_string(),
+                report: repeat,
+                now: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            res.is_none(),
+            "unchanged deferred outcome must be suppressed"
+        );
+    }
+    assert_eq!(count_cleanup_events(t_deferred.id.clone()).await, 1);
+    assert_eq!(count_cleanup_notes(t_deferred.id.clone()).await, 1);
+
+    // 2. Preserved dirty task records once on close, suppresses on sweep (WorkspaceClosed -> AlreadyGone),
+    //    and does NOT show up as a pending cleanup in catchup.
+    let preserved_close = TaskCleanupReport {
+        task_id: t_preserved.id.clone(),
+        task_title: Some(t_preserved.title.clone()),
+        trigger: CleanupTrigger::PostClose,
+        dry_run: false,
+        noop: false,
+        record_suppressed: false,
+        outcome: CleanupOverallOutcome::Preserved,
+        dispatch_event_id: Some(d_preserved.event_id.clone()),
+        dispatches_evaluated: 1,
+        herdr: vec![HerdrCleanupOutcome {
+            action: HerdrCleanupAction::WorkspaceClosed,
+            workspace_id: Some("w31".to_string()),
+            pane_id: Some("w31:p1".to_string()),
+            agent_name: Some(t_preserved.id.clone()),
+            live_agent_status: None,
+            shared_workspace: false,
+            reason: "closed workspace w31".to_string(),
+        }],
+        worktree: WorktreeCleanupOutcome {
+            action: WorktreeCleanupAction::Preserved,
+            path: Some("/data/worktrees/herdr-quartermaster/t-pres".to_string()),
+            preserve_reason: Some(WorktreePreserveReason::Dirty),
+            dirty: true,
+            unmerged: false,
+            checked_out_branch: Some(format!("tj/{}", t_preserved.id)),
+            main_ref: Some("refs/heads/main".to_string()),
+            reason: "preserved: dirty (1 modified)".to_string(),
+        },
+        branch: BranchCleanupOutcome {
+            action: BranchCleanupAction::Preserved,
+            branch: Some(format!("tj/{}", t_preserved.id)),
+            deleted_branches: Vec::new(),
+            preserved_branches: vec![format!("tj/{}", t_preserved.id)],
+            reason: "worktree preserved (dirty)".to_string(),
+        },
+        event_id: None,
+        note_seq: None,
+        warnings: Vec::new(),
+    };
+    assert!(writer
+        .record_cleanup(&RecordCleanupInput {
+            task_id: t_preserved.id.clone(),
+            actor: "tj".to_string(),
+            report: preserved_close.clone(),
+            now: None,
+        })
+        .await
+        .unwrap()
+        .is_some());
+
+    let mut preserved_sweep = preserved_close.clone();
+    preserved_sweep.trigger = CleanupTrigger::Sweep;
+    preserved_sweep.herdr[0].action = HerdrCleanupAction::AlreadyGone;
+    preserved_sweep.herdr[0].reason = "workspace w31 already gone".to_string();
+    assert!(writer
+        .record_cleanup(&RecordCleanupInput {
+            task_id: t_preserved.id.clone(),
+            actor: "tj".to_string(),
+            report: preserved_sweep,
+            now: None,
+        })
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(count_cleanup_events(t_preserved.id.clone()).await, 1);
+
+    // 3. Failed task suppresses identical failure reason, records once when reason changes.
+    let failed_a = TaskCleanupReport {
+        task_id: t_failed.id.clone(),
+        task_title: Some(t_failed.title.clone()),
+        trigger: CleanupTrigger::PostClose,
+        dry_run: false,
+        noop: false,
+        record_suppressed: false,
+        outcome: CleanupOverallOutcome::Failed,
+        dispatch_event_id: Some(d_failed.event_id.clone()),
+        dispatches_evaluated: 1,
+        herdr: vec![HerdrCleanupOutcome {
+            action: HerdrCleanupAction::Failed,
+            workspace_id: Some("w32".to_string()),
+            pane_id: Some("w32:p1".to_string()),
+            agent_name: Some(t_failed.id.clone()),
+            live_agent_status: None,
+            shared_workspace: false,
+            reason: "herdr liveness check failed: connection refused".to_string(),
+        }],
+        worktree: WorktreeCleanupOutcome {
+            action: WorktreeCleanupAction::SkippedHerdrUnverified,
+            path: Some("/data/worktrees/herdr-quartermaster/t-fail".to_string()),
+            preserve_reason: None,
+            dirty: false,
+            unmerged: false,
+            checked_out_branch: None,
+            main_ref: None,
+            reason: "Herdr liveness check failed".to_string(),
+        },
+        branch: BranchCleanupOutcome {
+            action: BranchCleanupAction::SkippedHerdrUnverified,
+            branch: Some(format!("tj/{}", t_failed.id)),
+            deleted_branches: Vec::new(),
+            preserved_branches: Vec::new(),
+            reason: "Herdr liveness check failed".to_string(),
+        },
+        event_id: None,
+        note_seq: None,
+        warnings: Vec::new(),
+    };
+    assert!(writer
+        .record_cleanup(&RecordCleanupInput {
+            task_id: t_failed.id.clone(),
+            actor: "tj".to_string(),
+            report: failed_a.clone(),
+            now: None,
+        })
+        .await
+        .unwrap()
+        .is_some());
+    assert!(writer
+        .record_cleanup(&RecordCleanupInput {
+            task_id: t_failed.id.clone(),
+            actor: "tj".to_string(),
+            report: failed_a.clone(),
+            now: None,
+        })
+        .await
+        .unwrap()
+        .is_none());
+
+    let mut failed_b = failed_a.clone();
+    failed_b.trigger = CleanupTrigger::Sweep;
+    failed_b.herdr[0].reason = "herdr liveness check failed: permission denied".to_string();
+    assert!(writer
+        .record_cleanup(&RecordCleanupInput {
+            task_id: t_failed.id.clone(),
+            actor: "tj".to_string(),
+            report: failed_b,
+            now: None,
+        })
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(count_cleanup_events(t_failed.id.clone()).await, 2);
+
+    // 4. Catchup surfaces t_deferred (skipped_live_worker) and t_failed (failed), NOT t_preserved.
+    let cu = store.catchup().await.unwrap();
+    assert_eq!(cu.pending_cleanups_count, 2);
+    assert_eq!(cu.pending_cleanups.len(), 2);
+    let def_item = cu
+        .pending_cleanups
+        .iter()
+        .find(|p| p.task_id == t_deferred.id)
+        .expect("deferred task must appear in catchup pending_cleanups");
+    assert_eq!(def_item.outcome, CleanupOverallOutcome::SkippedLiveWorker);
+    assert_eq!(def_item.event_id, rec1.event_id);
+    assert!(def_item
+        .reason
+        .as_deref()
+        .is_some_and(|r| r.contains("still attached in pane w30:p1")));
+    assert!(cu.pending_cleanups.iter().any(|p| p.task_id == t_failed.id));
+    assert!(!cu
+        .pending_cleanups
+        .iter()
+        .any(|p| p.task_id == t_preserved.id));
+
+    // 5. Completing cleanup on t_deferred records once and removes it from catchup pending_cleanups.
+    let cleaned_report = TaskCleanupReport {
+        task_id: t_deferred.id.clone(),
+        task_title: Some(t_deferred.title.clone()),
+        trigger: CleanupTrigger::Sweep,
+        dry_run: false,
+        noop: false,
+        record_suppressed: false,
+        outcome: CleanupOverallOutcome::Cleaned,
+        dispatch_event_id: Some(d_deferred.event_id.clone()),
+        dispatches_evaluated: 1,
+        herdr: vec![HerdrCleanupOutcome {
+            action: HerdrCleanupAction::WorkspaceClosed,
+            workspace_id: Some("w30".to_string()),
+            pane_id: Some("w30:p1".to_string()),
+            agent_name: Some(t_deferred.id.clone()),
+            live_agent_status: None,
+            shared_workspace: false,
+            reason: "closed workspace w30".to_string(),
+        }],
+        worktree: WorktreeCleanupOutcome {
+            action: WorktreeCleanupAction::Removed,
+            path: Some("/data/worktrees/herdr-quartermaster/t-def".to_string()),
+            preserve_reason: None,
+            dirty: false,
+            unmerged: false,
+            checked_out_branch: Some(format!("tj/{}", t_deferred.id)),
+            main_ref: Some("refs/heads/main".to_string()),
+            reason: "removed clean worktree merged into refs/heads/main".to_string(),
+        },
+        branch: BranchCleanupOutcome {
+            action: BranchCleanupAction::Deleted,
+            branch: Some(format!("tj/{}", t_deferred.id)),
+            deleted_branches: vec![format!("tj/{}", t_deferred.id)],
+            preserved_branches: Vec::new(),
+            reason: "deleted merged branch".to_string(),
+        },
+        event_id: None,
+        note_seq: None,
+        warnings: Vec::new(),
+    };
+    assert!(writer
+        .record_cleanup(&RecordCleanupInput {
+            task_id: t_deferred.id.clone(),
+            actor: "tj".to_string(),
+            report: cleaned_report,
+            now: None,
+        })
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(count_cleanup_events(t_deferred.id.clone()).await, 2);
+    assert_eq!(count_cleanup_notes(t_deferred.id.clone()).await, 2);
+
+    let cu_after = store.catchup().await.unwrap();
+    assert_eq!(cu_after.pending_cleanups_count, 1);
+    assert!(!cu_after
+        .pending_cleanups
+        .iter()
+        .any(|p| p.task_id == t_deferred.id));
+    assert!(cu_after
+        .pending_cleanups
+        .iter()
+        .any(|p| p.task_id == t_failed.id));
 
     let _ = admin
         .execute("SELECT pg_advisory_unlock($1)", &[&CLEANUP_LOCK_KEY])

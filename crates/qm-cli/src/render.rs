@@ -517,6 +517,38 @@ pub fn render_catchup(data: &CatchupData) -> String {
         }
     }
 
+    if !data.pending_cleanups.is_empty() {
+        let _ = writeln!(out, "\nPending cleanups ({}):", data.pending_cleanups_count);
+        let id_w = data
+            .pending_cleanups
+            .iter()
+            .map(|p| p.task_id.len())
+            .max()
+            .unwrap_or(2);
+        let outcome_w = data
+            .pending_cleanups
+            .iter()
+            .map(|p| p.outcome.as_str().len() + 2)
+            .max()
+            .unwrap_or(4);
+        for item in &data.pending_cleanups {
+            let outcome_tag = format!("[{}]", item.outcome.as_str());
+            let reason = item
+                .reason
+                .as_deref()
+                .filter(|r| !r.trim().is_empty())
+                .map(|r| format!(" — {}", truncate(&single_line(r), 100)))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "  {:<id_w$}  {:<outcome_w$}  {}{reason}",
+                item.task_id,
+                outcome_tag,
+                truncate(&single_line(&item.title), 72),
+            );
+        }
+    }
+
     if !data.overdue_handoffs.is_empty() {
         let _ = writeln!(
             out,
@@ -2910,6 +2942,8 @@ fn append_cleanup_details(out: &mut String, report: &TaskCleanupReport, indent: 
             .map(|n| format!(", note #{n}"))
             .unwrap_or_default();
         let _ = writeln!(out, "{indent}recorded: {ev}{note_part}");
+    } else if report.record_suppressed {
+        let _ = writeln!(out, "{indent}recorded: unchanged (suppressed duplicate)");
     }
     for warn in &report.warnings {
         let _ = writeln!(out, "{indent}warning:  {}", single_line(warn));
