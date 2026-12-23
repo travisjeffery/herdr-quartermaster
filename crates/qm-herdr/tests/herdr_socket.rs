@@ -6,11 +6,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use qm_core::WorktreePreserveReason;
 use qm_herdr::{
-    evaluate_agent_readiness, git_common_dir, inspect_git_checkout, list_git_worktrees,
-    prepare_task_worktree, start_and_deliver_prompt, AgentReadiness, HerdrBackend, HerdrError,
-    HerdrSocketClient, LaunchFailureStage, OpenPaneRequest, PaneFenceProbe, ReadinessPolicy,
-    SocketHerdrBackend, StartAgentRequest,
+    delete_merged_branch, evaluate_agent_readiness, git_common_dir, inspect_branch_for_deletion,
+    inspect_git_checkout, inspect_worktree_for_cleanup, list_git_worktrees, prepare_task_worktree,
+    remove_clean_merged_worktree, start_and_deliver_prompt, AgentReadiness, BranchDeleteOutcome,
+    BranchMergeStatus, HerdrBackend, HerdrError, HerdrSocketClient, LaunchFailureStage,
+    OpenPaneRequest, PaneFenceProbe, ReadinessPolicy, SocketHerdrBackend, StartAgentRequest,
+    WorktreeInspection,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -1106,6 +1109,335 @@ fn inspect_git_checkout_resolves_linked_worktree_branch_and_shared_common_dir() 
     assert_eq!(from_subdir.branch.as_deref(), Some(prep.branch.as_str()));
     assert_eq!(Some(from_subdir.common_dir.clone()), git_common_dir(&repo));
     assert_ne!(Some(from_subdir.common_dir), git_common_dir(&other_repo));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn socket_backend_cleanup_methods_close_workspace_pane_and_handle_already_gone() {
+    let srv = FakeHerdrServer::start(
+        "cleanup-rpc",
+        Arc::new(|method, params| match method {
+            "pane.list" => {
+                if params["workspace_id"] == "w-gone" {
+                    Err(("workspace_not_found", "gone"))
+                } else {
+                    Ok(json!({
+                        "type": "pane_list",
+                        "panes": [{
+                            "pane_id": "w1:p1",
+                            "workspace_id": "w1",
+                            "tab_id": "w1:t1"
+                        }]
+                    }))
+                }
+            }
+            "workspace.get" => {
+                if params["workspace_id"] == "w-gone" {
+                    Err(("workspace_not_found", "gone"))
+                } else {
+                    Ok(json!({
+                        "type": "workspace_info",
+                        "workspace": {
+                            "workspace_id": "w1",
+                            "label": "t-clean1",
+                            "pane_count": 1,
+                            "tab_count": 1
+                        }
+                    }))
+                }
+            }
+            "workspace.close" => {
+                if params["workspace_id"] == "w-gone" {
+                    Err(("workspace_not_found", "already gone"))
+                } else {
+                    Ok(json!({}))
+                }
+            }
+            "pane.close" => {
+                if params["pane_id"] == "w1:p-gone" {
+                    Err(("pane_not_found", "already gone"))
+                } else {
+                    Ok(json!({}))
+                }
+            }
+            "tab.close" => Ok(json!({})),
+            "agent.get" => {
+                if params["target"] == "t-gone" {
+                    Err(("agent_not_found", "missing"))
+                } else {
+                    Ok(json!({
+                        "type": "agent_info",
+                        "agent": {
+                            "name": "t-live1",
+                            "agent": "claude",
+                            "agent_status": "working",
+                            "pane_id": "w1:p1",
+                            "workspace_id": "w1"
+                        }
+                    }))
+                }
+            }
+            _ => Err(("unknown_method", "unsupported")),
+        }),
+    )
+    .await;
+
+    let client = HerdrSocketClient::new(&srv.socket_path);
+    client.tab_close("w1:t1").await.unwrap();
+
+    let backend = SocketHerdrBackend::new(client);
+    assert!(backend
+        .list_workspace_panes("w-gone")
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        backend
+            .list_workspace_panes("w1")
+            .await
+            .unwrap()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(backend.get_workspace("w-gone").await.unwrap().is_none());
+    assert_eq!(
+        backend
+            .get_workspace("w1")
+            .await
+            .unwrap()
+            .unwrap()
+            .workspace_id,
+        "w1"
+    );
+    assert!(backend.get_agent("t-gone").await.unwrap().is_none());
+    assert_eq!(
+        backend
+            .get_agent("t-live1")
+            .await
+            .unwrap()
+            .unwrap()
+            .agent_status,
+        "working"
+    );
+
+    assert!(backend.close_workspace("w1").await.unwrap());
+    assert!(!backend.close_workspace("w-gone").await.unwrap());
+    assert!(backend.close_pane("w1:p1").await.unwrap());
+    assert!(!backend.close_pane("w1:p-gone").await.unwrap());
+
+    let methods: Vec<String> = srv.recorded().into_iter().map(|r| r.method).collect();
+    assert!(methods.contains(&"workspace.close".to_string()));
+    assert!(methods.contains(&"pane.close".to_string()));
+    assert!(methods.contains(&"tab.close".to_string()));
+}
+
+fn run_git_ok(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git -C {} {args:?} failed: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn worktree_cleanup_enforces_dirty_unmerged_main_checkout_and_clean_merged_rails() {
+    let tmp = scratch_dir("worktree-cleanup");
+    let repo = tmp.join("demo-repo");
+    let wt_root = tmp.join("worktrees");
+    init_scratch_git_repo(&repo);
+
+    // Main checkout must NEVER be approved for removal.
+    let main_ins = inspect_worktree_for_cleanup(&repo, Some(&repo), "main").unwrap();
+    assert!(matches!(
+        main_ins,
+        WorktreeInspection::Preserve {
+            reason: WorktreePreserveReason::MainCheckout,
+            ..
+        }
+    ));
+
+    // 1. Clean worktree with branch merged into main -> CleanMerged, removed cleanly, branch deleted.
+    let wt_clean =
+        prepare_task_worktree(&repo, &wt_root, "tj/", "main", "t-cln001", "Clean merged").unwrap();
+    fs::write(wt_clean.path.join("merged.txt"), "shipped\n").unwrap();
+    run_git_ok(&wt_clean.path, &["add", "merged.txt"]);
+    run_git_ok(&wt_clean.path, &["commit", "-m", "shipped change"]);
+    run_git_ok(
+        &repo,
+        &["merge", "--no-ff", &wt_clean.branch, "-m", "merge clean"],
+    );
+
+    let ins = inspect_worktree_for_cleanup(&wt_clean.path, Some(&repo), "main").unwrap();
+    let (repo_root, toplevel) = match ins {
+        WorktreeInspection::CleanMerged {
+            repo_root,
+            toplevel,
+            ref checked_out_branch,
+            ..
+        } => {
+            assert_eq!(
+                checked_out_branch.as_deref(),
+                Some(wt_clean.branch.as_str())
+            );
+            (repo_root, toplevel)
+        }
+        other => panic!("expected CleanMerged, got {other:?}"),
+    };
+    assert!(matches!(
+        inspect_branch_for_deletion(&repo_root, &wt_clean.branch, "main", Some(&toplevel)).unwrap(),
+        BranchMergeStatus::Merged { .. }
+    ));
+    assert!(remove_clean_merged_worktree(&repo_root, &toplevel).unwrap());
+    assert!(!wt_clean.path.exists());
+    assert!(matches!(
+        delete_merged_branch(&repo_root, &wt_clean.branch, "main").unwrap(),
+        BranchDeleteOutcome::Deleted { .. }
+    ));
+    assert_eq!(
+        delete_merged_branch(&repo_root, &wt_clean.branch, "main").unwrap(),
+        BranchDeleteOutcome::AlreadyGone
+    );
+
+    // 2. Dirty worktree (modified tracked file + untracked file) -> Preserve(Dirty).
+    let wt_dirty =
+        prepare_task_worktree(&repo, &wt_root, "tj/", "main", "t-drt001", "Dirty wt").unwrap();
+    fs::write(wt_dirty.path.join("README.md"), "uncommitted edit\n").unwrap();
+    fs::create_dir_all(wt_dirty.path.join("nested")).unwrap();
+    fs::write(wt_dirty.path.join("nested/untracked.txt"), "wip\n").unwrap();
+    let dirty_ins = inspect_worktree_for_cleanup(&wt_dirty.path, Some(&repo), "main").unwrap();
+    match dirty_ins {
+        WorktreeInspection::Preserve {
+            reason,
+            dirty,
+            unmerged,
+            detail,
+            ..
+        } => {
+            assert_eq!(reason, WorktreePreserveReason::Dirty);
+            assert!(dirty);
+            assert!(!unmerged);
+            assert!(detail.contains("modified") && detail.contains("untracked"));
+        }
+        other => panic!("expected Preserve(Dirty), got {other:?}"),
+    }
+
+    // 3. Clean but unmerged worktree -> Preserve(Unmerged), branch preserved.
+    let wt_unmerged =
+        prepare_task_worktree(&repo, &wt_root, "tj/", "main", "t-unm001", "Unmerged wt").unwrap();
+    fs::write(wt_unmerged.path.join("wip.txt"), "not merged yet\n").unwrap();
+    run_git_ok(&wt_unmerged.path, &["add", "wip.txt"]);
+    run_git_ok(&wt_unmerged.path, &["commit", "-m", "unmerged commit"]);
+    let unm_ins = inspect_worktree_for_cleanup(&wt_unmerged.path, Some(&repo), "main").unwrap();
+    match unm_ins {
+        WorktreeInspection::Preserve {
+            reason,
+            dirty,
+            unmerged,
+            ..
+        } => {
+            assert_eq!(reason, WorktreePreserveReason::Unmerged);
+            assert!(!dirty);
+            assert!(unmerged);
+        }
+        other => panic!("expected Preserve(Unmerged), got {other:?}"),
+    }
+    assert!(matches!(
+        delete_merged_branch(&repo, &wt_unmerged.branch, "main").unwrap(),
+        BranchDeleteOutcome::Preserved { .. }
+    ));
+
+    // 4. Both dirty AND unmerged -> Preserve(Both).
+    fs::write(wt_unmerged.path.join("extra.tmp"), "dirty too\n").unwrap();
+    let both_ins = inspect_worktree_for_cleanup(&wt_unmerged.path, Some(&repo), "main").unwrap();
+    assert!(matches!(
+        both_ins,
+        WorktreeInspection::Preserve {
+            reason: WorktreePreserveReason::Both,
+            dirty: true,
+            unmerged: true,
+            ..
+        }
+    ));
+
+    // 5. Switched branch inside worktree + stale local `main` behind `origin/main` +
+    //    main repo checkout sitting on an unrelated branch: must still detect merged
+    //    against `origin/main` and safely delete the merged branch!
+    let bare_origin = tmp.join("origin.git");
+    run_git_ok(&tmp, &["init", "--bare", bare_origin.to_str().unwrap()]);
+    run_git_ok(
+        &repo,
+        &["remote", "add", "origin", bare_origin.to_str().unwrap()],
+    );
+    run_git_ok(&repo, &["push", "-u", "origin", "main"]);
+
+    let wt_switched =
+        prepare_task_worktree(&repo, &wt_root, "tj/", "main", "t-sw0001", "Switched").unwrap();
+    run_git_ok(&wt_switched.path, &["checkout", "-b", "tj/switched-pr"]);
+    fs::write(wt_switched.path.join("pr.txt"), "pr work\n").unwrap();
+    run_git_ok(&wt_switched.path, &["add", "pr.txt"]);
+    run_git_ok(&wt_switched.path, &["commit", "-m", "pr commit"]);
+
+    // While unmerged, MUST preserve even though the initial dispatch branch is at main!
+    let unm_switched =
+        inspect_worktree_for_cleanup(&wt_switched.path, Some(&repo), "main").unwrap();
+    assert!(matches!(
+        unm_switched,
+        WorktreeInspection::Preserve {
+            reason: WorktreePreserveReason::Unmerged,
+            ..
+        }
+    ));
+
+    // Simulate PR merging into origin/main while local `main` stays stale AND
+    // main repo checkout moves to another branch.
+    run_git_ok(
+        &wt_switched.path,
+        &["push", "origin", "tj/switched-pr:main"],
+    );
+    run_git_ok(&repo, &["fetch", "origin"]);
+    run_git_ok(&repo, &["checkout", "-b", "unrelated-operator-branch"]);
+
+    let merged_switched =
+        inspect_worktree_for_cleanup(&wt_switched.path, Some(&repo), "main").unwrap();
+    match merged_switched {
+        WorktreeInspection::CleanMerged {
+            repo_root,
+            toplevel,
+            checked_out_branch,
+            main_ref,
+            ..
+        } => {
+            assert_eq!(checked_out_branch.as_deref(), Some("tj/switched-pr"));
+            assert_eq!(main_ref, "refs/remotes/origin/main");
+            assert!(remove_clean_merged_worktree(&repo_root, &toplevel).unwrap());
+            assert!(matches!(
+                delete_merged_branch(&repo_root, "tj/switched-pr", "main").unwrap(),
+                BranchDeleteOutcome::Deleted { .. }
+            ));
+            assert!(matches!(
+                delete_merged_branch(&repo_root, &wt_switched.branch, "main").unwrap(),
+                BranchDeleteOutcome::Deleted { .. }
+            ));
+        }
+        other => panic!("expected CleanMerged against origin/main, got {other:?}"),
+    }
+
+    // Protected branch `main` is never deleted.
+    assert!(matches!(
+        delete_merged_branch(&repo, "main", "main").unwrap(),
+        BranchDeleteOutcome::Preserved { .. }
+    ));
 
     let _ = fs::remove_dir_all(&tmp);
 }

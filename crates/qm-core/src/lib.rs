@@ -5,6 +5,7 @@
 //! No Postgres, tokio, or filesystem I/O lives here; `qm-store` and
 //! `qm-herdr` are the I/O edges that depend on `qm-core`.
 
+pub mod cleanup;
 pub mod close;
 pub mod config;
 pub mod envelope;
@@ -15,6 +16,14 @@ pub mod models;
 pub mod prime;
 pub mod review;
 pub mod time;
+
+pub use cleanup::{
+    format_cleanup_note, is_live_worker_status, BranchCleanupAction, BranchCleanupOutcome,
+    CleanupEventSummary, CleanupOverallOutcome, CleanupSweepReport, CleanupTrigger,
+    ClosedDispatchedTask, HerdrCleanupAction, HerdrCleanupOutcome, RecordCleanupInput,
+    RecordedCleanup, TaskCleanupReport, WorktreeCleanupAction, WorktreeCleanupOutcome,
+    WorktreePreserveReason, CLEANUP_NOTE_PREFIX, EVENT_TASK_CLEANUP,
+};
 
 pub use close::{
     build_evaluation_skeleton, criteria_digest, enumerate_criteria, evaluate_criteria,

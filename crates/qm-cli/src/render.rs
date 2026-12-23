@@ -1,14 +1,14 @@
 use std::fmt::Write as _;
 
 use qm_store::{
-    build_evaluation_skeleton, format_round_progress, CatchupData, CloseOutcome, CloseResult,
-    ConfigCheck, CriterionStatus, DispatchMode, DoorbellOutcome, EvaluationOutcome, Event,
-    FileClaimResult, ImportReport, Lease, LeaseResult, Message, PrimeData, PrimeSiblingInbox,
-    ReviewLoop, ReviewLoopSummary, ScheduleEntry, SchemaStatus, SettleMessagesReport, TableCounts,
-    TaskDetail, TaskHold, TaskNote, TaskSummary, TaskVerificationState, WorkerIdentity,
-    LEASE_STATE_HELD, MSG_KIND_BROADCAST, MSG_KIND_FILE_CLAIM, MSG_KIND_HANDOFF,
-    MSG_KIND_INTERFACE_PROPOSAL, MSG_KIND_QUESTION, MSG_KIND_REVIEW_QUESTION, QM_WORKER_TASK_ENV,
-    VERDICT_KIND_ATTESTED,
+    build_evaluation_skeleton, format_round_progress, CatchupData, CleanupOverallOutcome,
+    CleanupSweepReport, CloseOutcome, CloseResult, ConfigCheck, CriterionStatus, DispatchMode,
+    DoorbellOutcome, EvaluationOutcome, Event, FileClaimResult, ImportReport, Lease, LeaseResult,
+    Message, PrimeData, PrimeSiblingInbox, ReviewLoop, ReviewLoopSummary, ScheduleEntry,
+    SchemaStatus, SettleMessagesReport, TableCounts, TaskCleanupReport, TaskDetail, TaskHold,
+    TaskNote, TaskSummary, TaskVerificationState, WorkerIdentity, LEASE_STATE_HELD,
+    MSG_KIND_BROADCAST, MSG_KIND_FILE_CLAIM, MSG_KIND_HANDOFF, MSG_KIND_INTERFACE_PROPOSAL,
+    MSG_KIND_QUESTION, MSG_KIND_REVIEW_QUESTION, QM_WORKER_TASK_ENV, VERDICT_KIND_ATTESTED,
 };
 use serde::Serialize;
 
@@ -2467,6 +2467,9 @@ pub fn render_review_verdict_output(out_data: &ReviewVerdictOutput) -> String {
         let _ = writeln!(out, "  feedback message recorded: {}", fb.id);
         append_doorbell_line(&mut out, &out_data.doorbell);
     }
+    if let Some(ref cleanup) = out_data.cleanup {
+        out.push_str(&render_post_close_cleanup(cleanup));
+    }
     out
 }
 
@@ -2768,5 +2771,147 @@ fn append_doorbell_line(out: &mut String, db: &DoorbellOutcome) {
             "Doorbell: not rung ({})",
             db.skipped_reason.as_deref().unwrap_or("skipped")
         );
+    }
+}
+
+pub fn render_post_close_cleanup(report: &TaskCleanupReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Cleanup ({}{}):",
+        report.outcome.as_str(),
+        if report.noop { ", no-op" } else { "" }
+    );
+    append_cleanup_details(&mut out, report, "  ");
+    out
+}
+
+pub fn render_cleanup_report(report: &TaskCleanupReport) -> String {
+    let mut out = String::new();
+    let mode = if report.dry_run { " [dry-run]" } else { "" };
+    let noop = if report.noop { " (no-op)" } else { "" };
+    let _ = writeln!(
+        out,
+        "Cleanup {}: {}{noop}{mode}",
+        report.task_id,
+        report.outcome.as_str()
+    );
+    if report.outcome == CleanupOverallOutcome::NoDispatch {
+        let _ = writeln!(out, "  no recorded dispatch for this task.");
+        return out;
+    }
+    append_cleanup_details(&mut out, report, "  ");
+    out
+}
+
+pub fn render_cleanup_sweep_report(sweep: &CleanupSweepReport) -> String {
+    let mut out = String::new();
+    let mode = if sweep.dry_run { " (dry-run)" } else { "" };
+    let _ = writeln!(
+        out,
+        "Cleanup sweep{mode}: scanned={} closed dispatched task(s), candidates={}, already_clean={}",
+        sweep.scanned_closed_tasks, sweep.candidates, sweep.already_clean
+    );
+    if !sweep.dry_run {
+        let _ = writeln!(
+            out,
+            "  cleaned={}, preserved={}, skipped_live_worker={}, failed={}",
+            sweep.cleaned, sweep.preserved, sweep.skipped_live_worker, sweep.failed
+        );
+    } else if sweep.candidates > 0 {
+        let _ = writeln!(
+            out,
+            "  preview: preserved={}, skipped_live_worker={}, failed={}",
+            sweep.preserved, sweep.skipped_live_worker, sweep.failed
+        );
+    }
+    if sweep.tasks.is_empty() {
+        let _ = writeln!(out, "No closed tasks with live dispatch machinery found.");
+        return out;
+    }
+    let _ = writeln!(out);
+    for task in &sweep.tasks {
+        let title = task
+            .task_title
+            .as_deref()
+            .map(|t| format!("  {}", single_line(t)))
+            .unwrap_or_default();
+        let _ = writeln!(out, "{}  [{}]{title}", task.task_id, task.outcome.as_str());
+        append_cleanup_details(&mut out, task, "  ");
+    }
+    out
+}
+
+fn append_cleanup_details(out: &mut String, report: &TaskCleanupReport, indent: &str) {
+    if let Some(ref disp_id) = report.dispatch_event_id {
+        let _ = writeln!(
+            out,
+            "{indent}dispatch: {disp_id} ({} recorded dispatch(es))",
+            report.dispatches_evaluated
+        );
+    }
+    for h in &report.herdr {
+        let target = match (&h.workspace_id, &h.pane_id) {
+            (Some(ws), Some(p)) if !ws.is_empty() && !p.is_empty() => format!("ws={ws} pane={p}"),
+            (Some(ws), _) if !ws.is_empty() => format!("ws={ws}"),
+            (_, Some(p)) if !p.is_empty() => format!("pane={p}"),
+            _ => "-".to_string(),
+        };
+        let reason = if h.reason.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" — {}", single_line(&h.reason))
+        };
+        let _ = writeln!(
+            out,
+            "{indent}herdr:    {} ({target}){reason}",
+            h.action.as_str()
+        );
+    }
+    let wt_path = report
+        .worktree
+        .path
+        .as_deref()
+        .map(|p| format!(" ({p})"))
+        .unwrap_or_default();
+    let wt_reason = if report.worktree.reason.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" — {}", single_line(&report.worktree.reason))
+    };
+    let _ = writeln!(
+        out,
+        "{indent}worktree: {}{wt_path}{wt_reason}",
+        report.worktree.action.as_str()
+    );
+
+    let br_label = if !report.branch.deleted_branches.is_empty() {
+        format!(" ({})", report.branch.deleted_branches.join(", "))
+    } else if !report.branch.preserved_branches.is_empty() {
+        format!(" ({})", report.branch.preserved_branches.join(", "))
+    } else if let Some(ref b) = report.branch.branch {
+        format!(" ({b})")
+    } else {
+        String::new()
+    };
+    let br_reason = if report.branch.reason.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" — {}", single_line(&report.branch.reason))
+    };
+    let _ = writeln!(
+        out,
+        "{indent}branch:   {}{br_label}{br_reason}",
+        report.branch.action.as_str()
+    );
+    if let Some(ref ev) = report.event_id {
+        let note_part = report
+            .note_seq
+            .map(|n| format!(", note #{n}"))
+            .unwrap_or_default();
+        let _ = writeln!(out, "{indent}recorded: {ev}{note_part}");
+    }
+    for warn in &report.warnings {
+        let _ = writeln!(out, "{indent}warning:  {}", single_line(warn));
     }
 }

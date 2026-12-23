@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -179,6 +179,8 @@ fn write_commands_attempt_live_db_without_guard_refusal() {
         &["close", "t-123456", "--weak", "too vague"][..],
         &["dispatch", "t-123456"][..],
         &["dispatch", "t-123456", "--attach", "w1:p1"][..],
+        &["cleanup", "t-123456"][..],
+        &["cleanup", "--sweep"][..],
         &["review", "start", "t-123456", "--no-dispatch"][..],
         &[
             "review",
@@ -4011,5 +4013,913 @@ directory = "{wt}"
 
     if let Err(msg) = res {
         panic!("dispatch_attach_recovery_end_to_end_via_cli failed: {msg}");
+    }
+}
+
+#[test]
+fn cleanup_cli_validates_target_flags_without_connecting() {
+    let neither = Command::new(bin_path())
+        .args(["cleanup"])
+        .env("QM_PG_SOCKET", "/nonexistent/qm-pg-socket")
+        .output()
+        .expect("spawn quartermaster-rs");
+    assert!(!neither.status.success());
+    assert!(
+        String::from_utf8_lossy(&neither.stderr).contains("requires either <task-id> or --sweep")
+    );
+
+    let both = Command::new(bin_path())
+        .args(["cleanup", "t-123456", "--sweep"])
+        .env("QM_PG_SOCKET", "/nonexistent/qm-pg-socket")
+        .output()
+        .expect("spawn quartermaster-rs");
+    assert!(!both.status.success());
+    assert!(String::from_utf8_lossy(&both.stderr).contains("not both"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cleanup_end_to_end_via_cli_covers_post_close_rails_retry_idempotency_and_sweep() {
+    let Some((host, user)) = scratch_socket_or_skip(
+        "cleanup_end_to_end_via_cli_covers_post_close_rails_retry_idempotency_and_sweep",
+    ) else {
+        return;
+    };
+    if !ensure_database(&host, &user, DEFAULT_CLI_TEST_DB)
+        .await
+        .expect("ensure cli test database")
+    {
+        eprintln!("skipping cleanup_end_to_end_via_cli: cannot connect to {host}");
+        return;
+    }
+
+    let mut pg_cfg = PgConfig::new();
+    pg_cfg.host(&host);
+    pg_cfg.dbname(DEFAULT_CLI_TEST_DB);
+    pg_cfg.user(&user);
+    let (admin, conn) = pg_cfg.connect(NoTls).await.expect("connect cli admin");
+    let _driver = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    admin
+        .execute("SELECT pg_advisory_lock($1)", &[&CLI_TEST_LOCK_KEY])
+        .await
+        .expect("acquire cli test lock");
+    admin
+        .batch_execute("DROP SCHEMA IF EXISTS qm CASCADE")
+        .await
+        .expect("reset qm schema");
+
+    let tmp = make_temp_dir("cleanup-e2e");
+    let repo_dir = tmp.join("sample-repo");
+    let wt_root = tmp.join("worktrees");
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git -C {} {args:?} failed: {}",
+            cwd.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
+    run_git(&repo_dir, &["config", "user.name", "Test User"]);
+    fs::write(repo_dir.join("README.md"), "hello\n").unwrap();
+    run_git(&repo_dir, &["add", "README.md"]);
+    run_git(&repo_dir, &["commit", "-m", "initial"]);
+
+    let cfg_path = tmp.join("config.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            "worker_agent = \"claude\"\nbase_branch = \"main\"\nbranch_prefix = \"tj/\"\n\n[repos]\nsample-repo = \"{}\"\n",
+            repo_dir.display()
+        ),
+    )
+    .unwrap();
+
+    #[derive(Default)]
+    struct CleanupHerdrState {
+        next_ws: usize,
+        workspaces: Vec<Value>,
+        panes: Vec<Value>,
+        agents: BTreeMap<String, Value>,
+        closed_workspaces: Vec<String>,
+        closed_panes: Vec<String>,
+        fail_all: bool,
+    }
+
+    let state = Arc::new(Mutex::new(CleanupHerdrState::default()));
+    let sock_path = tmp.join("herdr.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind fake herdr socket");
+    let state_srv = Arc::clone(&state);
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let state = Arc::clone(&state_srv);
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                    return;
+                };
+                let id = req["id"].as_str().unwrap_or("").to_string();
+                let method = req["method"].as_str().unwrap_or("");
+                let params = &req["params"];
+
+                let resp = {
+                    let mut guard = state.lock().unwrap();
+                    if guard.fail_all {
+                        json!({
+                            "id": id,
+                            "error": { "code": "server_unavailable", "message": "herdr temporarily down" }
+                        })
+                    } else {
+                        match method {
+                            "agent.list" => json!({
+                                "id": id,
+                                "result": {
+                                    "agents": guard.agents.values().cloned().collect::<Vec<_>>()
+                                }
+                            }),
+                            "agent.get" => {
+                                let target = params["target"].as_str().unwrap_or("");
+                                if let Some(a) = guard.agents.values().find(|a| {
+                                    a["name"].as_str() == Some(target)
+                                        || a["pane_id"].as_str() == Some(target)
+                                }) {
+                                    json!({ "id": id, "result": { "agent": a.clone() } })
+                                } else {
+                                    json!({
+                                        "id": id,
+                                        "error": { "code": "agent_not_found", "message": "not found" }
+                                    })
+                                }
+                            }
+                            "workspace.list" => json!({
+                                "id": id,
+                                "result": { "workspaces": guard.workspaces.clone() }
+                            }),
+                            "workspace.get" => {
+                                let ws_id = params["workspace_id"].as_str().unwrap_or("");
+                                if let Some(ws) = guard
+                                    .workspaces
+                                    .iter()
+                                    .find(|w| w["workspace_id"].as_str() == Some(ws_id))
+                                {
+                                    json!({ "id": id, "result": { "workspace": ws.clone() } })
+                                } else {
+                                    json!({
+                                        "id": id,
+                                        "error": { "code": "workspace_not_found", "message": "not found" }
+                                    })
+                                }
+                            }
+                            "workspace.create" => {
+                                guard.next_ws += 1;
+                                let ws_id = format!("w{}", guard.next_ws);
+                                let tab_id = format!("{ws_id}:t1");
+                                let pane_id = format!("{ws_id}:p1");
+                                let cwd = params["cwd"].as_str().unwrap_or("").to_string();
+                                let label = params["label"].as_str().unwrap_or("").to_string();
+                                let ws_val = json!({
+                                    "workspace_id": ws_id,
+                                    "label": label,
+                                    "focused": false,
+                                    "pane_count": 1,
+                                    "tab_count": 1,
+                                    "active_tab_id": tab_id,
+                                    "worktree": {
+                                        "repo_key": "sample-repo",
+                                        "repo_name": "sample-repo",
+                                        "repo_root": cwd,
+                                        "checkout_path": cwd,
+                                        "is_linked_worktree": true,
+                                    }
+                                });
+                                let pane_val = json!({
+                                    "pane_id": pane_id,
+                                    "workspace_id": ws_id,
+                                    "tab_id": tab_id,
+                                    "cwd": cwd,
+                                    "focused": false
+                                });
+                                guard.workspaces.push(ws_val.clone());
+                                guard.panes.push(pane_val.clone());
+                                json!({
+                                    "id": id,
+                                    "result": {
+                                        "workspace": ws_val,
+                                        "tab": { "tab_id": tab_id, "workspace_id": ws_id, "label": label },
+                                        "root_pane": pane_val
+                                    }
+                                })
+                            }
+                            "pane.list" => {
+                                let ws_filter = params["workspace_id"].as_str();
+                                if let Some(ws_id) = ws_filter {
+                                    if !guard
+                                        .workspaces
+                                        .iter()
+                                        .any(|w| w["workspace_id"].as_str() == Some(ws_id))
+                                    {
+                                        json!({
+                                            "id": id,
+                                            "error": { "code": "workspace_not_found", "message": "not found" }
+                                        })
+                                    } else {
+                                        let panes: Vec<Value> = guard
+                                            .panes
+                                            .iter()
+                                            .filter(|p| p["workspace_id"].as_str() == Some(ws_id))
+                                            .cloned()
+                                            .collect();
+                                        json!({ "id": id, "result": { "panes": panes } })
+                                    }
+                                } else {
+                                    json!({ "id": id, "result": { "panes": guard.panes.clone() } })
+                                }
+                            }
+                            "agent.start" => {
+                                let name = params["name"].as_str().unwrap_or("").to_string();
+                                let kind = params["kind"].as_str().unwrap_or("").to_string();
+                                let pane_id = params["pane_id"].as_str().unwrap_or("").to_string();
+                                let ws_id = pane_id.split(':').next().unwrap_or("w1").to_string();
+                                let agent_val = json!({
+                                    "name": name,
+                                    "agent": kind,
+                                    "agent_status": "idle",
+                                    "pane_id": pane_id,
+                                    "tab_id": format!("{ws_id}:t1"),
+                                    "workspace_id": ws_id,
+                                    "interactive_ready": true
+                                });
+                                guard.agents.insert(name, agent_val.clone());
+                                json!({
+                                    "id": id,
+                                    "result": { "agent": agent_val, "argv": [] }
+                                })
+                            }
+                            "agent.prompt" => {
+                                let target = params["target"].as_str().unwrap_or("");
+                                if let Some(a) = guard.agents.get_mut(target) {
+                                    a["agent_status"] = json!("working");
+                                    json!({ "id": id, "result": { "agent": a.clone() } })
+                                } else {
+                                    json!({ "id": id, "result": { "agent": { "name": target, "agent_status": "working" } } })
+                                }
+                            }
+                            "workspace.close" => {
+                                let ws_id =
+                                    params["workspace_id"].as_str().unwrap_or("").to_string();
+                                let before = guard.workspaces.len();
+                                guard
+                                    .workspaces
+                                    .retain(|w| w["workspace_id"].as_str() != Some(ws_id.as_str()));
+                                if guard.workspaces.len() == before {
+                                    json!({
+                                        "id": id,
+                                        "error": { "code": "workspace_not_found", "message": "already gone" }
+                                    })
+                                } else {
+                                    guard.panes.retain(|p| {
+                                        p["workspace_id"].as_str() != Some(ws_id.as_str())
+                                    });
+                                    guard.agents.retain(|_, a| {
+                                        a["workspace_id"].as_str() != Some(ws_id.as_str())
+                                    });
+                                    guard.closed_workspaces.push(ws_id);
+                                    json!({ "id": id, "result": {} })
+                                }
+                            }
+                            "pane.close" => {
+                                let pane_id = params["pane_id"].as_str().unwrap_or("").to_string();
+                                let before = guard.panes.len();
+                                guard
+                                    .panes
+                                    .retain(|p| p["pane_id"].as_str() != Some(pane_id.as_str()));
+                                if guard.panes.len() == before {
+                                    json!({
+                                        "id": id,
+                                        "error": { "code": "pane_not_found", "message": "already gone" }
+                                    })
+                                } else {
+                                    guard.agents.retain(|_, a| {
+                                        a["pane_id"].as_str() != Some(pane_id.as_str())
+                                    });
+                                    guard.closed_panes.push(pane_id);
+                                    json!({ "id": id, "result": {} })
+                                }
+                            }
+                            "tab.rename" | "agent.focus" | "pane.focus" | "workspace.focus" => {
+                                json!({ "id": id, "result": {} })
+                            }
+                            _ => json!({
+                                "id": id,
+                                "error": { "code": "unknown_method", "message": "unsupported" }
+                            }),
+                        }
+                    }
+                };
+                let mut bytes = serde_json::to_vec(&resp).unwrap();
+                bytes.push(b'\n');
+                let _ = w.write_all(&bytes).await;
+                let _ = w.flush().await;
+            });
+        }
+    });
+
+    let run_cli = |args: &[&str]| {
+        Command::new(bin_path())
+            .args(args)
+            .env("QM_PG_SOCKET", &host)
+            .env("QM_PG_DB", DEFAULT_CLI_TEST_DB)
+            .env("QM_PG_USER", &user)
+            .env("QM_CONFIG", &cfg_path)
+            .env("QM_WORKTREES_DIR", &wt_root)
+            .env("HERDR_SOCKET_PATH", &sock_path)
+            .env_remove("HERDR_SESSION")
+            .env_remove("QUARTERMASTER_TASK")
+            .output()
+            .expect("spawn quartermaster-rs")
+    };
+
+    let res: Result<(), String> = (|| {
+        // Init schema.
+        let init = run_cli(&["init", "--json"]);
+        if !init.status.success() {
+            return Err(format!(
+                "init failed: {}",
+                String::from_utf8_lossy(&init.stderr)
+            ));
+        }
+
+        // Helper to create + dispatch a task.
+        let create_and_dispatch =
+            |title: &str, acceptance: &str| -> Result<(String, Value), String> {
+                let created_out = run_cli(&[
+                    "create",
+                    title,
+                    "--repo",
+                    "sample-repo",
+                    "--acceptance",
+                    acceptance,
+                    "--json",
+                ]);
+                if !created_out.status.success() {
+                    return Err(format!(
+                        "create failed: {}",
+                        String::from_utf8_lossy(&created_out.stderr)
+                    ));
+                }
+                let created: Value =
+                    serde_json::from_slice(&created_out.stdout).map_err(|e| e.to_string())?;
+                let id = created["id"].as_str().ok_or("missing task id")?.to_string();
+
+                let disp_out = run_cli(&["dispatch", &id, "--agent", "claude", "--json"]);
+                if !disp_out.status.success() {
+                    return Err(format!(
+                        "dispatch failed: {}",
+                        String::from_utf8_lossy(&disp_out.stderr)
+                    ));
+                }
+                let disp: Value =
+                    serde_json::from_slice(&disp_out.stdout).map_err(|e| e.to_string())?;
+                Ok((id, disp))
+            };
+
+        // -----------------------------------------------------------------
+        // 1. Clean merged worktree + verified close (`close --eval`):
+        //    automatically closes exclusive workspace, removes worktree,
+        //    deletes branch, preserves store task/notes/events/verdict/dispatch,
+        //    and a second `cleanup <id>` is a clean no-op!
+        // -----------------------------------------------------------------
+        let (t_clean, d_clean) = create_and_dispatch("Clean merged task", "- Ships cleanly")?;
+        let clean_wt = PathBuf::from(d_clean["worktree_path"].as_str().unwrap());
+        let clean_ws = d_clean["workspace_id"].as_str().unwrap().to_string();
+        let clean_branch = d_clean["branch"].as_str().unwrap().to_string();
+        let clean_disp_evt = d_clean["event_id"].as_str().unwrap().to_string();
+
+        // Non-closed task refused by standalone cleanup.
+        let open_cleanup = run_cli(&["cleanup", &t_clean]);
+        if open_cleanup.status.success() {
+            return Err("cleanup on non-closed task unexpectedly succeeded".to_string());
+        }
+
+        // Commit on branch & merge to main, then stop the worker agent.
+        fs::write(clean_wt.join("shipped.txt"), "ok\n").unwrap();
+        run_git(&clean_wt, &["add", "shipped.txt"]);
+        run_git(&clean_wt, &["commit", "-m", "ship feature"]);
+        run_git(
+            &repo_dir,
+            &["merge", "--no-ff", &clean_branch, "-m", "merge clean"],
+        );
+        {
+            let mut g = state.lock().unwrap();
+            g.agents.remove(&t_clean);
+        }
+
+        let eval_pass = tmp.join("eval-pass.json");
+        fs::write(
+            &eval_pass,
+            r#"{"criteria":[{"criterion":"Ships cleanly","status":"passed","evidence":"merged","source":"git"}]}"#,
+        )
+        .unwrap();
+        let close_clean = run_cli(&[
+            "close",
+            &t_clean,
+            "--eval",
+            eval_pass.to_str().unwrap(),
+            "--actor",
+            "verifier",
+            "--json",
+        ]);
+        if !close_clean.status.success() {
+            return Err(format!(
+                "verified close failed: {}",
+                String::from_utf8_lossy(&close_clean.stderr)
+            ));
+        }
+        let close_clean_json: Value =
+            serde_json::from_slice(&close_clean.stdout).map_err(|e| e.to_string())?;
+        if close_clean_json["closed"] != true
+            || close_clean_json["verdict"]["kind"] != "verified"
+            || close_clean_json["cleanup"]["outcome"] != "cleaned"
+            || close_clean_json["cleanup"]["herdr"][0]["action"] != "workspace_closed"
+            || close_clean_json["cleanup"]["worktree"]["action"] != "removed"
+            || close_clean_json["cleanup"]["branch"]["action"] != "deleted"
+        {
+            return Err(format!("unexpected clean close json: {close_clean_json}"));
+        }
+        if clean_wt.exists() {
+            return Err("clean merged worktree was not removed".to_string());
+        }
+        if !state.lock().unwrap().closed_workspaces.contains(&clean_ws) {
+            return Err("exclusive workspace was not closed".to_string());
+        }
+
+        // Verify store record, verdict, and dispatch record remain intact.
+        let clean_detail: Value =
+            serde_json::from_slice(&run_cli(&["task", &t_clean, "--json"]).stdout)
+                .map_err(|e| e.to_string())?;
+        if clean_detail["status"] != "closed"
+            || clean_detail["close_verdict"]["kind"] != "verified"
+            || clean_detail["latest_dispatch"]["event_id"] != clean_disp_evt
+        {
+            return Err(format!("store record altered by cleanup: {clean_detail}"));
+        }
+        let notes_before_noop = clean_detail["total_notes"].as_i64().unwrap_or(0);
+
+        // Second cleanup run is a clean idempotent no-op (no duplicate notes, no extra close calls).
+        let closed_ws_before = state.lock().unwrap().closed_workspaces.len();
+        let second_clean = run_cli(&["cleanup", &t_clean, "--json"]);
+        if !second_clean.status.success() {
+            return Err(format!(
+                "second cleanup failed: {}",
+                String::from_utf8_lossy(&second_clean.stderr)
+            ));
+        }
+        let second_json: Value =
+            serde_json::from_slice(&second_clean.stdout).map_err(|e| e.to_string())?;
+        if second_json["noop"] != true || second_json["outcome"] != "already_clean" {
+            return Err(format!(
+                "expected idempotent noop on second run: {second_json}"
+            ));
+        }
+        if state.lock().unwrap().closed_workspaces.len() != closed_ws_before {
+            return Err("second cleanup unexpectedly re-closed workspace".to_string());
+        }
+        let clean_detail_after: Value =
+            serde_json::from_slice(&run_cli(&["task", &t_clean, "--json"]).stdout)
+                .map_err(|e| e.to_string())?;
+        if clean_detail_after["total_notes"].as_i64().unwrap_or(0) != notes_before_noop {
+            return Err("idempotent second cleanup appended duplicate notes".to_string());
+        }
+
+        // -----------------------------------------------------------------
+        // 2. Live worker rail + attested close (`close --attest`):
+        //    live worker skips pane/workspace AND worktree, records reason;
+        //    once worker exits, standalone `cleanup <id>` cleans it up.
+        // -----------------------------------------------------------------
+        let (t_live, d_live) = create_and_dispatch("Live worker task", "- Verified live")?;
+        let live_wt = PathBuf::from(d_live["worktree_path"].as_str().unwrap());
+        let live_ws = d_live["workspace_id"].as_str().unwrap().to_string();
+
+        // Mark unverifiable first, then attest close while worker is STILL LIVE ("working").
+        let eval_unv = tmp.join("eval-unv.json");
+        fs::write(
+            &eval_unv,
+            r#"{"criteria":[{"criterion":"Verified live","status":"blocked","blocked_by":"needs operator"}]}"#,
+        )
+        .unwrap();
+        let unv_res = run_cli(&[
+            "close",
+            &t_live,
+            "--eval",
+            eval_unv.to_str().unwrap(),
+            "--actor",
+            "verifier",
+            "--json",
+        ]);
+        if unv_res.status.success() {
+            return Err("unverifiable close should exit non-zero".to_string());
+        }
+
+        let att_file = tmp.join("att.json");
+        fs::write(
+            &att_file,
+            r#"{"criteria":[{"criterion":"Verified live","evidence":"observed","source":"operator"}]}"#,
+        )
+        .unwrap();
+        let att_close = run_cli(&[
+            "close",
+            &t_live,
+            "--attest",
+            att_file.to_str().unwrap(),
+            "--actor",
+            "tj",
+            "--reason",
+            "attested live",
+            "--json",
+        ]);
+        if !att_close.status.success() {
+            return Err(format!(
+                "attested close failed: {}",
+                String::from_utf8_lossy(&att_close.stderr)
+            ));
+        }
+        let att_json: Value =
+            serde_json::from_slice(&att_close.stdout).map_err(|e| e.to_string())?;
+        if att_json["closed"] != true
+            || att_json["verdict"]["kind"] != "attested"
+            || att_json["cleanup"]["outcome"] != "skipped_live_worker"
+            || att_json["cleanup"]["herdr"][0]["action"] != "skipped_live_worker"
+            || att_json["cleanup"]["worktree"]["action"] != "skipped_live_worker"
+        {
+            return Err(format!(
+                "expected live-worker skip on attested close: {att_json}"
+            ));
+        }
+        if !live_wt.exists() {
+            return Err("worktree removed while worker was live!".to_string());
+        }
+        if state.lock().unwrap().closed_workspaces.contains(&live_ws) {
+            return Err("workspace closed while worker was live!".to_string());
+        }
+
+        // Worker exits -> standalone `cleanup` now completes teardown.
+        {
+            let mut g = state.lock().unwrap();
+            g.agents.remove(&t_live);
+        }
+        let live_retry = run_cli(&["cleanup", &t_live, "--json"]);
+        if !live_retry.status.success() {
+            return Err(format!(
+                "cleanup after worker exit failed: {}",
+                String::from_utf8_lossy(&live_retry.stderr)
+            ));
+        }
+        let live_retry_json: Value =
+            serde_json::from_slice(&live_retry.stdout).map_err(|e| e.to_string())?;
+        if live_retry_json["outcome"] != "cleaned" || live_wt.exists() {
+            return Err(format!(
+                "expected cleaned after worker exited: {live_retry_json}"
+            ));
+        }
+
+        // -----------------------------------------------------------------
+        // 3. Dirty worktree + operator close (`close --by-operator`):
+        //    workspace closes, dirty worktree & branch preserved in place,
+        //    note/event record path & dirty reason.
+        // -----------------------------------------------------------------
+        let (t_dirty, d_dirty) = create_and_dispatch("Dirty worktree task", "- Done")?;
+        let dirty_wt = PathBuf::from(d_dirty["worktree_path"].as_str().unwrap());
+        let dirty_ws = d_dirty["workspace_id"].as_str().unwrap().to_string();
+        fs::write(dirty_wt.join("untracked-notes.txt"), "do not delete\n").unwrap();
+        {
+            let mut g = state.lock().unwrap();
+            g.agents.remove(&t_dirty);
+        }
+
+        let op_dirty = run_cli(&[
+            "close",
+            &t_dirty,
+            "--by-operator",
+            "--reason",
+            "closing with wip",
+            "--actor",
+            "tj",
+            "--json",
+        ]);
+        if !op_dirty.status.success() {
+            return Err(format!(
+                "operator close failed: {}",
+                String::from_utf8_lossy(&op_dirty.stderr)
+            ));
+        }
+        let op_dirty_json: Value =
+            serde_json::from_slice(&op_dirty.stdout).map_err(|e| e.to_string())?;
+        if op_dirty_json["closed"] != true
+            || op_dirty_json["cleanup"]["outcome"] != "preserved"
+            || op_dirty_json["cleanup"]["herdr"][0]["action"] != "workspace_closed"
+            || op_dirty_json["cleanup"]["worktree"]["action"] != "preserved"
+            || op_dirty_json["cleanup"]["worktree"]["preserve_reason"] != "dirty"
+            || op_dirty_json["cleanup"]["branch"]["action"] != "preserved"
+        {
+            return Err(format!("unexpected dirty close json: {op_dirty_json}"));
+        }
+        if !dirty_wt.exists() || !state.lock().unwrap().closed_workspaces.contains(&dirty_ws) {
+            return Err("dirty worktree must be preserved while workspace closes".to_string());
+        }
+
+        let dirty_detail: Value =
+            serde_json::from_slice(&run_cli(&["task", &t_dirty, "--json"]).stdout)
+                .map_err(|e| e.to_string())?;
+        let has_dirty_note = dirty_detail["notes"].as_array().is_some_and(|notes| {
+            notes.iter().any(|n| {
+                n["body"].as_str().is_some_and(|b| {
+                    b.starts_with("CLEANUP:")
+                        && b.contains(dirty_wt.to_str().unwrap())
+                        && b.contains("[dirty]")
+                })
+            })
+        });
+        if !has_dirty_note {
+            return Err(format!(
+                "missing CLEANUP preserved dirty note: {dirty_detail}"
+            ));
+        }
+
+        // -----------------------------------------------------------------
+        // 4. Unmerged branch + shared workspace:
+        //    only the task's pane closes (shared workspace stays open!),
+        //    unmerged worktree & branch are preserved.
+        // -----------------------------------------------------------------
+        let (t_unm, d_unm) = create_and_dispatch("Unmerged shared task", "- Done")?;
+        let unm_wt = PathBuf::from(d_unm["worktree_path"].as_str().unwrap());
+        let unm_ws = d_unm["workspace_id"].as_str().unwrap().to_string();
+        let unm_pane = d_unm["pane_id"].as_str().unwrap().to_string();
+        fs::write(unm_wt.join("unmerged.rs"), "// wip\n").unwrap();
+        run_git(&unm_wt, &["add", "unmerged.rs"]);
+        run_git(&unm_wt, &["commit", "-m", "unmerged commit"]);
+        {
+            let mut g = state.lock().unwrap();
+            g.agents.remove(&t_unm);
+            // Add a second pane belonging to another task/session in the same workspace.
+            g.panes.push(json!({
+                "pane_id": format!("{unm_ws}:p2"),
+                "workspace_id": unm_ws,
+                "tab_id": format!("{unm_ws}:t2"),
+                "cwd": repo_dir.to_string_lossy()
+            }));
+        }
+
+        let op_unm = run_cli(&[
+            "close",
+            &t_unm,
+            "--by-operator",
+            "--reason",
+            "closing unmerged",
+            "--actor",
+            "tj",
+            "--json",
+        ]);
+        if !op_unm.status.success() {
+            return Err(format!(
+                "operator close unmerged failed: {}",
+                String::from_utf8_lossy(&op_unm.stderr)
+            ));
+        }
+        let op_unm_json: Value =
+            serde_json::from_slice(&op_unm.stdout).map_err(|e| e.to_string())?;
+        if op_unm_json["cleanup"]["herdr"][0]["action"] != "pane_closed"
+            || op_unm_json["cleanup"]["herdr"][0]["shared_workspace"] != true
+            || op_unm_json["cleanup"]["worktree"]["action"] != "preserved"
+            || op_unm_json["cleanup"]["worktree"]["preserve_reason"] != "unmerged"
+            || op_unm_json["cleanup"]["branch"]["action"] != "preserved"
+        {
+            return Err(format!(
+                "unexpected unmerged+shared close json: {op_unm_json}"
+            ));
+        }
+        if !unm_wt.exists() {
+            return Err("unmerged worktree must be preserved".to_string());
+        }
+        {
+            let g = state.lock().unwrap();
+            if g.closed_workspaces.contains(&unm_ws) {
+                return Err("shared workspace must NEVER be closed".to_string());
+            }
+            if !g.closed_panes.contains(&unm_pane) {
+                return Err("task pane in shared workspace should have been closed".to_string());
+            }
+        }
+
+        // -----------------------------------------------------------------
+        // 5. Cleanup failure leaves close standing + retryable + sweep dry-run & apply:
+        //    simulate Herdr unavailable during close -> close STILL succeeds (exit 0),
+        //    failure recorded; then Herdr recovers -> `--sweep --dry-run` lists it
+        //    without mutating, and `--sweep` cleans it!
+        // -----------------------------------------------------------------
+        let (t_fail, d_fail) = create_and_dispatch("Retryable cleanup task", "- Done")?;
+        let fail_wt = PathBuf::from(d_fail["worktree_path"].as_str().unwrap());
+        let fail_ws = d_fail["workspace_id"].as_str().unwrap().to_string();
+        {
+            let mut g = state.lock().unwrap();
+            g.agents.remove(&t_fail);
+            g.fail_all = true;
+        }
+
+        let op_fail = run_cli(&[
+            "close",
+            &t_fail,
+            "--by-operator",
+            "--reason",
+            "close while herdr down",
+            "--actor",
+            "tj",
+            "--json",
+        ]);
+        if !op_fail.status.success() {
+            return Err(format!(
+                "cleanup failure MUST NOT fail close: {}",
+                String::from_utf8_lossy(&op_fail.stderr)
+            ));
+        }
+        let op_fail_json: Value =
+            serde_json::from_slice(&op_fail.stdout).map_err(|e| e.to_string())?;
+        if op_fail_json["closed"] != true
+            || op_fail_json["status"] != "closed"
+            || op_fail_json["cleanup"]["outcome"] != "failed"
+            || op_fail_json["cleanup"]["herdr"][0]["action"] != "failed"
+        {
+            return Err(format!(
+                "expected close standing with recorded cleanup failure: {op_fail_json}"
+            ));
+        }
+        if !fail_wt.exists() {
+            return Err("worktree should remain untouched while Herdr liveness failed".to_string());
+        }
+
+        // Bring Herdr back online.
+        {
+            let mut g = state.lock().unwrap();
+            g.fail_all = false;
+        }
+
+        // `--sweep --dry-run` reports candidates (t_fail, t_dirty, t_unm) WITHOUT mutating anything!
+        let dry_sweep_out = run_cli(&["cleanup", "--sweep", "--dry-run", "--json"]);
+        if !dry_sweep_out.status.success() {
+            return Err(format!(
+                "sweep dry-run failed: {}",
+                String::from_utf8_lossy(&dry_sweep_out.stderr)
+            ));
+        }
+        let dry_sweep: Value =
+            serde_json::from_slice(&dry_sweep_out.stdout).map_err(|e| e.to_string())?;
+        if dry_sweep["dry_run"] != true {
+            return Err(format!("expected dry_run=true: {dry_sweep}"));
+        }
+        let dry_tasks = dry_sweep["tasks"].as_array().ok_or("missing sweep tasks")?;
+        let t_fail_dry = dry_tasks
+            .iter()
+            .find(|t| t["task_id"] == t_fail)
+            .ok_or_else(|| format!("t_fail missing from sweep dry-run: {dry_sweep}"))?;
+        if t_fail_dry["herdr"][0]["action"] != "would_close_workspace"
+            || t_fail_dry["worktree"]["action"] != "would_remove"
+            || t_fail_dry["branch"]["action"] != "would_delete"
+        {
+            return Err(format!(
+                "unexpected dry-run preview for t_fail: {t_fail_dry}"
+            ));
+        }
+        // Clean tasks (t_clean, t_live) must NOT be listed as candidates needing cleanup.
+        if dry_tasks
+            .iter()
+            .any(|t| t["task_id"] == t_clean || t["task_id"] == t_live)
+        {
+            return Err(format!(
+                "already-clean tasks should not appear as sweep candidates: {dry_sweep}"
+            ));
+        }
+        if !fail_wt.exists() || state.lock().unwrap().closed_workspaces.contains(&fail_ws) {
+            return Err("sweep --dry-run mutated Herdr or worktree!".to_string());
+        }
+
+        // Live `--sweep` cleans t_fail while continuing to preserve t_dirty and t_unm!
+        let live_sweep_out = run_cli(&["cleanup", "--sweep", "--json"]);
+        if !live_sweep_out.status.success() {
+            return Err(format!(
+                "live sweep failed: {}",
+                String::from_utf8_lossy(&live_sweep_out.stderr)
+            ));
+        }
+        let live_sweep: Value =
+            serde_json::from_slice(&live_sweep_out.stdout).map_err(|e| e.to_string())?;
+        if live_sweep["cleaned"].as_u64().unwrap_or(0) != 1
+            || live_sweep["preserved"].as_u64().unwrap_or(0) != 2
+            || live_sweep["failed"].as_u64().unwrap_or(0) != 0
+        {
+            return Err(format!("unexpected live sweep counts: {live_sweep}"));
+        }
+        if fail_wt.exists() || !state.lock().unwrap().closed_workspaces.contains(&fail_ws) {
+            return Err("live sweep did not clean t_fail".to_string());
+        }
+        if !dirty_wt.exists() || !unm_wt.exists() {
+            return Err("live sweep deleted preserved dirty/unmerged worktrees!".to_string());
+        }
+
+        // -----------------------------------------------------------------
+        // 6. `review verdict` closing a task (`verified`) also invokes the
+        //    CLI post-close cleanup hook!
+        // -----------------------------------------------------------------
+        let (t_rev, d_rev) = create_and_dispatch("Review verdict close task", "- Reviewed clean")?;
+        let rev_wt = PathBuf::from(d_rev["worktree_path"].as_str().unwrap());
+        let rev_ws = d_rev["workspace_id"].as_str().unwrap().to_string();
+        {
+            let mut g = state.lock().unwrap();
+            g.agents.remove(&t_rev);
+        }
+        let rev_start = run_cli(&[
+            "review",
+            "start",
+            &t_rev,
+            "--no-dispatch",
+            "--reviewer-actor",
+            "reviewer:codex:r1",
+            "--json",
+        ]);
+        if !rev_start.status.success() {
+            return Err(format!(
+                "review start failed: {}",
+                String::from_utf8_lossy(&rev_start.stderr)
+            ));
+        }
+        let eval_rev = tmp.join("eval-rev.json");
+        fs::write(
+            &eval_rev,
+            r#"{"criteria":[{"criterion":"Reviewed clean","status":"passed","evidence":"verified","source":"test"}]}"#,
+        )
+        .unwrap();
+        let rev_verdict = run_cli(&[
+            "review",
+            "verdict",
+            &t_rev,
+            "--eval",
+            eval_rev.to_str().unwrap(),
+            "--actor",
+            "reviewer:codex:r1",
+            "--no-doorbell",
+            "--json",
+        ]);
+        if !rev_verdict.status.success() {
+            return Err(format!(
+                "review verdict failed: {}",
+                String::from_utf8_lossy(&rev_verdict.stderr)
+            ));
+        }
+        let rev_json: Value =
+            serde_json::from_slice(&rev_verdict.stdout).map_err(|e| e.to_string())?;
+        if rev_json["verdict"]["close"]["closed"] != true
+            || rev_json["cleanup"]["outcome"] != "cleaned"
+            || rev_json["cleanup"]["herdr"][0]["action"] != "workspace_closed"
+            || rev_json["cleanup"]["worktree"]["action"] != "removed"
+            || rev_json["cleanup"]["branch"]["action"] != "deleted"
+        {
+            return Err(format!(
+                "expected post-close cleanup on review verdict close: {rev_json}"
+            ));
+        }
+        if rev_wt.exists() || !state.lock().unwrap().closed_workspaces.contains(&rev_ws) {
+            return Err("review verdict close did not clean workspace/worktree".to_string());
+        }
+
+        Ok(())
+    })();
+
+    server_task.abort();
+    let _ = fs::remove_dir_all(&tmp);
+    let _ = admin
+        .execute("SELECT pg_advisory_unlock($1)", &[&CLI_TEST_LOCK_KEY])
+        .await;
+
+    if let Err(msg) = res {
+        panic!("cleanup_end_to_end_via_cli failed: {msg}");
     }
 }

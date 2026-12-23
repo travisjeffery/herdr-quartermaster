@@ -1722,7 +1722,7 @@ pub(crate) async fn load_active_dispatches_tx(
     Ok(out)
 }
 
-fn decode_dispatch_record(
+pub(crate) fn decode_dispatch_record(
     task_id: &str,
     event_id: String,
     actor: String,

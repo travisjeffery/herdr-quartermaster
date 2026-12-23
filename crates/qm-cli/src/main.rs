@@ -4,6 +4,7 @@
 //! commands stay on forced read-only sessions ([`Store`]); write commands open
 //! an explicit [`WriteStore`].
 
+mod cleanup;
 mod dispatch;
 mod messages;
 mod render;
@@ -17,6 +18,7 @@ use std::process::ExitCode;
 use std::time::SystemTime;
 
 use clap::{Parser, Subcommand};
+use cleanup::{execute_cleanup_sweep, execute_cleanup_task, run_post_close_cleanup, CleanupStore};
 use dispatch::{
     execute_dispatch, execute_dispatch_attach, execute_focus, AttachDispatchRequest, CliError,
     DispatchRequest, GitWorktreePreparer,
@@ -32,26 +34,28 @@ use qm_store::{
     default_state_dir, is_valid_task_status, load_config_from_path, parse_attestation_json,
     parse_duration_seconds, parse_evaluation_json, parse_timestamp_or_duration,
     resolve_worktree_root, validate_writable_status, AnswerMessageInput, AskQuestionInput,
-    AttestCloseInput, BroadcastInput, ClaimTaskInput, ConnectConfig, CreateTaskInput, DispatchMode,
-    DomainError, EvaluateCloseInput, FileClaimInput, HandoffInput, InterfaceProposalInput,
-    LeaseAcquireInput, LeaseReleaseInput, LeaseRenewInput, OperatorCloseInput, PickupHandoffInput,
-    QmConfig, ReleaseFileClaimInput, ReviewAskInput, ReviewVerdictInput, SendTellInput,
-    SetHoldInput, Store, StoreError, TaskListFilter, UnclaimTaskInput, WeakCriteriaCloseInput,
-    WeakCriteriaInput, WorkerIdentity, WriteStore, DEFAULT_PG_DB, DEFAULT_PRIME_NOTES_LIMIT,
-    DEFAULT_REVIEWER_ROLE, MAX_CLOSE_INPUT_BYTES, QM_CONFIG_ENV, QM_WORKER_TASK_ENV,
+    AttestCloseInput, BroadcastInput, ClaimTaskInput, CleanupTrigger, CloseResult, ConnectConfig,
+    CreateTaskInput, DispatchMode, DomainError, EvaluateCloseInput, FileClaimInput, HandoffInput,
+    InterfaceProposalInput, LeaseAcquireInput, LeaseReleaseInput, LeaseRenewInput,
+    OperatorCloseInput, PickupHandoffInput, QmConfig, ReleaseFileClaimInput, ReviewAskInput,
+    ReviewVerdictInput, SendTellInput, SetHoldInput, Store, StoreError, TaskCleanupReport,
+    TaskListFilter, UnclaimTaskInput, WeakCriteriaCloseInput, WeakCriteriaInput, WorkerIdentity,
+    WriteStore, DEFAULT_PG_DB, DEFAULT_PRIME_NOTES_LIMIT, DEFAULT_REVIEWER_ROLE,
+    MAX_CLOSE_INPUT_BYTES, QM_CONFIG_ENV, QM_WORKER_TASK_ENV,
 };
 use render::{
-    build_workflow_prime, render_added_note, render_catchup, render_claimed, render_close_result,
-    render_created_task, render_dep_change, render_dispatch_output, render_doctor, render_events,
-    render_file_claim_result, render_focus_output, render_hold_clear, render_hold_set,
-    render_hold_show, render_holds, render_import, render_init, render_label_change,
-    render_lease_line, render_lease_result, render_leases, render_message_detail,
-    render_message_output, render_messages_list, render_prime, render_review_ask_output,
-    render_review_loop_detail, render_review_loop_summaries, render_review_start_output,
-    render_review_verdict_output, render_schedules, render_settle_report, render_status_change,
-    render_task_detail, render_tasks, render_unclaimed, render_verification_state,
-    render_verify_prime, render_workflow_prime, DepChangeOutput, DoctorConnection, DoctorReport,
-    HoldClearOutput, LabelChangeOutput, TaskClaimOutput, TaskStatusOutput,
+    build_workflow_prime, render_added_note, render_catchup, render_claimed, render_cleanup_report,
+    render_cleanup_sweep_report, render_close_result, render_created_task, render_dep_change,
+    render_dispatch_output, render_doctor, render_events, render_file_claim_result,
+    render_focus_output, render_hold_clear, render_hold_set, render_hold_show, render_holds,
+    render_import, render_init, render_label_change, render_lease_line, render_lease_result,
+    render_leases, render_message_detail, render_message_output, render_messages_list,
+    render_post_close_cleanup, render_prime, render_review_ask_output, render_review_loop_detail,
+    render_review_loop_summaries, render_review_start_output, render_review_verdict_output,
+    render_schedules, render_settle_report, render_status_change, render_task_detail, render_tasks,
+    render_unclaimed, render_verification_state, render_verify_prime, render_workflow_prime,
+    DepChangeOutput, DoctorConnection, DoctorReport, HoldClearOutput, LabelChangeOutput,
+    TaskClaimOutput, TaskStatusOutput,
 };
 use review::{
     execute_review_ask, execute_review_start, execute_review_verdict, ReviewStartRequest,
@@ -60,6 +64,14 @@ use serde::Serialize;
 
 const DEFAULT_NOTES_LIMIT: i64 = 20;
 const DEFAULT_EVENTS_LIMIT: i64 = 50;
+
+#[derive(Debug, Serialize)]
+struct CloseCommandOutput {
+    #[serde(flatten)]
+    close: CloseResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cleanup: Option<TaskCleanupReport>,
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -325,6 +337,26 @@ enum Command {
     Focus {
         /// Task identifier
         id: String,
+    },
+    /// Clean up Herdr workspaces/panes and git worktrees/branches for closed tasks
+    Cleanup {
+        /// Closed task identifier to clean up (required unless --sweep is set)
+        id: Option<String>,
+        /// Scan closed tasks whose dispatch records still have live machinery
+        #[arg(long)]
+        sweep: bool,
+        /// Preview what cleanup would close, remove, preserve, or skip without mutating Herdr, git, or the store
+        #[arg(long)]
+        dry_run: bool,
+        /// With --sweep, restrict scan to tasks for one repository key
+        #[arg(long, requires = "sweep")]
+        repo: Option<String>,
+        /// With --sweep, maximum number of closed dispatched tasks to scan
+        #[arg(long, requires = "sweep")]
+        limit: Option<i64>,
+        /// Actor recorded on cleanup events and notes (default: $QUARTERMASTER_ACTOR or OS user)
+        #[arg(long)]
+        actor: Option<String>,
     },
     /// Independent review loop on Phase 3 close/evaluation and Phase 4 Herdr hand-off
     Review {
@@ -1468,7 +1500,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             let actor = resolve_actor(actor.as_deref());
             let reason = reason.unwrap_or_default();
 
-            let res = if by_operator {
+            let (writer, res) = if by_operator {
                 if reason.trim().is_empty() {
                     return Err(DomainError::InvalidInput(
                         "--by-operator requires a non-empty --reason".to_string(),
@@ -1476,14 +1508,15 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     .into());
                 }
                 let writer = connect_writer_for_cli().await?;
-                writer
+                let res = writer
                     .close_by_operator(&OperatorCloseInput {
                         task_id: id,
-                        actor,
+                        actor: actor.clone(),
                         reason,
                         now: None,
                     })
-                    .await?
+                    .await?;
+                (writer, res)
             } else if let Some(attest_path) = attest {
                 let caller_worker_task = std::env::var(QM_WORKER_TASK_ENV)
                     .ok()
@@ -1492,16 +1525,17 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 let raw = read_close_input(&attest_path)?;
                 let attestation = parse_attestation_json(&raw)?;
                 let writer = connect_writer_for_cli().await?;
-                writer
+                let res = writer
                     .attest_close(&AttestCloseInput {
                         task_id: id,
-                        actor,
+                        actor: actor.clone(),
                         reason,
                         attestation,
                         caller_worker_task,
                         now: None,
                     })
-                    .await?
+                    .await?;
+                (writer, res)
             } else if let Some(eval_path) = eval {
                 let raw = read_close_input(&eval_path)?;
                 let mut evaluation = parse_evaluation_json(&raw)?;
@@ -1516,35 +1550,56 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     evaluation.weak = Some(WeakCriteriaInput { why, suggest });
                 }
                 let writer = connect_writer_for_cli().await?;
-                writer
+                let res = writer
                     .evaluate_close(&EvaluateCloseInput {
                         task_id: id,
-                        actor,
+                        actor: actor.clone(),
                         reason,
                         evaluation,
                         now: None,
                     })
-                    .await?
+                    .await?;
+                (writer, res)
             } else {
                 let why = weak.expect("checked above");
                 let writer = connect_writer_for_cli().await?;
-                writer
+                let res = writer
                     .record_weak_criteria(&WeakCriteriaCloseInput {
                         task_id: id,
-                        actor,
+                        actor: actor.clone(),
                         reason,
                         weak: WeakCriteriaInput { why, suggest },
                         now: None,
                     })
-                    .await?
+                    .await?;
+                (writer, res)
             };
 
-            if as_json {
-                print_json(&res)?;
+            // Strictly post-close, best-effort cleanup in the CLI layer after
+            // any successful close (verified, attested, or operator) commits.
+            // Never blocks, fails, or reopens the close.
+            let cleanup = if res.closed {
+                let cfg = load_optional_config().unwrap_or_default();
+                let herdr = SocketHerdrBackend::from_env(cfg.herdr_socket.as_deref());
+                run_post_close_cleanup(&writer, &cfg, &herdr, &res.task_id, &actor).await
             } else {
-                print!("{}", render_close_result(&res));
+                None
+            };
+
+            let closed = res.closed;
+            let out = CloseCommandOutput {
+                close: res,
+                cleanup,
+            };
+            if as_json {
+                print_json(&out)?;
+            } else {
+                print!("{}", render_close_result(&out.close));
+                if let Some(ref rep) = out.cleanup {
+                    print!("{}", render_post_close_cleanup(rep));
+                }
             }
-            if res.closed {
+            if closed {
                 Ok(ExitCode::SUCCESS)
             } else {
                 Ok(ExitCode::FAILURE)
@@ -1718,6 +1773,110 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             }
         }
 
+        Command::Cleanup {
+            id,
+            sweep,
+            dry_run,
+            repo,
+            limit,
+            actor,
+        } => {
+            if sweep && id.is_some() {
+                return Err(DomainError::InvalidInput(
+                    "specify either a task ID or --sweep, not both".to_string(),
+                )
+                .into());
+            }
+            if !sweep && id.is_none() {
+                return Err(DomainError::InvalidInput(
+                    "cleanup requires either <task-id> or --sweep".to_string(),
+                )
+                .into());
+            }
+            let actor = resolve_actor(actor.as_deref());
+            let cfg = load_optional_config()?;
+            let herdr = SocketHerdrBackend::from_env(cfg.herdr_socket.as_deref());
+
+            if sweep {
+                let report = if dry_run {
+                    let store = Store::connect_env().await?;
+                    execute_cleanup_sweep(
+                        CleanupStore::Read(&store),
+                        &cfg,
+                        &herdr,
+                        repo.as_deref(),
+                        limit,
+                        &actor,
+                        true,
+                    )
+                    .await?
+                } else {
+                    let writer = connect_writer_for_cli().await?;
+                    execute_cleanup_sweep(
+                        CleanupStore::Write(&writer),
+                        &cfg,
+                        &herdr,
+                        repo.as_deref(),
+                        limit,
+                        &actor,
+                        false,
+                    )
+                    .await?
+                };
+                if as_json {
+                    print_json(&report)?;
+                } else {
+                    print!("{}", render_cleanup_sweep_report(&report));
+                }
+                if report.failed > 0 {
+                    Ok(ExitCode::FAILURE)
+                } else {
+                    Ok(ExitCode::SUCCESS)
+                }
+            } else {
+                let task_id = id.expect("checked above");
+                let report = if dry_run {
+                    let store = Store::connect_env().await?;
+                    execute_cleanup_task(
+                        CleanupStore::Read(&store),
+                        &cfg,
+                        &herdr,
+                        &task_id,
+                        &actor,
+                        CleanupTrigger::Manual,
+                        true,
+                        None,
+                        None,
+                    )
+                    .await?
+                } else {
+                    let writer = connect_writer_for_cli().await?;
+                    execute_cleanup_task(
+                        CleanupStore::Write(&writer),
+                        &cfg,
+                        &herdr,
+                        &task_id,
+                        &actor,
+                        CleanupTrigger::Manual,
+                        false,
+                        None,
+                        None,
+                    )
+                    .await?
+                };
+                if as_json {
+                    print_json(&report)?;
+                } else {
+                    print!("{}", render_cleanup_report(&report));
+                }
+                if report.has_failure() {
+                    Ok(ExitCode::FAILURE)
+                } else {
+                    Ok(ExitCode::SUCCESS)
+                }
+            }
+        }
+
         Command::Review { action } => match action {
             ReviewCommand::Start {
                 id,
@@ -1834,6 +1993,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 let herdr = SocketHerdrBackend::from_env(cfg.herdr_socket.as_deref());
                 let out = execute_review_verdict(
                     &writer,
+                    &cfg,
                     &herdr,
                     &ReviewVerdictInput {
                         task_id: id,

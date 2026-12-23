@@ -33,7 +33,9 @@ pub use trust::{
     AGY_TRUSTED_WORKSPACES_KEY, QM_AGY_SETTINGS_PATH_ENV,
 };
 pub use worktree::{
-    canonical_or_clean_path, git_common_dir, inspect_git_checkout, list_git_worktrees,
-    parse_worktree_porcelain, prepare_task_worktree, worktree_target_path, GitCheckoutInfo,
-    GitWorktree, WorktreePrep,
+    canonical_or_clean_path, delete_merged_branch, git_common_dir, inspect_branch_for_deletion,
+    inspect_git_checkout, inspect_worktree_for_cleanup, list_git_worktrees,
+    parse_worktree_porcelain, prepare_task_worktree, prune_worktrees, remove_clean_merged_worktree,
+    worktree_target_path, BranchDeleteOutcome, BranchMergeStatus, GitCheckoutInfo, GitWorktree,
+    WorktreeDirtySummary, WorktreeInspection, WorktreePrep,
 };
