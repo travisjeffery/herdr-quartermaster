@@ -7,14 +7,16 @@ use qm_herdr::{
     RunningAgent, StartAgentRequest, DEFAULT_AGENT_START_TIMEOUT_MS,
 };
 use qm_store::{
-    agent_name_for_task, is_valid_head_sha, require_head_sha, resolve_repo_path,
-    resolve_role_instructions, reviewer_agent_name_for_task, short_title, validate_agent_kind,
-    DispatchMode, DomainError, DoorbellOutcome, QmConfig, RecordDispatchInput, RequestReviewInput,
-    RequestReviewOutcome, ReviewAskInput, ReviewAskResult, ReviewLoop, ReviewVerdictInput,
-    ReviewVerdictResult, StoreError, WriteStore, DEFAULT_REVIEWER_ROLE, QM_WORKER_TASK_ENV,
+    agent_name_for_task, is_live_worker_status, is_valid_head_sha, require_head_sha,
+    resolve_repo_path, resolve_role_instructions, reviewer_agent_name_for_task, short_title,
+    validate_agent_kind, DispatchMode, DomainError, DoorbellOutcome, QmConfig, RecordDispatchInput,
+    RequestReviewInput, RequestReviewOutcome, ReviewAskInput, ReviewAskResult, ReviewLoop,
+    ReviewVerdictInput, ReviewVerdictResult, StoreError, TaskCleanupReport, WriteStore,
+    DEFAULT_REVIEWER_ROLE, QM_WORKER_TASK_ENV,
 };
 use serde::Serialize;
 
+use crate::cleanup::run_post_close_cleanup;
 use crate::dispatch::CliError;
 use crate::messages::ring_doorbell_for_task;
 use crate::render::{render_review_dispatch_brief, ReviewDispatchBrief};
@@ -131,15 +133,8 @@ pub struct ReviewAskOutput {
 pub struct ReviewVerdictOutput {
     pub verdict: ReviewVerdictResult,
     pub doorbell: DoorbellOutcome,
-}
-
-/// Reports whether a Herdr agent status represents a genuinely live worker
-/// (not stopped, failed, or exited).
-pub fn is_live_worker_status(status: &str) -> bool {
-    !matches!(
-        status.trim().to_ascii_lowercase().as_str(),
-        "stopped" | "failed" | "exited" | "dead"
-    )
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup: Option<TaskCleanupReport>,
 }
 
 /// Orchestrates `review start <id>`:
@@ -536,8 +531,11 @@ pub async fn execute_review_ask(
 /// review loop verdict recording. Rings the worker's one-line doorbell ONLY
 /// when a `changes_requested` / `weak` feedback message was recorded — NEVER
 /// when criteria are unverifiable (those route strictly to the operator).
+/// When the verdict closes the task (`verdict.close.closed`), invokes the
+/// best-effort post-close cleanup hook in the CLI layer.
 pub async fn execute_review_verdict(
     writer: &WriteStore,
+    cfg: &QmConfig,
     herdr: &dyn HerdrBackend,
     input: &ReviewVerdictInput,
     doorbell: bool,
@@ -568,9 +566,15 @@ pub async fn execute_review_verdict(
     } else {
         DoorbellOutcome::default()
     };
+    let cleanup = if verdict.close.closed {
+        run_post_close_cleanup(writer, cfg, herdr, &verdict.close.task_id, &input.actor).await
+    } else {
+        None
+    };
     Ok(ReviewVerdictOutput {
         verdict,
         doorbell: db,
+        cleanup,
     })
 }
 

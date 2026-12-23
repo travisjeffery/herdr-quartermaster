@@ -2,7 +2,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use qm_core::{branch_for_task, clean_posix_path, is_branch_for_task, sanitize_worktree_branch};
+use qm_core::{
+    branch_for_task, clean_posix_path, is_branch_for_task, sanitize_worktree_branch,
+    WorktreePreserveReason,
+};
 
 use crate::error::HerdrError;
 
@@ -237,6 +240,669 @@ pub fn prepare_task_worktree(
         branch,
         reused: false,
     })
+}
+
+/// Summary of uncommitted changes, untracked files, or in-progress git
+/// operations found in a worktree.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorktreeDirtySummary {
+    pub staged: usize,
+    pub unstaged: usize,
+    pub untracked: usize,
+    pub in_progress_op: Option<String>,
+}
+
+impl WorktreeDirtySummary {
+    pub fn is_dirty(&self) -> bool {
+        self.staged > 0 || self.unstaged > 0 || self.untracked > 0 || self.in_progress_op.is_some()
+    }
+
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if self.staged > 0 {
+            parts.push(format!("{} staged", self.staged));
+        }
+        if self.unstaged > 0 {
+            parts.push(format!("{} modified", self.unstaged));
+        }
+        if self.untracked > 0 {
+            parts.push(format!("{} untracked", self.untracked));
+        }
+        if let Some(ref op) = self.in_progress_op {
+            parts.push(format!("{op} in progress"));
+        }
+        if parts.is_empty() {
+            "clean".to_string()
+        } else {
+            parts.join(", ")
+        }
+    }
+}
+
+/// Read-only cleanup safety inspection of a recorded git worktree path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeInspection {
+    /// Linked worktree exists, has no uncommitted/untracked changes, and its
+    /// `HEAD` commit is strictly merged into `main_ref`.
+    CleanMerged {
+        repo_root: PathBuf,
+        toplevel: PathBuf,
+        checked_out_branch: Option<String>,
+        head_sha: String,
+        main_ref: String,
+    },
+    /// Worktree exists and MUST be preserved in place (dirty, unmerged, both,
+    /// main checkout, non-worktree directory, or main ref unverifiable).
+    Preserve {
+        reason: WorktreePreserveReason,
+        detail: String,
+        repo_root: Option<PathBuf>,
+        checked_out_branch: Option<String>,
+        main_ref: Option<String>,
+        dirty: bool,
+        unmerged: bool,
+    },
+    /// Worktree directory does not exist on disk (already removed).
+    AlreadyGone {
+        repo_root: Option<PathBuf>,
+        prunable: bool,
+    },
+}
+
+/// Read-only safety check for deleting a local task branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BranchMergeStatus {
+    /// Branch exists locally, is not protected or checked out elsewhere, and
+    /// its exact commit `oid` is an ancestor of `main_ref`.
+    Merged { oid: String, main_ref: String },
+    /// Branch exists locally and has commits not merged into `main_ref`.
+    Unmerged {
+        ahead_count: usize,
+        main_ref: String,
+    },
+    /// Local branch ref does not exist.
+    NotFound,
+    /// Protected branch (e.g. main/master/base branch) — never delete.
+    Protected { reason: String },
+    /// Branch is currently checked out in another git worktree — never delete.
+    CheckedOutElsewhere { worktree_path: PathBuf },
+    /// Could not resolve the repository's main branch ref — fail safe.
+    MainRefUnavailable { detail: String },
+}
+
+/// Result of attempting safe merged-only local branch deletion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BranchDeleteOutcome {
+    Deleted { main_ref: String },
+    AlreadyGone,
+    Preserved { reason: String },
+}
+
+/// Inspects a recorded worktree path read-only to decide whether it is
+/// provably safe to remove (`CleanMerged`), already gone (`AlreadyGone`), or
+/// must be preserved in place (`Preserve`).
+///
+/// Hard rails:
+/// - Never approves removal of the repository's main checkout (`!is_linked_worktree`).
+/// - Never approves removal of any worktree with staged, unstaged, untracked
+///   files (`git status --porcelain=v1 --untracked-files=all --ignored=no`) or
+///   an in-progress merge/rebase/cherry-pick/revert/bisect.
+/// - Never approves removal unless the worktree's ACTUAL `HEAD` commit is
+///   provably an ancestor (`git merge-base --is-ancestor`) of the repo's main
+///   branch (`refs/heads/<base>` or `refs/remotes/origin/<base>`).
+pub fn inspect_worktree_for_cleanup(
+    worktree_path: &Path,
+    repo_path_hint: Option<&Path>,
+    base_branch: &str,
+) -> Result<WorktreeInspection, HerdrError> {
+    if !worktree_path.exists() {
+        let mut repo_root = None;
+        let mut prunable = false;
+        if let Some(hint) = repo_path_hint.filter(|p| p.is_dir()) {
+            if let Ok(wts) = list_git_worktrees(hint) {
+                let want = canonical_or_clean(worktree_path);
+                if let Some(main_wt) = wts.first() {
+                    if main_wt.path.is_dir() {
+                        repo_root = Some(main_wt.path.clone());
+                    }
+                }
+                if repo_root.is_none() {
+                    repo_root = Some(hint.to_path_buf());
+                }
+                prunable = wts
+                    .iter()
+                    .any(|w| w.is_prunable && canonical_or_clean(&w.path) == want);
+            }
+        }
+        return Ok(WorktreeInspection::AlreadyGone {
+            repo_root,
+            prunable,
+        });
+    }
+
+    if !worktree_path.is_dir() {
+        return Ok(WorktreeInspection::Preserve {
+            reason: WorktreePreserveReason::NotGitWorktree,
+            detail: format!("{} is not a directory", worktree_path.display()),
+            repo_root: None,
+            checked_out_branch: None,
+            main_ref: None,
+            dirty: false,
+            unmerged: false,
+        });
+    }
+
+    let Some(info) = inspect_git_checkout(worktree_path) else {
+        return Ok(WorktreeInspection::Preserve {
+            reason: WorktreePreserveReason::NotGitWorktree,
+            detail: format!("{} is not a git worktree", worktree_path.display()),
+            repo_root: None,
+            checked_out_branch: None,
+            main_ref: None,
+            dirty: false,
+            unmerged: false,
+        });
+    };
+
+    let wt_canon = canonical_or_clean(worktree_path);
+    let top_canon = canonical_or_clean(&info.toplevel);
+    if wt_canon != top_canon {
+        return Ok(WorktreeInspection::Preserve {
+            reason: WorktreePreserveReason::NotGitWorktree,
+            detail: format!(
+                "{} is a subdirectory of git checkout {}, not a worktree root",
+                worktree_path.display(),
+                info.toplevel.display()
+            ),
+            repo_root: None,
+            checked_out_branch: info.branch,
+            main_ref: None,
+            dirty: false,
+            unmerged: false,
+        });
+    }
+
+    if !info.is_linked_worktree {
+        return Ok(WorktreeInspection::Preserve {
+            reason: WorktreePreserveReason::MainCheckout,
+            detail: format!(
+                "{} is the repository's main checkout, not a linked worktree",
+                worktree_path.display()
+            ),
+            repo_root: Some(info.toplevel),
+            checked_out_branch: info.branch,
+            main_ref: None,
+            dirty: false,
+            unmerged: false,
+        });
+    }
+
+    let wts = list_git_worktrees(&info.toplevel)?;
+    let repo_root = resolve_parent_repo_root(&wts, &wt_canon, repo_path_hint, &info.common_dir)
+        .ok_or_else(|| HerdrError::Git {
+            command: format!(
+                "git -C {} worktree list --porcelain",
+                info.toplevel.display()
+            ),
+            stderr: "cannot locate parent repository root for linked worktree".to_string(),
+        })?;
+
+    let registered = wts
+        .iter()
+        .skip(1)
+        .any(|w| canonical_or_clean(&w.path) == wt_canon);
+    if !registered {
+        return Ok(WorktreeInspection::Preserve {
+            reason: WorktreePreserveReason::NotGitWorktree,
+            detail: format!(
+                "{} is not registered as a linked worktree of {}",
+                worktree_path.display(),
+                repo_root.display()
+            ),
+            repo_root: Some(repo_root),
+            checked_out_branch: info.branch,
+            main_ref: None,
+            dirty: false,
+            unmerged: false,
+        });
+    }
+
+    let dirty_summary = inspect_worktree_dirty(&info.toplevel)?;
+    let is_dirty = dirty_summary.is_dirty();
+
+    let head_sha = run_git(&info.toplevel, &["rev-parse", "--verify", "HEAD^{commit}"])?
+        .trim()
+        .to_string();
+
+    let main_refs = resolve_main_candidate_refs(&repo_root, base_branch)?;
+    if main_refs.is_empty() {
+        return Ok(WorktreeInspection::Preserve {
+            reason: WorktreePreserveReason::RepoUnavailable,
+            detail: format!(
+                "cannot resolve main branch ref ({base_branch:?}) in {} to verify merge status",
+                repo_root.display()
+            ),
+            repo_root: Some(repo_root),
+            checked_out_branch: info.branch,
+            main_ref: None,
+            dirty: is_dirty,
+            unmerged: false,
+        });
+    }
+
+    let mut merged_into: Option<String> = None;
+    for candidate in &main_refs {
+        if is_commit_ancestor_of(&repo_root, &head_sha, candidate)? {
+            merged_into = Some(candidate.clone());
+            break;
+        }
+    }
+    let is_unmerged = merged_into.is_none();
+    let report_main_ref = merged_into.clone().unwrap_or_else(|| main_refs[0].clone());
+
+    if is_dirty || is_unmerged {
+        let (preserve_reason, detail) = match (is_dirty, is_unmerged) {
+            (true, true) => {
+                let ahead = count_commits_ahead(&repo_root, &report_main_ref, &head_sha)
+                    .unwrap_or(1)
+                    .max(1);
+                let branch_desc = info.branch.as_deref().unwrap_or("detached HEAD");
+                (
+                    WorktreePreserveReason::Both,
+                    format!(
+                        "dirty ({}) and unmerged ({ahead} commit(s) on {branch_desc} not merged into {report_main_ref})",
+                        dirty_summary.describe()
+                    ),
+                )
+            }
+            (true, false) => (
+                WorktreePreserveReason::Dirty,
+                format!("dirty ({})", dirty_summary.describe()),
+            ),
+            (false, true) => {
+                let ahead = count_commits_ahead(&repo_root, &report_main_ref, &head_sha)
+                    .unwrap_or(1)
+                    .max(1);
+                let branch_desc = info.branch.as_deref().unwrap_or("detached HEAD");
+                (
+                    WorktreePreserveReason::Unmerged,
+                    format!(
+                        "unmerged ({ahead} commit(s) on {branch_desc} not merged into {report_main_ref})"
+                    ),
+                )
+            }
+            (false, false) => unreachable!(),
+        };
+
+        return Ok(WorktreeInspection::Preserve {
+            reason: preserve_reason,
+            detail,
+            repo_root: Some(repo_root),
+            checked_out_branch: info.branch,
+            main_ref: Some(report_main_ref),
+            dirty: is_dirty,
+            unmerged: is_unmerged,
+        });
+    }
+
+    Ok(WorktreeInspection::CleanMerged {
+        repo_root,
+        toplevel: info.toplevel,
+        checked_out_branch: info.branch,
+        head_sha,
+        main_ref: report_main_ref,
+    })
+}
+
+/// Removes a clean, merged linked git worktree via `git worktree remove`
+/// (NEVER passing `--force`). Returns `Ok(true)` if removed or `Ok(false)` if
+/// the path was already absent.
+pub fn remove_clean_merged_worktree(
+    repo_root: &Path,
+    worktree_path: &Path,
+) -> Result<bool, HerdrError> {
+    if !worktree_path.exists() {
+        return Ok(false);
+    }
+    let path_str = worktree_path.to_string_lossy().to_string();
+    let _ = run_git(repo_root, &["worktree", "remove", &path_str])?;
+    Ok(true)
+}
+
+/// Prunes stale/prunable worktree administrative metadata in `repo_root`
+/// (`git worktree prune`). Never touches existing directories.
+pub fn prune_worktrees(repo_root: &Path) -> Result<(), HerdrError> {
+    let _ = run_git(repo_root, &["worktree", "prune"])?;
+    Ok(())
+}
+
+/// Inspects whether a local branch in `repo_root` is safe to delete:
+/// exists locally, is not protected (`main`/`master`/`base_branch`/repo default),
+/// is not checked out in any worktree (optionally ignoring `ignoring_worktree`
+/// for dry-run previews), and is strictly merged into the repo's main branch.
+pub fn inspect_branch_for_deletion(
+    repo_root: &Path,
+    branch: &str,
+    base_branch: &str,
+    ignoring_worktree: Option<&Path>,
+) -> Result<BranchMergeStatus, HerdrError> {
+    let branch = branch.trim();
+    if branch.is_empty() || branch == "HEAD" {
+        return Ok(BranchMergeStatus::NotFound);
+    }
+
+    if is_protected_branch(repo_root, branch, base_branch) {
+        return Ok(BranchMergeStatus::Protected {
+            reason: format!("branch {branch} is a protected/main branch"),
+        });
+    }
+
+    if !local_branch_exists(repo_root, branch)? {
+        return Ok(BranchMergeStatus::NotFound);
+    }
+
+    let ignore_canon = ignoring_worktree.map(canonical_or_clean);
+    let wts = list_git_worktrees(repo_root)?;
+    for wt in &wts {
+        if wt.is_prunable || !wt.path.exists() {
+            continue;
+        }
+        if wt.branch.as_deref() == Some(branch) {
+            let wt_canon = canonical_or_clean(&wt.path);
+            if ignore_canon.as_deref() != Some(wt_canon.as_str()) {
+                return Ok(BranchMergeStatus::CheckedOutElsewhere {
+                    worktree_path: wt.path.clone(),
+                });
+            }
+        }
+    }
+
+    let main_refs = resolve_main_candidate_refs(repo_root, base_branch)?;
+    if main_refs.is_empty() {
+        return Ok(BranchMergeStatus::MainRefUnavailable {
+            detail: format!(
+                "cannot resolve main branch ref ({base_branch:?}) in {}",
+                repo_root.display()
+            ),
+        });
+    }
+
+    let full_ref = format!("refs/heads/{branch}");
+    let oid = run_git(
+        repo_root,
+        &["rev-parse", "--verify", &format!("{full_ref}^{{commit}}")],
+    )?
+    .trim()
+    .to_string();
+
+    for candidate in &main_refs {
+        if is_commit_ancestor_of(repo_root, &oid, candidate)? {
+            return Ok(BranchMergeStatus::Merged {
+                oid,
+                main_ref: candidate.clone(),
+            });
+        }
+    }
+
+    let primary_main = main_refs[0].clone();
+    let ahead_count = count_commits_ahead(repo_root, &primary_main, &oid)
+        .unwrap_or(1)
+        .max(1);
+    Ok(BranchMergeStatus::Unmerged {
+        ahead_count,
+        main_ref: primary_main,
+    })
+}
+
+/// Deletes a local task branch ONLY when it is strictly merged into the repo's
+/// main branch, not protected, and not checked out in any worktree.
+///
+/// Uses `git branch -d` first; when the main repo checkout happens to have a
+/// different branch checked out as `HEAD` (so `branch -d` compares against the
+/// wrong branch even though `branch` is merged into `main`/`origin/main`),
+/// re-verifies ancestry and performs an atomic compare-and-swap
+/// `git update-ref -d refs/heads/<branch> <verified_oid>`. Never force-deletes
+/// unmerged commits.
+pub fn delete_merged_branch(
+    repo_root: &Path,
+    branch: &str,
+    base_branch: &str,
+) -> Result<BranchDeleteOutcome, HerdrError> {
+    let branch = branch.trim();
+    match inspect_branch_for_deletion(repo_root, branch, base_branch, None)? {
+        BranchMergeStatus::NotFound => Ok(BranchDeleteOutcome::AlreadyGone),
+        BranchMergeStatus::Protected { reason } => Ok(BranchDeleteOutcome::Preserved { reason }),
+        BranchMergeStatus::CheckedOutElsewhere { worktree_path } => {
+            Ok(BranchDeleteOutcome::Preserved {
+                reason: format!(
+                    "branch {branch} is still checked out at {}",
+                    worktree_path.display()
+                ),
+            })
+        }
+        BranchMergeStatus::MainRefUnavailable { detail } => {
+            Ok(BranchDeleteOutcome::Preserved { reason: detail })
+        }
+        BranchMergeStatus::Unmerged {
+            ahead_count,
+            main_ref,
+        } => Ok(BranchDeleteOutcome::Preserved {
+            reason: format!(
+                "branch {branch} has {ahead_count} commit(s) not merged into {main_ref}"
+            ),
+        }),
+        BranchMergeStatus::Merged { oid, main_ref } => {
+            // Try plain `git branch -d` first (never `-D`).
+            let d_out = git_command(repo_root)
+                .args(["branch", "-d", branch])
+                .output()
+                .map_err(|source| HerdrError::Io {
+                    context: format!("run git branch -d {branch} in {}", repo_root.display()),
+                    source,
+                })?;
+            if d_out.status.success() {
+                return Ok(BranchDeleteOutcome::Deleted { main_ref });
+            }
+
+            // `git branch -d` checks reachability against repo_root's current HEAD
+            // (which may be a different branch than main / origin/main). Re-verify
+            // that `oid` is strictly an ancestor of `main_ref`, then delete the
+            // exact verified OID atomically via compare-and-swap update-ref.
+            if !is_commit_ancestor_of(repo_root, &oid, &main_ref)? {
+                return Ok(BranchDeleteOutcome::Preserved {
+                    reason: format!("branch {branch} is not merged into {main_ref}"),
+                });
+            }
+            let full_ref = format!("refs/heads/{branch}");
+            let _ = run_git(repo_root, &["update-ref", "-d", &full_ref, &oid])?;
+            Ok(BranchDeleteOutcome::Deleted { main_ref })
+        }
+    }
+}
+
+fn resolve_parent_repo_root(
+    wts: &[GitWorktree],
+    linked_wt_canon: &str,
+    repo_path_hint: Option<&Path>,
+    common_dir: &Path,
+) -> Option<PathBuf> {
+    if let Some(first) = wts.first() {
+        if first.path.is_dir() && canonical_or_clean(&first.path) != linked_wt_canon {
+            return Some(first.path.clone());
+        }
+    }
+    if let Some(hint) = repo_path_hint.filter(|p| p.is_dir()) {
+        if canonical_or_clean(hint) != linked_wt_canon
+            && git_common_dir(hint)
+                .is_some_and(|cd| canonical_or_clean(&cd) == canonical_or_clean(common_dir))
+        {
+            return Some(hint.to_path_buf());
+        }
+    }
+    if common_dir.is_dir() {
+        return Some(common_dir.to_path_buf());
+    }
+    None
+}
+
+fn inspect_worktree_dirty(worktree_path: &Path) -> Result<WorktreeDirtySummary, HerdrError> {
+    let status = run_git(
+        worktree_path,
+        &[
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--ignored=no",
+        ],
+    )?;
+
+    let mut summary = WorktreeDirtySummary::default();
+    for line in status.lines() {
+        if line.len() < 2 {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let x = bytes[0] as char;
+        let y = bytes[1] as char;
+        if x == '?' && y == '?' {
+            summary.untracked += 1;
+            continue;
+        }
+        if x == '!' && y == '!' {
+            continue;
+        }
+        if x != ' ' {
+            summary.staged += 1;
+        }
+        if y != ' ' {
+            summary.unstaged += 1;
+        }
+    }
+
+    if let Ok(git_dir_raw) = run_git(worktree_path, &["rev-parse", "--git-dir"]) {
+        let git_dir = resolve_git_path(worktree_path, git_dir_raw.trim());
+        for (marker, label) in [
+            ("MERGE_HEAD", "merge"),
+            ("REBASE_HEAD", "rebase"),
+            ("rebase-merge", "rebase"),
+            ("rebase-apply", "rebase"),
+            ("CHERRY_PICK_HEAD", "cherry-pick"),
+            ("REVERT_HEAD", "revert"),
+            ("BISECT_LOG", "bisect"),
+        ] {
+            if git_dir.join(marker).exists() {
+                summary.in_progress_op = Some(label.to_string());
+                break;
+            }
+        }
+    }
+
+    Ok(summary)
+}
+
+fn resolve_main_candidate_refs(
+    repo_root: &Path,
+    base_branch: &str,
+) -> Result<Vec<String>, HerdrError> {
+    let mut candidates = Vec::new();
+    let trimmed = base_branch.trim();
+    if !trimmed.is_empty() {
+        let local = format!("refs/heads/{trimmed}");
+        if ref_resolves_to_commit(repo_root, &local)? {
+            candidates.push(local);
+        }
+        let remote = format!("refs/remotes/origin/{trimmed}");
+        if ref_resolves_to_commit(repo_root, &remote)? {
+            candidates.push(remote);
+        }
+    }
+
+    if candidates.is_empty() {
+        if let Ok(sym) = run_git(
+            repo_root,
+            &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+        ) {
+            let sym_ref = sym.trim();
+            if !sym_ref.is_empty() && ref_resolves_to_commit(repo_root, sym_ref)? {
+                candidates.push(sym_ref.to_string());
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        for fallback in [
+            "refs/heads/main",
+            "refs/remotes/origin/main",
+            "refs/heads/master",
+            "refs/remotes/origin/master",
+        ] {
+            if ref_resolves_to_commit(repo_root, fallback)? {
+                candidates.push(fallback.to_string());
+            }
+        }
+    }
+
+    Ok(candidates)
+}
+
+fn is_protected_branch(repo_root: &Path, branch: &str, base_branch: &str) -> bool {
+    let b = branch.trim();
+    if b.is_empty() || b == "HEAD" || b == "main" || b == "master" {
+        return true;
+    }
+    let base = base_branch.trim();
+    if !base.is_empty() && b == base {
+        return true;
+    }
+    if let Ok(sym) = run_git(
+        repo_root,
+        &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+    ) {
+        if let Some(default_name) = sym.trim().strip_prefix("refs/remotes/origin/") {
+            if b == default_name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_commit_ancestor_of(
+    repo_root: &Path,
+    ancestor: &str,
+    descendant: &str,
+) -> Result<bool, HerdrError> {
+    let out = git_command(repo_root)
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .output()
+        .map_err(|source| HerdrError::Io {
+            context: format!(
+                "run git merge-base --is-ancestor {ancestor} {descendant} in {}",
+                repo_root.display()
+            ),
+            source,
+        })?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(HerdrError::Git {
+            command: format!(
+                "git -C {} merge-base --is-ancestor {ancestor} {descendant}",
+                repo_root.display()
+            ),
+            stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+        }),
+    }
+}
+
+fn count_commits_ahead(
+    repo_root: &Path,
+    base_ref: &str,
+    head_ref: &str,
+) -> Result<usize, HerdrError> {
+    let range = format!("{base_ref}..{head_ref}");
+    let out = run_git(repo_root, &["rev-list", "--count", &range])?;
+    Ok(out.trim().parse::<usize>().unwrap_or(0))
 }
 
 fn canonical_or_clean(path: &Path) -> String {

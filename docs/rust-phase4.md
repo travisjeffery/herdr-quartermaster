@@ -89,6 +89,71 @@ Read-only lookup of a task's latest `task.dispatched` record.
 - With `--json`: reports the recorded workspace/pane/worktree without calling
   Herdr.
 
+### Post-close cleanup and `quartermaster-rs cleanup`
+
+Cleanup tears down the live machinery recorded by `dispatch` (and `dispatch
+--attach`) strictly in the CLI layer — `qm-store` close transactions
+(`evaluate_close`, `attest_close`, `close_by_operator`) are unchanged and
+`qm-store` has no Herdr dependency.
+
+#### Trigger surfaces
+
+1. **Automatic post-close hook (default ON):** after any close commits
+   (`close --eval` verified, `close --attest` attested, `close --by-operator`
+   operator, or `review verdict` closing verified), `qm-cli` invokes
+   best-effort cleanup for the task's recorded dispatch(es). Cleanup runs
+   immediately once no live worker is attached and never blocks, fails, or
+   reopens the close.
+2. **Standalone single-task verb:**
+   ```sh
+   quartermaster-rs cleanup <ID> [--dry-run] [--actor ACTOR] [--json]
+   ```
+   Runs the same routine for one already-closed task so skipped or failed
+   items are retryable (refuses non-closed tasks). `--dry-run` is strictly
+   read-only and reports what would happen without mutating Herdr, git, or the
+   store.
+3. **Sweep mode (backlog / optional future timer):**
+   ```sh
+   quartermaster-rs cleanup --sweep [--dry-run] [--repo KEY] [--limit N] [--actor ACTOR] [--json]
+   ```
+   Finds closed tasks whose recorded dispatches still have live Herdr or git
+   machinery. `--dry-run` previews candidates without changing anything;
+   without `--dry-run`, applies the same rails to each candidate. If scheduled
+   later, it can run as a one-shot systemd timer invoking
+   `quartermaster cleanup --sweep` (no systemd unit is installed or enabled by
+   default).
+
+#### Safety rails and recording
+
+- **Live-worker rail:** inspects Herdr (`agent.list` / `agent.get`) using the
+  same `is_live_worker_status` predicate as `review.rs`. If a recorded agent
+  is live, pane/workspace teardown is skipped and worktree/branch evaluation
+  is deferred until no live agent is attached; the skip and reason are
+  recorded on the task. If Herdr cannot be reached to verify liveness,
+  teardown fails safely without removing the worktree.
+- **Shared-workspace rail:** closes the whole workspace (`workspace.close`)
+  only when the workspace is exclusive to the closed task. If the workspace
+  hosts other panes, other live agents, another active task's dispatch, or a
+  non-linked main repository checkout, cleanup closes only the task's own
+  pane (`pane.close`) and leaves the workspace open.
+- **Dirty/unmerged worktree and branch rail:** a linked worktree with staged,
+  unstaged, or untracked files, an in-progress git operation, or commits on
+  its checked-out `HEAD` not merged into the repo's main branch
+  (`refs/heads/<base>` or `refs/remotes/origin/<base>`) is never
+  force-deleted. It is preserved in place and recorded on the task with its
+  path and reason (`dirty`, `unmerged`, or `dirty+unmerged`). Clean, fully
+  merged linked worktrees are removed with `git worktree remove` (never
+  `--force`), and local task branches are deleted only when strictly merged
+  and after their worktree is removed (never protected branches or branches
+  checked out elsewhere).
+- **Failure policy, preservation, and idempotency:** every non-noop attempt
+  appends a `task.cleanup` event (referencing the recorded `dispatch_event_id`)
+  and a single-line `CLEANUP:` note (introducing zero `PR:`/`RUN:`/`RAN:`
+  evidence pointers) without modifying or deleting the task row, close
+  verdict, prior notes, prior events, or `task.dispatched` record.
+  Already-gone workspaces, panes, worktrees, and branches count as success,
+  and a second cleanup run on an already-clean task is a clean no-op.
+
 ## Session hook shapes (cutover reference)
 
 In-repo hook call sites (`pi/quartermaster.ts`, `prompts/briefs/`, docs) now

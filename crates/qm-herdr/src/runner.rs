@@ -7,7 +7,9 @@ use qm_core::{clean_posix_path, QM_WORKER_TASK_ENV};
 
 use crate::client::{HerdrSocketClient, DEFAULT_AGENT_START_TIMEOUT_MS};
 use crate::error::HerdrError;
-use crate::protocol::{AgentInfo, AgentReadiness, PaneProcessInfo, StartedAgent};
+use crate::protocol::{
+    AgentInfo, AgentReadiness, PaneInfo, PaneProcessInfo, StartedAgent, WorkspaceInfo,
+};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -256,6 +258,66 @@ pub trait HerdrBackend: Send + Sync {
         _pane_id: &'a str,
     ) -> BoxFuture<'a, Result<Option<InspectedPane>, HerdrError>> {
         Box::pin(async { Ok(None) })
+    }
+
+    /// Lists all agents currently registered in Herdr.
+    fn list_agents<'a>(&'a self) -> BoxFuture<'a, Result<Vec<AgentInfo>, HerdrError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Fetches a single agent by name or pane ID (`agent.get`). Returns
+    /// `Ok(None)` when no matching agent exists.
+    fn get_agent<'a>(
+        &'a self,
+        _target: &'a str,
+    ) -> BoxFuture<'a, Result<Option<AgentInfo>, HerdrError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Fetches workspace metadata by workspace ID. Returns `Ok(None)` when the
+    /// workspace no longer exists.
+    fn get_workspace<'a>(
+        &'a self,
+        _workspace_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<WorkspaceInfo>, HerdrError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Lists panes belonging to `workspace_id`. Returns `Ok(None)` when the
+    /// workspace does not exist (`workspace_not_found`).
+    fn list_workspace_panes<'a>(
+        &'a self,
+        _workspace_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<PaneInfo>>, HerdrError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Closes an entire Herdr workspace. Returns `Ok(true)` if closed, or
+    /// `Ok(false)` when the workspace was already gone (`workspace_not_found`).
+    fn close_workspace<'a>(
+        &'a self,
+        _workspace_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, HerdrError>> {
+        Box::pin(async {
+            Err(HerdrError::Rpc {
+                method: "workspace.close".to_string(),
+                code: "unknown_method".to_string(),
+                message: "workspace.close not implemented on backend".to_string(),
+            })
+        })
+    }
+
+    /// Closes a single Herdr pane without closing its workspace. Returns
+    /// `Ok(true)` if closed, or `Ok(false)` when the pane or its workspace was
+    /// already gone (`pane_not_found` / `workspace_not_found`).
+    fn close_pane<'a>(&'a self, _pane_id: &'a str) -> BoxFuture<'a, Result<bool, HerdrError>> {
+        Box::pin(async {
+            Err(HerdrError::Rpc {
+                method: "pane.close".to_string(),
+                code: "unknown_method".to_string(),
+                message: "pane.close not implemented on backend".to_string(),
+            })
+        })
     }
 }
 
@@ -901,6 +963,125 @@ impl HerdrBackend for SocketHerdrBackend {
                 env_probe,
                 restore_error: pane.restore_error.as_deref().and_then(non_empty_string),
             }))
+        })
+    }
+
+    fn list_agents<'a>(&'a self) -> BoxFuture<'a, Result<Vec<AgentInfo>, HerdrError>> {
+        Box::pin(async move { self.client.agent_list().await })
+    }
+
+    fn get_agent<'a>(
+        &'a self,
+        target: &'a str,
+    ) -> BoxFuture<'a, Result<Option<AgentInfo>, HerdrError>> {
+        Box::pin(async move {
+            let trimmed = target.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            match self.client.agent_get(trimmed).await {
+                Ok(agent) => Ok(Some(agent)),
+                Err(HerdrError::Rpc { ref code, .. })
+                    if code == "agent_not_found" || code == "pane_not_found" =>
+                {
+                    Ok(None)
+                }
+                Err(HerdrError::Rpc { ref code, .. })
+                    if code == "unknown_method" || code == "method_not_found" =>
+                {
+                    let agents = self.client.agent_list().await?;
+                    Ok(agents
+                        .into_iter()
+                        .find(|a| a.name.as_deref() == Some(trimmed) || a.pane_id == trimmed))
+                }
+                Err(HerdrError::Protocol(_)) => {
+                    // Minimal test socket stubs may return `{}` for unimplemented `agent.get`.
+                    let agents = self.client.agent_list().await?;
+                    Ok(agents
+                        .into_iter()
+                        .find(|a| a.name.as_deref() == Some(trimmed) || a.pane_id == trimmed))
+                }
+                Err(err) => Err(err),
+            }
+        })
+    }
+
+    fn get_workspace<'a>(
+        &'a self,
+        workspace_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<WorkspaceInfo>, HerdrError>> {
+        Box::pin(async move {
+            let trimmed = workspace_id.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            match self.client.workspace_get(trimmed).await {
+                Ok(ws) => Ok(Some(ws)),
+                Err(HerdrError::Rpc { ref code, .. }) if code == "workspace_not_found" => Ok(None),
+                Err(HerdrError::Rpc { ref code, .. })
+                    if code == "unknown_method" || code == "method_not_found" =>
+                {
+                    let list = self.client.workspace_list().await?;
+                    Ok(list.into_iter().find(|w| w.workspace_id == trimmed))
+                }
+                Err(HerdrError::Protocol(_)) => {
+                    let list = self.client.workspace_list().await?;
+                    Ok(list.into_iter().find(|w| w.workspace_id == trimmed))
+                }
+                Err(err) => Err(err),
+            }
+        })
+    }
+
+    fn list_workspace_panes<'a>(
+        &'a self,
+        workspace_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<PaneInfo>>, HerdrError>> {
+        Box::pin(async move {
+            let trimmed = workspace_id.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            match self.client.pane_list(Some(trimmed)).await {
+                Ok(panes) => Ok(Some(panes)),
+                Err(HerdrError::Rpc { ref code, .. }) if code == "workspace_not_found" => Ok(None),
+                Err(err) => Err(err),
+            }
+        })
+    }
+
+    fn close_workspace<'a>(
+        &'a self,
+        workspace_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, HerdrError>> {
+        Box::pin(async move {
+            let trimmed = workspace_id.trim();
+            if trimmed.is_empty() {
+                return Ok(false);
+            }
+            match self.client.workspace_close(trimmed).await {
+                Ok(()) => Ok(true),
+                Err(HerdrError::Rpc { ref code, .. }) if code == "workspace_not_found" => Ok(false),
+                Err(err) => Err(err),
+            }
+        })
+    }
+
+    fn close_pane<'a>(&'a self, pane_id: &'a str) -> BoxFuture<'a, Result<bool, HerdrError>> {
+        Box::pin(async move {
+            let trimmed = pane_id.trim();
+            if trimmed.is_empty() {
+                return Ok(false);
+            }
+            match self.client.pane_close(trimmed).await {
+                Ok(()) => Ok(true),
+                Err(HerdrError::Rpc { ref code, .. })
+                    if code == "pane_not_found" || code == "workspace_not_found" =>
+                {
+                    Ok(false)
+                }
+                Err(err) => Err(err),
+            }
         })
     }
 }

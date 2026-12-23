@@ -30,6 +30,16 @@ systemd schedule units are Linux-shaped).
   against evidence, and `quartermaster close` records the verdict.
   Criteria nobody could verify route to the operator for attestation; they
   are never auto-attested.
+- **Post-close cleanup.** After any close (`verified`, `attested`, or
+  `operator`) commits, the CLI runs best-effort cleanup against the task's
+  recorded dispatch without altering the close transaction or adding a Herdr
+  dependency to `qm-store`. Exclusive Herdr workspaces close only when no
+  live worker is attached (shared workspaces close only the task's pane),
+  clean merged linked worktrees and their merged task branches are removed,
+  and dirty or unmerged worktrees are preserved in place and recorded on the
+  task. `quartermaster cleanup <id>` retries or cleans an already-closed
+  task, and `quartermaster cleanup --sweep [--dry-run]` lists or cleans
+  closed tasks whose dispatch records still have live machinery.
 - **Schedules without a daemon.** Five standing schedules run as systemd
   timers invoking `qm-schedule-runner` (units under `systemd/`); the
   legacy `quartermaster-digest` units remain disabled and untouched.

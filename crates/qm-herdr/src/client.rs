@@ -413,6 +413,17 @@ impl HerdrSocketClient {
         Ok(())
     }
 
+    pub async fn tab_close(&self, tab_id: &str) -> Result<(), HerdrError> {
+        let _ = self
+            .call(
+                "tab.close",
+                json!({ "tab_id": tab_id }),
+                self.default_timeout,
+            )
+            .await?;
+        Ok(())
+    }
+
     pub async fn pane_list(&self, workspace_id: Option<&str>) -> Result<Vec<PaneInfo>, HerdrError> {
         let params = match workspace_id.map(str::trim).filter(|s| !s.is_empty()) {
             Some(ws) => json!({ "workspace_id": ws }),
@@ -464,6 +475,17 @@ impl HerdrSocketClient {
         let _ = self
             .call(
                 "pane.focus",
+                json!({ "pane_id": pane_id }),
+                self.default_timeout,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn pane_close(&self, pane_id: &str) -> Result<(), HerdrError> {
+        let _ = self
+            .call(
+                "pane.close",
                 json!({ "pane_id": pane_id }),
                 self.default_timeout,
             )
