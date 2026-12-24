@@ -165,14 +165,17 @@ After any close (`verified`, `attested`, or `operator`) commits,
 `quartermaster` runs best-effort cleanup against the task's recorded
 dispatch without altering the close transaction:
 
-- Exclusive Herdr workspaces close only when no live worker is attached;
-  shared workspaces close only the task's pane.
+- Exclusive Herdr workspaces close once the worker has exited, or once an
+  `idle`/`done` interactive session has been closed for longer than the
+  configured grace window (`[cleanup].idle_grace`, default `1h`, overridable
+  via `--idle-grace`). Actively `working`, `blocked`, and `unknown` sessions
+  remain protected; shared workspaces close only the task's pane.
 - Clean, merged linked git worktrees and their merged task branches are
   removed; dirty or unmerged worktrees stay in place and are recorded on the
   task.
-- `quartermaster cleanup <id>` cleans or retries a closed task;
-  `quartermaster cleanup --sweep [--dry-run]` scans closed tasks whose
-  dispatch records still have live machinery.
+- `quartermaster cleanup <id> [--idle-grace <dur>]` cleans or retries a closed
+  task; `quartermaster cleanup --sweep [--dry-run] [--idle-grace <dur>]` scans
+  closed tasks whose dispatch records still have live machinery.
 - Repeated sweeps suppress duplicate `task.cleanup` events and `CLEANUP:`
   notes when the per-dispatch outcome is unchanged, and
   `quartermaster catchup` surfaces closed tasks with pending cleanups.
@@ -256,7 +259,7 @@ machine-readable output.
 | `quartermaster dispatch <id> [--attach <pane>] [--agent ...] [--model ...] [--verify] [--focus] [--ttl ...]` | Claim task, prepare worktree, start or attach Herdr pane, and deliver prime |
 | `quartermaster focus <id>` | Focus a task's recorded Herdr pane |
 | `quartermaster herdr sync [--dry-run]` | Push current task metadata (`pane.report_metadata`) to all matching live Herdr panes |
-| `quartermaster cleanup [id] [--sweep] [--dry-run] [--repo ...] [--limit N]` | Tear down Herdr panes/workspaces and merged worktrees/branches for closed tasks |
+| `quartermaster cleanup [id] [--sweep] [--dry-run] [--repo ...] [--limit N] [--idle-grace <dur>]` | Tear down Herdr panes/workspaces (after 1h grace for idle/done panes) and merged worktrees/branches for closed tasks |
 
 ### Verification, review, and sibling messaging
 

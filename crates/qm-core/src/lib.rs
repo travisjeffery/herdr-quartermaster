@@ -19,13 +19,15 @@ pub mod review;
 pub mod time;
 
 pub use cleanup::{
-    format_cleanup_note, is_live_worker_status, summarize_pending_cleanup_reason,
+    evaluate_cleanup_worker_teardown, format_cleanup_note, format_grace_duration,
+    is_idle_or_done_worker_status, is_live_worker_status, summarize_pending_cleanup_reason,
     BranchCleanupAction, BranchCleanupOutcome, BranchOutcomeFingerprint, CleanupEventSummary,
     CleanupOutcomeFingerprint, CleanupOverallOutcome, CleanupSweepReport, CleanupTrigger,
     ClosedDispatchedTask, HerdrCleanupAction, HerdrCleanupOutcome, HerdrOutcomeFingerprint,
     PendingCleanupTask, RecordCleanupInput, RecordedCleanup, TaskCleanupReport,
-    WorktreeCleanupAction, WorktreeCleanupOutcome, WorktreeOutcomeFingerprint,
-    WorktreePreserveReason, CLEANUP_NOTE_PREFIX, EVENT_TASK_CLEANUP,
+    WorkerTeardownDecision, WorktreeCleanupAction, WorktreeCleanupOutcome,
+    WorktreeOutcomeFingerprint, WorktreePreserveReason, CLEANUP_NOTE_PREFIX,
+    DEFAULT_CLEANUP_IDLE_GRACE_SECS, EVENT_TASK_CLEANUP,
 };
 
 pub use close::{
@@ -46,11 +48,11 @@ pub use close::{
 };
 pub use config::{
     agent_name_for_task, branch_for_task, detect_foreign_task_id, extract_model_from_argv,
-    is_branch_for_task, is_verify_agent_name_for_task, reviewer_agent_name_for_task, sanitize_slug,
-    sanitize_worktree_branch, set_model_arg, short_title, split_schedule_acceptance,
-    validate_agent_kind, AgentSection, ConfigCheck, ProfileEntry, ProfileGroup, QmConfig,
-    RoleSection, ScheduleConfig, StoreSection, WorktreesSection, DEFAULT_BASE_BRANCH,
-    DEFAULT_WORKER_AGENT,
+    is_branch_for_task, is_verify_agent_name_for_task, parse_cleanup_idle_grace,
+    reviewer_agent_name_for_task, sanitize_slug, sanitize_worktree_branch, set_model_arg,
+    short_title, split_schedule_acceptance, validate_agent_kind, AgentSection, CleanupSection,
+    ConfigCheck, ProfileEntry, ProfileGroup, QmConfig, RoleSection, ScheduleConfig, StoreSection,
+    WorktreesSection, DEFAULT_BASE_BRANCH, DEFAULT_WORKER_AGENT,
 };
 pub use envelope::{canonical_sha256, sha256_hex, VersionedEnvelope, ENVELOPE_VERSION};
 pub use error::DomainError;

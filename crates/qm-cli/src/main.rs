@@ -38,15 +38,16 @@ use qm_herdr::SocketHerdrBackend;
 use qm_store::{
     build_evaluation_skeleton, check_config, default_config_path, default_schedules_dir,
     default_state_dir, is_valid_task_status, load_config_from_path, parse_attestation_json,
-    parse_duration_seconds, parse_evaluation_json, parse_timestamp_or_duration,
-    resolve_worktree_root, validate_writable_status, AnswerMessageInput, AskQuestionInput,
-    AttestCloseInput, BroadcastInput, ClaimTaskInput, CleanupTrigger, CloseResult, ConnectConfig,
-    CreateTaskInput, DispatchMode, DomainError, EvaluateCloseInput, FileClaimInput, HandoffInput,
-    HookClient, HookEvent, InterfaceProposalInput, LeaseAcquireInput, LeaseReleaseInput,
-    LeaseRenewInput, OperatorCloseInput, PickupHandoffInput, QmConfig, ReleaseFileClaimInput,
-    ReviewAskInput, ReviewVerdictInput, SendTellInput, SetHoldInput, Store, StoreError,
-    TaskCleanupReport, TaskListFilter, UnclaimTaskInput, WeakCriteriaCloseInput, WeakCriteriaInput,
-    WorkerIdentity, WriteStore, DEFAULT_PG_DB, DEFAULT_PRIME_NOTES_LIMIT, DEFAULT_REVIEWER_ROLE,
+    parse_cleanup_idle_grace, parse_duration_seconds, parse_evaluation_json,
+    parse_timestamp_or_duration, resolve_worktree_root, validate_writable_status,
+    AnswerMessageInput, AskQuestionInput, AttestCloseInput, BroadcastInput, ClaimTaskInput,
+    CleanupTrigger, CloseResult, ConnectConfig, CreateTaskInput, DispatchMode, DomainError,
+    EvaluateCloseInput, FileClaimInput, HandoffInput, HookClient, HookEvent,
+    InterfaceProposalInput, LeaseAcquireInput, LeaseReleaseInput, LeaseRenewInput,
+    OperatorCloseInput, PickupHandoffInput, QmConfig, ReleaseFileClaimInput, ReviewAskInput,
+    ReviewVerdictInput, SendTellInput, SetHoldInput, Store, StoreError, TaskCleanupReport,
+    TaskListFilter, UnclaimTaskInput, WeakCriteriaCloseInput, WeakCriteriaInput, WorkerIdentity,
+    WriteStore, DEFAULT_PG_DB, DEFAULT_PRIME_NOTES_LIMIT, DEFAULT_REVIEWER_ROLE,
     MAX_CLOSE_INPUT_BYTES, QM_CONFIG_ENV, QM_WORKER_TASK_ENV,
 };
 use render::{
@@ -360,6 +361,9 @@ enum Command {
         /// With --sweep, maximum number of closed dispatched tasks to scan
         #[arg(long, requires = "sweep")]
         limit: Option<i64>,
+        /// Grace window after task close before idle/done Herdr panes are torn down (default: config [cleanup].idle_grace or 1h)
+        #[arg(long = "idle-grace")]
+        idle_grace: Option<String>,
         /// Actor recorded on cleanup events and notes (default: $QUARTERMASTER_ACTOR or OS user)
         #[arg(long)]
         actor: Option<String>,
@@ -1861,6 +1865,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             dry_run,
             repo,
             limit,
+            idle_grace,
             actor,
         } => {
             if sweep && id.is_some() {
@@ -1875,6 +1880,10 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 )
                 .into());
             }
+            let idle_grace_override = match idle_grace.as_deref() {
+                Some(raw) => Some(parse_cleanup_idle_grace(raw)?),
+                None => None,
+            };
             let actor = resolve_actor(actor.as_deref());
             let cfg = load_optional_config()?;
             let herdr = SocketHerdrBackend::from_env(cfg.herdr_socket.as_deref());
@@ -1890,6 +1899,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         limit,
                         &actor,
                         true,
+                        idle_grace_override,
                     )
                     .await?
                 } else {
@@ -1902,6 +1912,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         limit,
                         &actor,
                         false,
+                        idle_grace_override,
                     )
                     .await?
                 };
@@ -1927,6 +1938,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         &actor,
                         CleanupTrigger::Manual,
                         true,
+                        idle_grace_override,
                         None,
                         None,
                     )
@@ -1941,6 +1953,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         &actor,
                         CleanupTrigger::Manual,
                         false,
+                        idle_grace_override,
                         None,
                         None,
                     )
