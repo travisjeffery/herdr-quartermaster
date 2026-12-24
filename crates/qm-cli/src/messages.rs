@@ -1,13 +1,216 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
 use qm_herdr::HerdrBackend;
 use qm_store::{
-    agent_name_for_task, format_doorbell_pointer, AnswerMessageInput, AskQuestionInput,
+    agent_name_for_task, default_state_dir, format_doorbell_pointer, is_hook_steerable_agent_kind,
+    render_hook_noop, render_hook_output, valid_task_id, AnswerMessageInput, AskQuestionInput,
     BroadcastInput, DispatchMode, DoorbellOutcome, FileClaimInput, FileClaimResult, HandoffInput,
-    InterfaceProposalInput, Message, PickupHandoffInput, ReleaseFileClaimInput, SendTellInput,
-    WriteStore, MSG_KIND_REVIEW_QUESTION,
+    HookClient, HookEvent, HookRenderOutput, InboxDirtyLevel, InterfaceProposalInput, Message,
+    PickupHandoffInput, ReleaseFileClaimInput, SendTellInput, SteerDrainResult, WriteStore,
+    INBOX_DIRTY_DIR_NAME, MSG_KIND_REVIEW_QUESTION,
 };
 use serde::Serialize;
 
 use crate::dispatch::CliError;
+
+/// Metadata snapshot of a task's dirty-flag file taken before a DB drain so
+/// concurrent message writes arriving mid-drain are never clobbered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxDirtySnapshot {
+    pub level: InboxDirtyLevel,
+    pub modified: Option<SystemTime>,
+    pub len: u64,
+    #[cfg(unix)]
+    pub ino: u64,
+}
+
+/// Returns `<state_dir>/inbox-dirty/<task_id>` if `task_id` is a safe task ID.
+pub fn inbox_dirty_file_path(state_dir: &Path, task_id: &str) -> Option<PathBuf> {
+    let trimmed = task_id.trim();
+    if !valid_task_id(trimmed) {
+        return None;
+    }
+    Some(state_dir.join(INBOX_DIRTY_DIR_NAME).join(trimmed))
+}
+
+/// Reads a task's inbox dirty-flag snapshot without hitting Postgres.
+pub fn read_inbox_dirty_snapshot(state_dir: &Path, task_id: &str) -> Option<InboxDirtySnapshot> {
+    let path = inbox_dirty_file_path(state_dir, task_id)?;
+    let meta = fs::metadata(&path).ok()?;
+    let raw = fs::read_to_string(&path).ok()?;
+    let level = InboxDirtyLevel::parse(&raw)?;
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    Some(InboxDirtySnapshot {
+        level,
+        modified: meta.modified().ok(),
+        len: meta.len(),
+        #[cfg(unix)]
+        ino,
+    })
+}
+
+/// Atomically arms (or upgrades to `urgent`) `<state_dir>/inbox-dirty/<task_id>`.
+/// Best-effort: filesystem errors never fail a durable store write.
+pub fn mark_inbox_dirty(state_dir: &Path, task_id: &str, urgent: bool) {
+    let Some(path) = inbox_dirty_file_path(state_dir, task_id) else {
+        return;
+    };
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    let existing = read_inbox_dirty_snapshot(state_dir, task_id).map(|s| s.level);
+    let incoming = if urgent {
+        InboxDirtyLevel::Urgent
+    } else {
+        InboxDirtyLevel::Normal
+    };
+    let merged = InboxDirtyLevel::merge(existing, incoming);
+    write_inbox_dirty_atomic(dir, &path, merged);
+}
+
+/// Best-effort helper using `default_state_dir()` for call sites that do not
+/// receive an explicit state directory.
+pub fn mark_inbox_dirty_default(task_id: &str, urgent: bool) {
+    if let Ok(state_dir) = default_state_dir() {
+        mark_inbox_dirty(&state_dir, task_id, urgent);
+    }
+}
+
+/// Removes a task's dirty-flag file unconditionally (used after dispatch brief delivery).
+pub fn clear_inbox_dirty(state_dir: &Path, task_id: &str) {
+    if let Some(path) = inbox_dirty_file_path(state_dir, task_id) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Updates or clears the dirty-flag file after a hook drain, refusing to clobber
+/// a newer dirty flag written concurrently while the drain transaction ran.
+pub fn sync_inbox_dirty_after_drain(
+    state_dir: &Path,
+    task_id: &str,
+    before: Option<&InboxDirtySnapshot>,
+    result: &SteerDrainResult,
+) {
+    let Some(path) = inbox_dirty_file_path(state_dir, task_id) else {
+        return;
+    };
+    if let Some(prev) = before {
+        if let Some(current) = read_inbox_dirty_snapshot(state_dir, task_id) {
+            if &current != prev {
+                // Another writer armed or upgraded the flag mid-drain; leave it intact.
+                return;
+            }
+        }
+    }
+    if !result.remaining_pending {
+        let _ = fs::remove_file(&path);
+        return;
+    }
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let next_level = if result.remaining_has_urgent {
+        InboxDirtyLevel::Urgent
+    } else {
+        InboxDirtyLevel::Normal
+    };
+    write_inbox_dirty_atomic(dir, &path, next_level);
+}
+
+fn write_inbox_dirty_atomic(dir: &Path, target: &Path, level: InboxDirtyLevel) {
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = dir.join(format!(".dirty.{pid}.{nanos}.tmp"));
+    if fs::write(&tmp, format!("{}\n", level.as_str())).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    if fs::rename(&tmp, target).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+/// Executes the fast-path, fail-open `quartermaster msg hook` entrypoint.
+///
+/// Never connects to Postgres when `$QUARTERMASTER_TASK` is unset/invalid, when
+/// no dirty flag exists, or when `PreToolUse` sees only a `normal` dirty flag.
+pub async fn execute_msg_hook(
+    client: HookClient,
+    event: HookEvent,
+    task_id: Option<&str>,
+    actor: Option<&str>,
+    state_dir: &Path,
+) -> HookRenderOutput {
+    let Some(task_id) = task_id.map(str::trim).filter(|s| valid_task_id(s)) else {
+        return render_hook_noop(client, event);
+    };
+
+    // Unsupported (client, event) combinations short-circuit before touching DB.
+    if matches!(
+        (client, event),
+        (HookClient::Agy, HookEvent::PostToolUse)
+            | (
+                HookClient::Claude | HookClient::Codex,
+                HookEvent::PreInvocation
+            )
+    ) {
+        return render_hook_noop(client, event);
+    }
+
+    let Some(snapshot) = read_inbox_dirty_snapshot(state_dir, task_id) else {
+        return render_hook_noop(client, event);
+    };
+    if event.is_urgent_only() && snapshot.level != InboxDirtyLevel::Urgent {
+        return render_hook_noop(client, event);
+    }
+
+    let Ok(writer) = WriteStore::connect_env().await else {
+        return render_hook_noop(client, event);
+    };
+
+    match writer
+        .drain_hook_messages(
+            task_id,
+            actor,
+            event.is_urgent_only(),
+            client.as_str(),
+            event.as_str(),
+            None,
+        )
+        .await
+    {
+        Ok(res) => {
+            sync_inbox_dirty_after_drain(state_dir, task_id, Some(&snapshot), &res);
+            render_hook_output(client, event, &res)
+        }
+        Err(_) => render_hook_noop(client, event),
+    }
+}
 
 /// Structured CLI output pairing a persisted sibling message with the result of
 /// the optional one-line Herdr doorbell.
@@ -143,6 +346,21 @@ async fn ring_agent_with_pointer(
         };
     }
 
+    if running.status.trim().eq_ignore_ascii_case("working")
+        && is_hook_steerable_agent_kind(&running.agent_kind)
+    {
+        return DoorbellOutcome {
+            attempted: true,
+            rung: false,
+            target: Some(running.name),
+            pointer: Some(pointer),
+            skipped_reason: Some(format!(
+                "target pane is working ({}); queued for hook steering",
+                running.agent_kind
+            )),
+        };
+    }
+
     match herdr.prompt_agent_once(&running.name, &pointer).await {
         Ok(()) => DoorbellOutcome {
             attempted: true,
@@ -168,6 +386,7 @@ pub async fn execute_send_tell(
     doorbell: bool,
 ) -> Result<MessageOutput, CliError> {
     let msg = writer.send_tell(input).await?;
+    mark_inbox_dirty_default(&msg.to_task_id, msg.urgent);
     let from = sender_label(&msg);
     let db = ring_doorbell_for_task(
         writer,
@@ -193,6 +412,7 @@ pub async fn execute_ask_question(
     doorbell: bool,
 ) -> Result<MessageOutput, CliError> {
     let msg = writer.ask_question(input).await?;
+    mark_inbox_dirty_default(&msg.to_task_id, msg.urgent);
     let from = sender_label(&msg);
     let db = ring_doorbell_for_task(
         writer,
@@ -218,6 +438,7 @@ pub async fn execute_propose_interface(
     doorbell: bool,
 ) -> Result<MessageOutput, CliError> {
     let msg = writer.propose_interface(input).await?;
+    mark_inbox_dirty_default(&msg.to_task_id, msg.urgent);
     let from = sender_label(&msg);
     let db = ring_doorbell_for_task(
         writer,
@@ -252,9 +473,11 @@ pub async fn execute_answer_message(
     };
 
     let db = if msg.kind == MSG_KIND_REVIEW_QUESTION {
+        mark_inbox_dirty_default(&msg.to_task_id, input.urgent);
         ring_doorbell_for_reviewer(writer, herdr, &msg.to_task_id, &answerer, &msg.id, doorbell)
             .await
     } else if let Some(ref asker_task) = msg.from_task_id {
+        mark_inbox_dirty_default(asker_task, input.urgent);
         ring_doorbell_for_task(
             writer, herdr, asker_task, &answerer, &msg.id, &msg.kind, true, doorbell,
         )
@@ -282,6 +505,16 @@ pub async fn execute_broadcast(
     doorbell: bool,
 ) -> Result<MessageOutput, CliError> {
     let msg = writer.send_broadcast(input).await?;
+    match writer.active_descendant_task_ids(&msg.to_task_id).await {
+        Ok(targets) if !targets.is_empty() => {
+            for target in targets {
+                mark_inbox_dirty_default(&target, msg.urgent);
+            }
+        }
+        _ => {
+            mark_inbox_dirty_default(&msg.to_task_id, msg.urgent);
+        }
+    }
     let from = sender_label(&msg);
     let db = ring_doorbell_for_task(
         writer,
@@ -321,6 +554,7 @@ pub async fn execute_handoff(
     doorbell: bool,
 ) -> Result<MessageOutput, CliError> {
     let msg = writer.create_handoff(input).await?;
+    mark_inbox_dirty_default(&msg.to_task_id, msg.urgent);
     let from = sender_label(&msg);
     let db = ring_doorbell_for_task(
         writer,

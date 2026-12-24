@@ -652,6 +652,17 @@ async fn launch_claimed_task(
         .await
         .map_err(|e| LaunchError::RecordDispatchFailed(e.into()))?;
 
+    // Messages already included in the opening prime brief should not echo back
+    // on the worker's very first tool call; clear any stale dirty flag too.
+    if ctx.mode == DispatchMode::Work {
+        let _ = writer
+            .mark_brief_messages_hook_delivered(ctx.task_id, Some(ctx.actor), None)
+            .await;
+        if let Ok(state_dir) = qm_store::default_state_dir() {
+            crate::messages::clear_inbox_dirty(&state_dir, ctx.task_id);
+        }
+    }
+
     Ok(DispatchOutput {
         task_id: record.task_id,
         already_running: false,

@@ -44,6 +44,22 @@ pub const EVENT_MESSAGE_ACKNOWLEDGED: &str = "message.acknowledged";
 pub const EVENT_MESSAGE_WITHDRAWN: &str = "message.withdrawn";
 pub const EVENT_MESSAGE_PICKED_UP: &str = "message.picked_up";
 pub const EVENT_MESSAGE_EXPIRED: &str = "message.expired";
+pub const EVENT_MESSAGE_HOOK_DELIVERED: &str = "message.hook_delivered";
+
+/// Metadata keys stored in `qm.messages.metadata` for hook-driven mid-turn steering.
+pub const MSG_META_URGENT: &str = "urgent";
+pub const MSG_META_ANSWER_URGENT: &str = "answer_urgent";
+pub const MSG_META_HOOK_DELIVERED_BY_TASK: &str = "hook_delivered_by_task";
+pub const MSG_META_ANSWER_HOOK_DELIVERED_BY_TASK: &str = "answer_hook_delivered_by_task";
+
+/// Relative directory under `$QM_STATE_DIR` holding per-task inbox dirty-flag files.
+pub const INBOX_DIRTY_DIR_NAME: &str = "inbox-dirty";
+pub const INBOX_DIRTY_NORMAL: &str = "normal";
+pub const INBOX_DIRTY_URGENT: &str = "urgent";
+
+/// Character bounds for mid-turn hook steering payloads.
+pub const STEER_MAX_ITEM_BODY_CHARS: usize = 2_000;
+pub const STEER_MAX_TOTAL_CHARS: usize = 6_000;
 
 /// Prefix for durable plan-broadcast notes written on the plan task.
 pub const BROADCAST_NOTE_PREFIX: &str = "BROADCAST";
@@ -302,6 +318,8 @@ pub struct Message {
     pub lease_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub round_key: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub urgent: bool,
     #[serde(default)]
     pub metadata: Value,
     pub created_at: String,
@@ -314,6 +332,7 @@ pub struct SendTellInput {
     pub from_task_id: Option<String>,
     pub from_actor: String,
     pub body: String,
+    pub urgent: bool,
     pub now: Option<SystemTime>,
 }
 
@@ -325,6 +344,7 @@ pub struct AskQuestionInput {
     pub question: String,
     pub default_action: String,
     pub within_seconds: Option<i64>,
+    pub urgent: bool,
     pub now: Option<SystemTime>,
 }
 
@@ -337,6 +357,7 @@ pub struct InterfaceProposalInput {
     pub location: String,
     pub default_action: String,
     pub within_seconds: Option<i64>,
+    pub urgent: bool,
     pub now: Option<SystemTime>,
 }
 
@@ -345,6 +366,7 @@ pub struct AnswerMessageInput {
     pub message_id: String,
     pub actor: String,
     pub answer: String,
+    pub urgent: bool,
     pub now: Option<SystemTime>,
 }
 
@@ -355,6 +377,7 @@ pub struct BroadcastInput {
     pub from_actor: String,
     pub body: String,
     pub ttl_seconds: Option<i64>,
+    pub urgent: bool,
     pub now: Option<SystemTime>,
 }
 
@@ -396,6 +419,7 @@ pub struct HandoffInput {
     pub head_sha: Option<String>,
     pub worktree_path: Option<String>,
     pub within_seconds: Option<i64>,
+    pub urgent: bool,
     pub now: Option<SystemTime>,
 }
 
@@ -494,6 +518,347 @@ pub struct DoorbellOutcome {
     pub skipped_reason: Option<String>,
 }
 
+/// Harness client identifier for `quartermaster msg hook`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HookClient {
+    Claude,
+    Codex,
+    Agy,
+}
+
+impl HookClient {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Agy => "agy",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "claude" | "claude-code" => Ok(Self::Claude),
+            "codex" => Ok(Self::Codex),
+            "agy" | "antigravity" => Ok(Self::Agy),
+            other => Err(DomainError::InvalidInput(format!(
+                "unsupported hook client {other:?}; expected claude, codex, or agy"
+            ))),
+        }
+    }
+}
+
+/// Harness lifecycle hook event for `quartermaster msg hook`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HookEvent {
+    PreToolUse,
+    PostToolUse,
+    PreInvocation,
+}
+
+impl HookEvent {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::PreToolUse => "pre-tool-use",
+            Self::PostToolUse => "post-tool-use",
+            Self::PreInvocation => "pre-invocation",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pre-tool-use" | "pretooluse" => Ok(Self::PreToolUse),
+            "post-tool-use" | "posttooluse" => Ok(Self::PostToolUse),
+            "pre-invocation" | "preinvocation" => Ok(Self::PreInvocation),
+            other => Err(DomainError::InvalidInput(format!(
+                "unsupported hook event {other:?}; expected pre-tool-use, post-tool-use, or pre-invocation"
+            ))),
+        }
+    }
+
+    /// `PreToolUse` only intercepts urgent messages (to deny the tool call);
+    /// `PostToolUse` and `PreInvocation` drain both normal and urgent messages.
+    pub fn is_urgent_only(&self) -> bool {
+        matches!(self, Self::PreToolUse)
+    }
+}
+
+/// Reports whether a Herdr agent kind supports hook-driven mid-turn steering,
+/// so `working` panes can skip terminal-paste doorbells and rely on hooks.
+pub fn is_hook_steerable_agent_kind(agent: &str) -> bool {
+    matches!(
+        agent.trim().to_ascii_lowercase().as_str(),
+        "claude" | "codex" | "agy"
+    )
+}
+
+/// Urgency level encoded inside `<state_dir>/inbox-dirty/<task_id>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InboxDirtyLevel {
+    Normal,
+    Urgent,
+}
+
+impl InboxDirtyLevel {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Normal => INBOX_DIRTY_NORMAL,
+            Self::Urgent => INBOX_DIRTY_URGENT,
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            INBOX_DIRTY_URGENT => Some(Self::Urgent),
+            INBOX_DIRTY_NORMAL | "" => Some(Self::Normal),
+            _ => Some(Self::Normal),
+        }
+    }
+
+    /// Upgrades an existing dirty level with an incoming message's urgency.
+    pub fn merge(existing: Option<Self>, incoming: Self) -> Self {
+        match (existing, incoming) {
+            (Some(Self::Urgent), _) | (_, Self::Urgent) => Self::Urgent,
+            _ => Self::Normal,
+        }
+    }
+}
+
+/// Single message or question-answer item drained by a mid-turn hook.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SteerItem {
+    pub message_id: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_answer: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub urgent: bool,
+    pub from_label: String,
+    pub to_task_id: String,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub default_action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deadline_at: Option<String>,
+    pub created_at: String,
+}
+
+/// Result of atomically draining undelivered hook messages for a task.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SteerDrainResult {
+    pub task_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<SteerItem>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_urgent: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub remaining_pending: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub remaining_has_urgent: bool,
+}
+
+/// Wire output emitted to stdout by `quartermaster msg hook`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookRenderOutput {
+    pub stdout: Option<String>,
+    pub denied: bool,
+    pub injected: bool,
+}
+
+/// Returns the fail-open no-op stdout payload for `(client, event)`.
+pub fn render_hook_noop(client: HookClient, event: HookEvent) -> HookRenderOutput {
+    let stdout = match (client, event) {
+        (HookClient::Agy, HookEvent::PreToolUse) => Some("{\"decision\":\"allow\"}".to_string()),
+        (HookClient::Agy, HookEvent::PreInvocation | HookEvent::PostToolUse) => {
+            Some("{}".to_string())
+        }
+        (HookClient::Claude | HookClient::Codex, _) => None,
+    };
+    HookRenderOutput {
+        stdout,
+        denied: false,
+        injected: false,
+    }
+}
+
+/// Formats drained mid-turn messages into a concise, bounded steering block.
+pub fn render_steer_context(items: &[SteerItem]) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let any_urgent = items.iter().any(|i| i.urgent);
+    let mut out = String::new();
+    if any_urgent {
+        out.push_str("[QUARTERMASTER URGENT STEER — STOP AND READ BEFORE CONTINUING]\n");
+    } else {
+        out.push_str("[QUARTERMASTER MID-TURN MESSAGE]\n");
+    }
+
+    for item in items {
+        let label = if item.is_answer {
+            match item.kind.as_str() {
+                MSG_KIND_REVIEW_QUESTION => "review answer",
+                MSG_KIND_INTERFACE_PROPOSAL => "interface response",
+                _ => "answer",
+            }
+        } else {
+            match item.kind.as_str() {
+                MSG_KIND_QUESTION => "question",
+                MSG_KIND_REVIEW_QUESTION => "review question",
+                MSG_KIND_BROADCAST => "broadcast",
+                MSG_KIND_HANDOFF => "handoff",
+                MSG_KIND_INTERFACE_PROPOSAL => "interface proposal",
+                _ => "message",
+            }
+        };
+        let urgency_tag = if item.urgent { "[URGENT] " } else { "" };
+        let body_chars = item.body.chars().count();
+        let (body, truncated) = if body_chars > STEER_MAX_ITEM_BODY_CHARS {
+            (
+                item.body
+                    .chars()
+                    .take(STEER_MAX_ITEM_BODY_CHARS)
+                    .collect::<String>(),
+                true,
+            )
+        } else {
+            (item.body.clone(), false)
+        };
+
+        let mut entry = format!(
+            "- {urgency_tag}{label} {} from {}:\n  {}\n",
+            item.message_id, item.from_label, body
+        );
+        if truncated {
+            entry.push_str(&format!(
+                "  (truncated; run `quartermaster msg show {}` for full text)\n",
+                item.message_id
+            ));
+        }
+        if !item.is_answer
+            && matches!(
+                item.kind.as_str(),
+                MSG_KIND_QUESTION | MSG_KIND_REVIEW_QUESTION | MSG_KIND_INTERFACE_PROPOSAL
+            )
+        {
+            if let Some(ref deadline) = item.deadline_at {
+                entry.push_str(&format!(
+                    "  Default if unanswered by {deadline}: {}\n",
+                    item.default_action
+                ));
+            }
+            entry.push_str(&format!(
+                "  Reply with: quartermaster msg answer {} \"<your answer>\"\n",
+                item.message_id
+            ));
+        } else if !item.is_answer && item.kind == MSG_KIND_TELL {
+            entry.push_str(&format!(
+                "  Acknowledge with: quartermaster msg ack {}\n",
+                item.message_id
+            ));
+        }
+
+        if out.chars().count() + entry.chars().count() > STEER_MAX_TOTAL_CHARS {
+            out.push_str(
+                "- (additional pending messages omitted; run `quartermaster msg list` or `quartermaster prime`)\n",
+            );
+            break;
+        }
+        out.push_str(&entry);
+    }
+
+    out.trim_end().to_string()
+}
+
+/// Renders the exact harness-specific JSON stdout payload for `(client, event)`.
+pub fn render_hook_output(
+    client: HookClient,
+    event: HookEvent,
+    result: &SteerDrainResult,
+) -> HookRenderOutput {
+    if result.items.is_empty() {
+        return render_hook_noop(client, event);
+    }
+
+    match (client, event) {
+        (HookClient::Agy, HookEvent::PreToolUse) => {
+            let urgent: Vec<SteerItem> =
+                result.items.iter().filter(|i| i.urgent).cloned().collect();
+            if urgent.is_empty() {
+                return render_hook_noop(client, event);
+            }
+            let text = render_steer_context(&urgent);
+            let payload = serde_json::json!({
+                "decision": "deny",
+                "reason": text,
+            });
+            HookRenderOutput {
+                stdout: Some(payload.to_string()),
+                denied: true,
+                injected: true,
+            }
+        }
+        (HookClient::Claude | HookClient::Codex, HookEvent::PreToolUse) => {
+            let urgent: Vec<SteerItem> =
+                result.items.iter().filter(|i| i.urgent).cloned().collect();
+            if urgent.is_empty() {
+                return render_hook_noop(client, event);
+            }
+            let text = render_steer_context(&urgent);
+            let payload = serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": text,
+                }
+            });
+            HookRenderOutput {
+                stdout: Some(payload.to_string()),
+                denied: true,
+                injected: true,
+            }
+        }
+        (HookClient::Claude | HookClient::Codex, HookEvent::PostToolUse) => {
+            let text = render_steer_context(&result.items);
+            let payload = serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PostToolUse",
+                    "additionalContext": text,
+                }
+            });
+            HookRenderOutput {
+                stdout: Some(payload.to_string()),
+                denied: false,
+                injected: true,
+            }
+        }
+        (HookClient::Agy, HookEvent::PreInvocation) => {
+            let text = render_steer_context(&result.items);
+            let payload = serde_json::json!({
+                "injectSteps": [
+                    {
+                        "systemMessage": {
+                            "systemMessage": text,
+                        }
+                    }
+                ]
+            });
+            HookRenderOutput {
+                stdout: Some(payload.to_string()),
+                denied: false,
+                injected: true,
+            }
+        }
+        // Unsupported (client, event) combinations fail open cleanly.
+        (HookClient::Agy, HookEvent::PostToolUse)
+        | (HookClient::Claude | HookClient::Codex, HookEvent::PreInvocation) => {
+            render_hook_noop(client, event)
+        }
+    }
+}
+
 fn is_false(v: &bool) -> bool {
     !*v
 }
@@ -568,5 +933,141 @@ mod tests {
             project_effective_state(MSG_KIND_TELL, MSG_STATE_OPEN, None, false, t1),
             (MSG_STATE_OPEN.to_string(), false)
         );
+    }
+
+    fn sample_steer_item(urgent: bool) -> SteerItem {
+        SteerItem {
+            message_id: "msg-0123456789ab".to_string(),
+            kind: MSG_KIND_TELL.to_string(),
+            is_answer: false,
+            urgent,
+            from_label: "tj".to_string(),
+            to_task_id: "t-abc123".to_string(),
+            body: "Stop and switch to staging first".to_string(),
+            default_action: String::new(),
+            deadline_at: None,
+            created_at: "2026-12-23T23:30:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn hook_noop_outputs_match_harness_contracts() {
+        let agy_pre = render_hook_noop(HookClient::Agy, HookEvent::PreToolUse);
+        let parsed: Value = serde_json::from_str(agy_pre.stdout.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed["decision"], "allow");
+        assert!(!agy_pre.denied && !agy_pre.injected);
+
+        let agy_inv = render_hook_noop(HookClient::Agy, HookEvent::PreInvocation);
+        let parsed: Value = serde_json::from_str(agy_inv.stdout.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed, serde_json::json!({}));
+
+        assert!(render_hook_noop(HookClient::Claude, HookEvent::PreToolUse)
+            .stdout
+            .is_none());
+        assert!(render_hook_noop(HookClient::Codex, HookEvent::PostToolUse)
+            .stdout
+            .is_none());
+    }
+
+    #[test]
+    fn hook_render_pre_tool_use_denies_only_for_urgent_items() {
+        let normal_only = SteerDrainResult {
+            task_id: "t-abc123".to_string(),
+            items: vec![sample_steer_item(false)],
+            has_urgent: false,
+            remaining_pending: false,
+            remaining_has_urgent: false,
+        };
+        let agy_normal = render_hook_output(HookClient::Agy, HookEvent::PreToolUse, &normal_only);
+        assert!(!agy_normal.denied);
+        assert_eq!(
+            serde_json::from_str::<Value>(agy_normal.stdout.as_deref().unwrap()).unwrap()
+                ["decision"],
+            "allow"
+        );
+        assert!(
+            render_hook_output(HookClient::Claude, HookEvent::PreToolUse, &normal_only)
+                .stdout
+                .is_none()
+        );
+
+        let urgent = SteerDrainResult {
+            task_id: "t-abc123".to_string(),
+            items: vec![sample_steer_item(true)],
+            has_urgent: true,
+            remaining_pending: false,
+            remaining_has_urgent: false,
+        };
+        for client in [HookClient::Claude, HookClient::Codex] {
+            let out = render_hook_output(client, HookEvent::PreToolUse, &urgent);
+            assert!(out.denied && out.injected);
+            let parsed: Value = serde_json::from_str(out.stdout.as_deref().unwrap()).unwrap();
+            assert_eq!(parsed["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+            assert_eq!(parsed["hookSpecificOutput"]["permissionDecision"], "deny");
+            let reason = parsed["hookSpecificOutput"]["permissionDecisionReason"]
+                .as_str()
+                .unwrap();
+            assert!(reason.contains("QUARTERMASTER URGENT STEER"));
+            assert!(reason.contains("Stop and switch to staging first"));
+        }
+
+        let agy_out = render_hook_output(HookClient::Agy, HookEvent::PreToolUse, &urgent);
+        assert!(agy_out.denied && agy_out.injected);
+        let agy_val: Value = serde_json::from_str(agy_out.stdout.as_deref().unwrap()).unwrap();
+        assert_eq!(agy_val["decision"], "deny");
+        assert!(agy_val["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Stop and switch to staging first"));
+    }
+
+    #[test]
+    fn hook_render_post_tool_use_and_pre_invocation_inject_context() {
+        let res = SteerDrainResult {
+            task_id: "t-abc123".to_string(),
+            items: vec![sample_steer_item(false)],
+            has_urgent: false,
+            remaining_pending: false,
+            remaining_has_urgent: false,
+        };
+        for client in [HookClient::Claude, HookClient::Codex] {
+            let out = render_hook_output(client, HookEvent::PostToolUse, &res);
+            assert!(!out.denied && out.injected);
+            let parsed: Value = serde_json::from_str(out.stdout.as_deref().unwrap()).unwrap();
+            assert_eq!(parsed["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+            let ctx = parsed["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap();
+            assert!(ctx.contains("QUARTERMASTER MID-TURN MESSAGE"));
+            assert!(ctx.contains("msg-0123456789ab"));
+        }
+
+        let agy_out = render_hook_output(HookClient::Agy, HookEvent::PreInvocation, &res);
+        assert!(!agy_out.denied && agy_out.injected);
+        let parsed: Value = serde_json::from_str(agy_out.stdout.as_deref().unwrap()).unwrap();
+        let sys_msg = parsed["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(sys_msg.contains("Stop and switch to staging first"));
+    }
+
+    #[test]
+    fn dirty_level_merge_and_hook_steerable_agent_kinds() {
+        assert_eq!(
+            InboxDirtyLevel::merge(None, InboxDirtyLevel::Normal),
+            InboxDirtyLevel::Normal
+        );
+        assert_eq!(
+            InboxDirtyLevel::merge(Some(InboxDirtyLevel::Normal), InboxDirtyLevel::Urgent),
+            InboxDirtyLevel::Urgent
+        );
+        assert_eq!(
+            InboxDirtyLevel::merge(Some(InboxDirtyLevel::Urgent), InboxDirtyLevel::Normal),
+            InboxDirtyLevel::Urgent
+        );
+        assert!(is_hook_steerable_agent_kind("claude"));
+        assert!(is_hook_steerable_agent_kind("codex"));
+        assert!(is_hook_steerable_agent_kind("agy"));
+        assert!(!is_hook_steerable_agent_kind("pi"));
     }
 }

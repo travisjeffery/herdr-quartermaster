@@ -129,14 +129,29 @@ Closing a task requires a recorded row in `qm.close_verdicts`:
 ### Sibling messaging
 
 `quartermaster msg` provides store-and-forward messaging persisted in
-`qm.messages` and delivered by `quartermaster prime`. An optional one-line
-Herdr doorbell points a live pane at `quartermaster msg show <id>` without
-putting the payload in the prompt. It supports direct tells (`send`/`ack`),
-questions and interface proposals with mandatory defaults and lazy deadlines
-(`ask`/`propose`/`answer`/`settle`), plan-tree broadcasts
-(`broadcast`/`withdraw`), fenced file claims backed by `qm.leases`
-(`claim`/`release-claim`), and partial-work handoffs with mandatory
-`--proven`/`--unproven`/`--stopped` caveats (`handoff`/`pickup`).
+`qm.messages` and delivered both at startup via `quartermaster prime` and
+mid-turn via harness hooks (`quartermaster msg hook`):
+
+- **Mid-turn hook steering (`msg hook` / `msg drain`):** every outbound message
+  write arms a per-task dirty flag under `$QM_STATE_DIR/inbox-dirty/<task>`.
+  Harness hooks run `quartermaster msg hook --client <claude|codex|agy> --event
+  <pre-tool-use|post-tool-use|pre-invocation>` and short-circuit in sub-millisecond
+  time with zero Postgres traffic when no dirty flag is present (and fail open on
+  any transient store error). `PostToolUse` (Claude Code, Codex) and
+  `PreInvocation` (`agy`) drain pending messages into model context at the next
+  tool/model boundary; messages marked `--urgent` are also intercepted by
+  `PreToolUse` to deny the next tool call with the redirect text once (never
+  deadlocking subsequent tool calls).
+- **Idle-pane doorbell:** when a target pane is `idle`, `quartermaster msg`
+  sends a one-line `herdr agent prompt` pointer without putting the payload in
+  terminal paste. When a hook-steerable pane (`claude`, `codex`, `agy`) is
+  `working`, terminal paste is skipped so hook steering delivers cleanly without
+  colliding with half-typed input.
+- Supports direct tells (`send`/`ack`), questions and interface proposals with
+  mandatory defaults and lazy deadlines (`ask`/`propose`/`answer`/`settle`),
+  plan-tree broadcasts (`broadcast`/`withdraw`), fenced file claims backed by
+  `qm.leases` (`claim`/`release-claim`), and partial-work handoffs with
+  mandatory `--proven`/`--unproven`/`--stopped` caveats (`handoff`/`pickup`).
 
 ### Post-close cleanup
 
@@ -242,7 +257,7 @@ machine-readable output.
 | --- | --- |
 | `quartermaster close <id> [--eval <file\|->] [--attest <file\|->] [--by-operator -r ...] [--weak ...]` | Close via evaluation, attestation, or operator override, or flag weak criteria |
 | `quartermaster review <start\|ask\|verdict\|status>` | Run an independent review loop and route reviewer verdicts |
-| `quartermaster msg <send\|ask\|propose\|answer\|ack\|broadcast\|withdraw\|claim\|release-claim\|handoff\|pickup\|show\|list\|settle>` | Store-and-forward sibling messaging, broadcasts, file claims, and partial handoffs |
+| `quartermaster msg <send\|ask\|propose\|answer\|ack\|broadcast\|withdraw\|claim\|release-claim\|handoff\|pickup\|show\|list\|settle\|drain\|hook>` | Store-and-forward sibling messaging, broadcasts, file claims, partial handoffs, and mid-turn hook steering |
 
 ### Store and schedule runner
 

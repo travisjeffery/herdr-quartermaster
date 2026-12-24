@@ -2675,9 +2675,10 @@ pub fn render_message_output(out_data: &MessageOutput) -> String {
 pub fn render_message_detail(m: &Message) -> String {
     let mut out = String::new();
     let lazy = if m.lazily_settled { " (lazy)" } else { "" };
+    let urgent = if m.urgent { " [URGENT]" } else { "" };
     let _ = writeln!(
         out,
-        "{}  [{}]  state={}{lazy}",
+        "{}  [{}]{urgent}  state={}{lazy}",
         m.id, m.kind, m.effective_state
     );
     let from = match (&m.from_task_id, m.from_actor.trim()) {
@@ -2782,9 +2783,10 @@ pub fn render_messages_list(messages: &[Message]) -> String {
             .from_task_id
             .as_deref()
             .unwrap_or(non_empty_or(&m.from_actor, "-"));
+        let urgent = if m.urgent { "[URGENT] " } else { "" };
         let _ = writeln!(
             out,
-            "{}  {:<18}  {:<12}  {} -> {}  {}",
+            "{}  {:<18}  {:<12}  {} -> {}  {urgent}{}",
             m.id,
             m.kind,
             m.effective_state,
@@ -2794,6 +2796,13 @@ pub fn render_messages_list(messages: &[Message]) -> String {
         );
     }
     out
+}
+
+pub fn render_steer_drain_result(res: &qm_store::SteerDrainResult) -> String {
+    if res.items.is_empty() {
+        return format!("No undelivered mid-turn messages for {}.\n", res.task_id);
+    }
+    format!("{}\n", qm_store::render_steer_context(&res.items))
 }
 
 pub fn render_file_claim_result(res: &FileClaimResult, released: bool) -> String {

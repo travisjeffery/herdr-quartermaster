@@ -6163,3 +6163,557 @@ sample-repo = "{repo}"
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hook_midturn_steering_end_to_end_across_clients_and_smart_doorbell() {
+    // 1. Fast-path zero-DB and fail-open checks (run even without Postgres).
+    let tmp_fast = make_temp_dir("hook-fastpath");
+    let state_fast = tmp_fast.join("state");
+    fs::create_dir_all(&state_fast).unwrap();
+
+    // Unset QUARTERMASTER_TASK -> immediate no-op without touching Postgres.
+    for (client, event, expected_stdout) in [
+        ("claude", "pre-tool-use", ""),
+        ("codex", "post-tool-use", ""),
+        ("agy", "pre-invocation", "{}"),
+        ("agy", "pre-tool-use", r#"{"decision":"allow"}"#),
+    ] {
+        let out = Command::new(bin_path())
+            .args(["msg", "hook", "--client", client, "--event", event])
+            .env("QM_PG_SOCKET", "/nonexistent/qm-pg-socket")
+            .env("QM_STATE_DIR", &state_fast)
+            .env_remove("QUARTERMASTER_TASK")
+            .output()
+            .expect("spawn msg hook");
+        assert!(
+            out.status.success(),
+            "msg hook ({client}/{event}) should exit 0 without task env, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            expected_stdout,
+            "unexpected no-op stdout for {client}/{event}"
+        );
+    }
+
+    // With dirty flag armed (`urgent`) but Postgres unreachable -> fail-open (exit 0 + no-op)
+    // AND keep the dirty flag intact for retry!
+    let dirty_dir = state_fast.join("inbox-dirty");
+    fs::create_dir_all(&dirty_dir).unwrap();
+    let dirty_file = dirty_dir.join("t-failop");
+    fs::write(&dirty_file, "urgent\n").unwrap();
+    let fail_open = Command::new(bin_path())
+        .args(["msg", "hook", "--client", "agy", "--event", "pre-tool-use"])
+        .env("QM_PG_SOCKET", "/nonexistent/qm-pg-socket")
+        .env("QM_STATE_DIR", &state_fast)
+        .env("QUARTERMASTER_TASK", "t-failop")
+        .output()
+        .expect("spawn fail-open msg hook");
+    assert!(fail_open.status.success());
+    let parsed_fo: Value =
+        serde_json::from_slice(&fail_open.stdout).expect("agy fail-open valid json");
+    assert_eq!(parsed_fo["decision"], "allow");
+    assert!(
+        dirty_file.exists(),
+        "dirty flag must stay armed when Postgres fails open"
+    );
+    let _ = fs::remove_dir_all(&tmp_fast);
+
+    // 2. Full Postgres + fake Herdr E2E test.
+    let Some((host, user)) = scratch_socket_or_skip(
+        "hook_midturn_steering_end_to_end_across_clients_and_smart_doorbell",
+    ) else {
+        return;
+    };
+    if !ensure_database(&host, &user, DEFAULT_CLI_TEST_DB)
+        .await
+        .expect("ensure cli test database")
+    {
+        return;
+    }
+
+    let mut pg_cfg = PgConfig::new();
+    pg_cfg.host(&host);
+    pg_cfg.dbname(DEFAULT_CLI_TEST_DB);
+    pg_cfg.user(&user);
+    let (admin, conn) = pg_cfg.connect(NoTls).await.expect("connect cli admin");
+    let _driver = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    admin
+        .execute("SELECT pg_advisory_lock($1)", &[&CLI_TEST_LOCK_KEY])
+        .await
+        .expect("acquire cli test lock");
+    admin
+        .batch_execute("DROP SCHEMA IF EXISTS qm CASCADE")
+        .await
+        .expect("reset qm schema");
+
+    let tmp = make_temp_dir("hook-steer-e2e");
+    let repo_dir = tmp.join("sample-repo");
+    let wt_root = tmp.join("worktrees");
+    let state_dir = tmp.join("state");
+    fs::create_dir_all(&repo_dir).unwrap();
+    fs::create_dir_all(&wt_root).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test User"][..],
+    ] {
+        assert!(Command::new("git")
+            .current_dir(&repo_dir)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    fs::write(repo_dir.join("README.md"), "hook steer e2e\n").unwrap();
+    assert!(Command::new("git")
+        .current_dir(&repo_dir)
+        .args(["add", "README.md"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .current_dir(&repo_dir)
+        .args(["commit", "-m", "init"])
+        .status()
+        .unwrap()
+        .success());
+
+    let sock_path = tmp.join("fake-herdr.sock");
+    let cfg_path = tmp.join("config.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"
+repo = "{repo}"
+worker_agent = "claude"
+base_branch = "main"
+branch_prefix = "tj/"
+herdr_socket = "{sock}"
+
+[repos]
+sample-repo = "{repo}"
+
+[worktrees]
+directory = "{wt}"
+"#,
+            repo = repo_dir.display(),
+            sock = sock_path.display(),
+            wt = wt_root.display(),
+        ),
+    )
+    .unwrap();
+
+    #[derive(Default)]
+    struct FakeSteerHerdr {
+        agents: BTreeMap<String, Value>,
+        prompt_calls: Vec<(String, String)>,
+        next_ws: usize,
+    }
+    let herdr_state = Arc::new(Mutex::new(FakeSteerHerdr::default()));
+    let listener = UnixListener::bind(&sock_path).expect("bind fake herdr");
+    let srv_state = Arc::clone(&herdr_state);
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let st_ref = Arc::clone(&srv_state);
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap_or_else(|_| json!({}));
+                let id = req["id"].as_str().unwrap_or("quartermaster").to_string();
+                let method = req["method"].as_str().unwrap_or("").to_string();
+                let params = req["params"].clone();
+
+                let result = {
+                    let mut g = st_ref.lock().unwrap();
+                    match method.as_str() {
+                        "agent.list" => json!({
+                            "agents": g.agents.values().cloned().collect::<Vec<_>>()
+                        }),
+                        "agent.get" => {
+                            let target = params["target"].as_str().unwrap_or("");
+                            let agent = g.agents.get(target).cloned().unwrap_or_else(|| json!({}));
+                            json!({ "agent": agent })
+                        }
+                        "workspace.list" => json!({ "workspaces": [] }),
+                        "workspace.create" => {
+                            g.next_ws += 1;
+                            let n = g.next_ws;
+                            let ws_id = format!("w{n}");
+                            let tab_id = format!("w{n}:t1");
+                            let pane_id = format!("w{n}:p1");
+                            let cwd = params["cwd"].as_str().unwrap_or("").to_string();
+                            let label = params["label"].as_str().unwrap_or("").to_string();
+                            json!({
+                                "workspace": {
+                                    "workspace_id": ws_id,
+                                    "label": label,
+                                    "focused": false,
+                                    "pane_count": 1,
+                                    "tab_count": 1,
+                                    "active_tab_id": tab_id,
+                                },
+                                "tab": { "tab_id": tab_id, "workspace_id": ws_id, "label": label },
+                                "root_pane": { "pane_id": pane_id, "workspace_id": ws_id, "tab_id": tab_id, "cwd": cwd }
+                            })
+                        }
+                        "agent.start" => {
+                            let name = params["name"].as_str().unwrap_or("").to_string();
+                            let kind = params["kind"].as_str().unwrap_or("").to_string();
+                            let pane_id = params["pane_id"].as_str().unwrap_or("").to_string();
+                            let ws_id = pane_id.split(':').next().unwrap_or("w1").to_string();
+                            let agent_val = json!({
+                                "name": name,
+                                "agent": kind,
+                                "agent_status": "idle",
+                                "pane_id": pane_id,
+                                "tab_id": format!("{ws_id}:t1"),
+                                "workspace_id": ws_id,
+                                "interactive_ready": true
+                            });
+                            g.agents.insert(name, agent_val.clone());
+                            json!({ "agent": agent_val, "argv": [] })
+                        }
+                        "agent.prompt" => {
+                            let target = params["target"].as_str().unwrap_or("").to_string();
+                            let text = params["text"].as_str().unwrap_or("").to_string();
+                            g.prompt_calls.push((target.clone(), text));
+                            let agent_val = g.agents.get(&target).cloned().unwrap_or_else(
+                                || json!({ "name": target, "agent_status": "working" }),
+                            );
+                            json!({ "agent": agent_val })
+                        }
+                        _ => json!({}),
+                    }
+                };
+                let resp = json!({ "id": id, "result": result });
+                let mut bytes = serde_json::to_vec(&resp).unwrap();
+                bytes.push(b'\n');
+                let _ = w.write_all(&bytes).await;
+                let _ = w.flush().await;
+            });
+        }
+    });
+
+    let run_cli = |args: &[&str], worker_env: Option<&str>| {
+        let mut cmd = Command::new(bin_path());
+        cmd.args(args)
+            .env("QM_PG_SOCKET", &host)
+            .env("QM_PG_DB", DEFAULT_CLI_TEST_DB)
+            .env("QM_PG_USER", &user)
+            .env("QM_CONFIG", &cfg_path)
+            .env("QM_WORKTREES_DIR", &wt_root)
+            .env("QM_STATE_DIR", &state_dir)
+            .env("HERDR_SOCKET_PATH", &sock_path)
+            .env_remove("HERDR_SESSION");
+        match worker_env {
+            Some(v) => {
+                cmd.env("QUARTERMASTER_TASK", v);
+            }
+            None => {
+                cmd.env_remove("QUARTERMASTER_TASK");
+            }
+        }
+        cmd.output().expect("spawn quartermaster-rs")
+    };
+
+    let res: Result<(), String> = (|| {
+        if !run_cli(&["init"], None).status.success() {
+            return Err("init failed".to_string());
+        }
+
+        let plan: Value = serde_json::from_slice(
+            &run_cli(
+                &["create", "Steer Plan", "--repo", "sample-repo", "--json"],
+                None,
+            )
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        let plan_id = plan["id"].as_str().ok_or("missing plan id")?.to_string();
+
+        let task: Value = serde_json::from_slice(
+            &run_cli(
+                &[
+                    "create",
+                    "Steer Worker Task",
+                    "--parent",
+                    &plan_id,
+                    "--repo",
+                    "sample-repo",
+                    "--json",
+                ],
+                None,
+            )
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        let task_id = task["id"].as_str().ok_or("missing task id")?.to_string();
+
+        // Pre-dispatch message gets cleared/marked delivered by dispatch so startup never double-delivers.
+        assert!(run_cli(
+            &[
+                "msg",
+                "send",
+                &task_id,
+                "Pre-dispatch hint",
+                "--no-doorbell"
+            ],
+            None
+        )
+        .status
+        .success());
+        assert!(state_dir.join("inbox-dirty").join(&task_id).exists());
+        assert!(
+            run_cli(&["dispatch", &task_id, "--agent", "claude", "--json"], None)
+                .status
+                .success()
+        );
+        if state_dir.join("inbox-dirty").join(&task_id).exists() {
+            return Err("dispatch should clear pre-dispatch dirty flag".to_string());
+        }
+        let post_after_disp = run_cli(
+            &[
+                "msg",
+                "hook",
+                "--client",
+                "claude",
+                "--event",
+                "post-tool-use",
+            ],
+            Some(&task_id),
+        );
+        if !String::from_utf8_lossy(&post_after_disp.stdout)
+            .trim()
+            .is_empty()
+        {
+            return Err("post-tool-use echoed pre-dispatch message".to_string());
+        }
+
+        // Flip worker pane to `working` (claude) -> doorbell skipped in favor of hook steering.
+        {
+            let mut g = herdr_state.lock().unwrap();
+            g.prompt_calls.clear();
+            if let Some(a) = g.agents.get_mut(&task_id) {
+                a["agent_status"] = json!("working");
+            }
+        }
+        let normal_send: Value = serde_json::from_slice(
+            &run_cli(
+                &["msg", "send", &task_id, "Check edge case 42", "--json"],
+                None,
+            )
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        if normal_send["doorbell"]["rung"] != json!(false) {
+            return Err(format!(
+                "working hook-steerable pane should skip terminal doorbell: {normal_send}"
+            ));
+        }
+        if !herdr_state.lock().unwrap().prompt_calls.is_empty() {
+            return Err("working pane should not receive agent.prompt".to_string());
+        }
+
+        // PreToolUse ignores normal message and leaves dirty flag intact.
+        let pre_normal = run_cli(
+            &[
+                "msg",
+                "hook",
+                "--client",
+                "claude",
+                "--event",
+                "pre-tool-use",
+            ],
+            Some(&task_id),
+        );
+        if !String::from_utf8_lossy(&pre_normal.stdout)
+            .trim()
+            .is_empty()
+        {
+            return Err("pre-tool-use should not deny for normal message".to_string());
+        }
+        if !state_dir.join("inbox-dirty").join(&task_id).exists() {
+            return Err("dirty flag should stay armed for PostToolUse".to_string());
+        }
+
+        // PostToolUse injects normal message via hookSpecificOutput.additionalContext and clears flag.
+        let post_normal: Value = serde_json::from_slice(
+            &run_cli(
+                &[
+                    "msg",
+                    "hook",
+                    "--client",
+                    "claude",
+                    "--event",
+                    "post-tool-use",
+                ],
+                Some(&task_id),
+            )
+            .stdout,
+        )
+        .map_err(|e| format!("post-tool-use json parse: {e}"))?;
+        if post_normal["hookSpecificOutput"]["hookEventName"] != "PostToolUse"
+            || !post_normal["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Check edge case 42")
+        {
+            return Err(format!("unexpected PostToolUse output: {post_normal}"));
+        }
+        if state_dir.join("inbox-dirty").join(&task_id).exists() {
+            return Err("dirty flag should be removed after full drain".to_string());
+        }
+
+        // Urgent tell while working -> agy PreToolUse denies with exact reason, then allows on retry.
+        assert!(run_cli(
+            &[
+                "msg",
+                "send",
+                &task_id,
+                "STOP do not apply prod",
+                "--urgent"
+            ],
+            None,
+        )
+        .status
+        .success());
+        let agy_deny: Value = serde_json::from_slice(
+            &run_cli(
+                &["msg", "hook", "--client", "agy", "--event", "pre-tool-use"],
+                Some(&task_id),
+            )
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        if agy_deny["decision"] != "deny"
+            || !agy_deny["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("STOP do not apply prod")
+        {
+            return Err(format!("unexpected agy PreToolUse deny: {agy_deny}"));
+        }
+        let agy_allow: Value = serde_json::from_slice(
+            &run_cli(
+                &["msg", "hook", "--client", "agy", "--event", "pre-tool-use"],
+                Some(&task_id),
+            )
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        if agy_allow["decision"] != "allow" {
+            return Err(format!(
+                "second PreToolUse must allow (no deadlock): {agy_allow}"
+            ));
+        }
+
+        // Urgent tell -> Codex PreToolUse denies with permissionDecision=deny.
+        assert!(run_cli(
+            &["msg", "send", &task_id, "STOP codex redirect", "--urgent"],
+            None,
+        )
+        .status
+        .success());
+        let codex_deny: Value = serde_json::from_slice(
+            &run_cli(
+                &[
+                    "msg",
+                    "hook",
+                    "--client",
+                    "codex",
+                    "--event",
+                    "pre-tool-use",
+                ],
+                Some(&task_id),
+            )
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        if codex_deny["hookSpecificOutput"]["permissionDecision"] != "deny"
+            || !codex_deny["hookSpecificOutput"]["permissionDecisionReason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("STOP codex redirect")
+        {
+            return Err(format!("unexpected codex PreToolUse deny: {codex_deny}"));
+        }
+
+        // Plan broadcast arms active descendant dirty flag -> agy PreInvocation injects systemMessage.
+        assert!(
+            run_cli(&["msg", "broadcast", &plan_id, "Pin API header v2"], None,)
+                .status
+                .success()
+        );
+        let agy_inv: Value = serde_json::from_slice(
+            &run_cli(
+                &[
+                    "msg",
+                    "hook",
+                    "--client",
+                    "agy",
+                    "--event",
+                    "pre-invocation",
+                ],
+                Some(&task_id),
+            )
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        if !agy_inv["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Pin API header v2")
+        {
+            return Err(format!("unexpected agy PreInvocation output: {agy_inv}"));
+        }
+
+        // Flip worker pane back to `idle` -> doorbell IS rung via agent.prompt (without payload).
+        {
+            let mut g = herdr_state.lock().unwrap();
+            g.prompt_calls.clear();
+            if let Some(a) = g.agents.get_mut(&task_id) {
+                a["agent_status"] = json!("idle");
+            }
+        }
+        let idle_send: Value = serde_json::from_slice(
+            &run_cli(
+                &["msg", "send", &task_id, "SECRET_IDLE_BODY_77", "--json"],
+                None,
+            )
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        if idle_send["doorbell"]["rung"] != json!(true) {
+            return Err(format!("idle pane should ring doorbell: {idle_send}"));
+        }
+        let calls = herdr_state.lock().unwrap().prompt_calls.clone();
+        if calls.len() != 1 || calls[0].1.contains("SECRET_IDLE_BODY_77") {
+            return Err(format!("unexpected idle doorbell prompt calls: {calls:?}"));
+        }
+
+        Ok(())
+    })();
+
+    server_task.abort();
+    let _ = fs::remove_dir_all(&tmp);
+    let _ = admin
+        .execute("SELECT pg_advisory_unlock($1)", &[&CLI_TEST_LOCK_KEY])
+        .await;
+
+    if let Err(msg) = res {
+        panic!("hook_midturn_steering_end_to_end_across_clients_and_smart_doorbell failed: {msg}");
+    }
+}
