@@ -438,6 +438,9 @@ enum ReviewCommand {
         /// Focus the fresh reviewer pane in Herdr
         #[arg(long)]
         focus: bool,
+        /// Allow starting review when the worker pane is idle/done (still defers while working or blocked)
+        #[arg(long)]
+        allow_idle_worker: bool,
         /// Maximum number of recent notes included in the reviewer brief
         #[arg(long, default_value_t = DEFAULT_PRIME_NOTES_LIMIT)]
         notes_limit: i64,
@@ -1991,6 +1994,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 reset,
                 no_dispatch,
                 focus,
+                allow_idle_worker,
                 notes_limit,
                 actor,
             } => {
@@ -2015,6 +2019,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         reset,
                         no_dispatch,
                         focus,
+                        allow_idle_worker,
                         notes_limit,
                         requested_by: resolve_actor(actor.as_deref()),
                     },

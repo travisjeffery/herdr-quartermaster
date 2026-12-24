@@ -9,8 +9,8 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use qm_herdr::SocketHerdrBackend;
 use qm_schedule_runner::{
-    execute_schedule_dry_run, execute_schedule_run, GitScheduleWorktrees, RunnerError,
-    ScheduleRunOutput, ScheduleRunRequest,
+    execute_schedule_dry_run, execute_schedule_run, CliReviewStarter, GitScheduleWorktrees,
+    RunnerError, ScheduleRunOutput, ScheduleRunRequest,
 };
 use qm_store::{
     default_config_path, default_schedules_dir, default_state_dir, load_config_from_path,
@@ -129,6 +129,7 @@ async fn run(cli: Cli) -> Result<ExitCode, RunnerError> {
                 actor,
                 ttl_seconds,
                 notes_limit,
+                stuck_worker_grace_secs: None,
             };
 
             let cfg = load_optional_config()?;
@@ -147,6 +148,7 @@ async fn run(cli: Cli) -> Result<ExitCode, RunnerError> {
                 let worktree_root = resolve_worktree_root(&cfg)?;
                 let herdr = SocketHerdrBackend::from_env(cfg.herdr_socket.as_deref());
                 let worktrees = GitScheduleWorktrees;
+                let reviews = CliReviewStarter;
                 execute_schedule_run(
                     &writer,
                     &cfg,
@@ -155,6 +157,7 @@ async fn run(cli: Cli) -> Result<ExitCode, RunnerError> {
                     &worktree_root,
                     &herdr,
                     &worktrees,
+                    &reviews,
                     &req,
                 )
                 .await?
@@ -203,6 +206,15 @@ fn render_run_output(out: &ScheduleRunOutput) -> String {
     s.push('\n');
     if let Some(ref reason) = out.reason {
         let _ = writeln!(s, "  reason:    {reason}");
+    }
+    if let Some(ref handoff) = out.handoff {
+        let _ = writeln!(s, "  handoff:   {handoff}");
+    }
+    if out.stuck_alert {
+        let _ = writeln!(s, "  alert:     stuck_active");
+    }
+    if let Some(ref rev_agent) = out.review_agent_name {
+        let _ = writeln!(s, "  reviewer:  {rev_agent}");
     }
     if let Some(ref ws) = out.workspace_id {
         let _ = writeln!(s, "  workspace: {ws}");

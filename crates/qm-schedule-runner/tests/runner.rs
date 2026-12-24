@@ -11,11 +11,13 @@ use qm_herdr::{
 };
 use qm_schedule_runner::{
     execute_schedule_dry_run, execute_schedule_run, execute_schedule_run_with_policy,
-    ScheduleRunRequest, ScheduleWorktreePreparer,
+    ReviewStartSummary, ReviewStarter, ScheduleRunRequest, ScheduleWorktreePreparer,
 };
 use qm_store::{
-    clean_posix_path, ConnectConfig, QmConfig, Store, WriteStore, DEFAULT_PG_DB, DEFAULT_PG_SOCKET,
-    DEFAULT_PG_USER, EVENT_SCHEDULE_EVALUATED, EVENT_TASK_DISPATCHED, QM_WORKER_TASK_ENV,
+    clean_posix_path, ConnectConfig, CriterionEvaluation, CriterionStatus, EvaluateCloseInput,
+    EvaluationInput, QmConfig, Store, WriteStore, DEFAULT_PG_DB, DEFAULT_PG_SOCKET,
+    DEFAULT_PG_USER, EVENT_SCHEDULE_EVALUATED, EVENT_SCHEDULE_REVIEW_HANDOFF,
+    EVENT_SCHEDULE_STUCK_ACTIVE, EVENT_TASK_DISPATCHED, QM_WORKER_TASK_ENV,
     SCHEDULE_OUTCOME_CREATED, SCHEDULE_OUTCOME_DISABLED, SCHEDULE_OUTCOME_DISPATCHED,
     SCHEDULE_OUTCOME_ERROR, SCHEDULE_OUTCOME_SKIPPED_ACTIVE,
 };
@@ -47,6 +49,7 @@ struct FakeHerdrState {
     open_requests: Vec<OpenPaneRequest>,
     start_requests: Vec<StartAgentRequest>,
     prompts: Vec<(String, String)>,
+    running_agents: BTreeMap<String, RunningAgent>,
     fail_next_start: Option<String>,
     fail_start_pane_busy_remaining: usize,
     fail_start_pane_busy_forever: bool,
@@ -62,10 +65,21 @@ struct FakeHerdr {
 impl HerdrBackend for FakeHerdr {
     fn find_running_agent<'a>(
         &'a self,
-        _agent_name: &'a str,
-        _recorded_pane_id: Option<&'a str>,
+        agent_name: &'a str,
+        recorded_pane_id: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Option<RunningAgent>, HerdrError>> {
-        Box::pin(async { Ok(None) })
+        let found = {
+            let st = self.state.lock().unwrap();
+            st.running_agents.get(agent_name).cloned().or_else(|| {
+                recorded_pane_id.and_then(|pane| {
+                    st.running_agents
+                        .values()
+                        .find(|a| a.pane_id == pane)
+                        .cloned()
+                })
+            })
+        };
+        Box::pin(async move { Ok(found) })
     }
 
     fn open_or_reuse_pane<'a>(
@@ -167,6 +181,40 @@ impl HerdrBackend for FakeHerdr {
     ) -> BoxFuture<'a, Result<String, HerdrError>> {
         let target = format!("agent:{agent_name}");
         Box::pin(async move { Ok(target) })
+    }
+}
+
+#[derive(Default)]
+struct FakeReviewStarterState {
+    calls: Vec<(String, String)>,
+    next_result: Option<Result<ReviewStartSummary, String>>,
+}
+
+#[derive(Default)]
+struct FakeReviewStarter {
+    state: Mutex<FakeReviewStarterState>,
+}
+
+impl ReviewStarter for FakeReviewStarter {
+    fn start_review<'a>(
+        &'a self,
+        task_id: &'a str,
+        requested_by: &'a str,
+    ) -> BoxFuture<'a, Result<ReviewStartSummary, String>> {
+        let res = {
+            let mut st = self.state.lock().unwrap();
+            st.calls
+                .push((task_id.to_string(), requested_by.to_string()));
+            st.next_result.take().unwrap_or_else(|| {
+                Ok(ReviewStartSummary {
+                    outcome: "dispatched".to_string(),
+                    round: Some(1),
+                    agent_name: Some(format!("rev-{task_id}-r1")),
+                    reviewer_actor: Some("reviewer:codex:r1".to_string()),
+                })
+            })
+        };
+        Box::pin(async move { res })
     }
 }
 
@@ -435,6 +483,7 @@ auto_dispatch = true
         root: wt_root.clone(),
         calls: Mutex::new(Vec::new()),
     };
+    let reviews = FakeReviewStarter::default();
 
     // 1. Read-only dry-run mutates zero DB rows and zero Herdr panes.
     let dry = execute_schedule_dry_run(
@@ -464,6 +513,7 @@ auto_dispatch = true
         &wt_root,
         &herdr,
         &worktrees,
+        &reviews,
         &ScheduleRunRequest {
             name: "daily-infra-report".to_string(),
             ..Default::default()
@@ -500,6 +550,8 @@ auto_dispatch = true
         assert!(st.open_requests[0].worktree_path.contains("/roles/"));
         assert_eq!(st.prompts.len(), 1);
         assert!(st.prompts[0].1.contains("Report posted to channel"));
+        assert!(st.prompts[0].1.contains("READY FOR VERIFICATION"));
+        assert!(!st.prompts[0].1.contains("quartermaster-rs review start"));
     }
 
     let runs = store.schedule_runs().await.unwrap();
@@ -517,6 +569,7 @@ auto_dispatch = true
         &wt_root,
         &herdr,
         &worktrees,
+        &reviews,
         &ScheduleRunRequest {
             name: "daily-infra-report".to_string(),
             force: true,
@@ -527,6 +580,9 @@ auto_dispatch = true
     .unwrap();
     assert_eq!(skipped.outcome, SCHEDULE_OUTCOME_SKIPPED_ACTIVE);
     assert_eq!(skipped.active_task.as_ref().unwrap().id, task_id);
+    assert!(skipped.handoff.is_none());
+    assert!(!skipped.stuck_alert);
+    assert!(reviews.state.lock().unwrap().calls.is_empty());
     assert_eq!(store.table_counts().await.unwrap().tasks, 1);
     assert_eq!(herdr.state.lock().unwrap().open_requests.len(), 1);
 
@@ -539,6 +595,7 @@ auto_dispatch = true
         &wt_root,
         &herdr,
         &worktrees,
+        &reviews,
         &ScheduleRunRequest {
             name: "paused-job".to_string(),
             ..Default::default()
@@ -555,6 +612,7 @@ auto_dispatch = true
         &wt_root,
         &herdr,
         &worktrees,
+        &reviews,
         &ScheduleRunRequest {
             name: "paused-job".to_string(),
             force: true,
@@ -577,6 +635,7 @@ auto_dispatch = true
         &wt_root,
         &herdr,
         &worktrees,
+        &reviews,
         &ScheduleRunRequest {
             name: "nightly-lint".to_string(),
             ..Default::default()
@@ -656,6 +715,7 @@ auto_dispatch = true
         root: wt_root.clone(),
         calls: Mutex::new(Vec::new()),
     };
+    let reviews = FakeReviewStarter::default();
 
     // 1. Transient agent_pane_busy (2x start + 1x prompt) succeeds with one claim
     //    and records retry count & error kind in dispatch event, note, output, and schedule_runs.
@@ -677,6 +737,7 @@ auto_dispatch = true
         &wt_root,
         &herdr,
         &worktrees,
+        &reviews,
         &ScheduleRunRequest {
             name: "transient-busy".to_string(),
             ..Default::default()
@@ -741,6 +802,7 @@ auto_dispatch = true
         &wt_root,
         &herdr,
         &worktrees,
+        &reviews,
         &ScheduleRunRequest {
             name: "permanent-busy".to_string(),
             ..Default::default()
@@ -776,6 +838,393 @@ auto_dispatch = true
     let perm_task_id = perm_run.last_task_id.as_ref().unwrap();
     let perm_detail = store.task_detail(perm_task_id, 5).await.unwrap();
     assert!(perm_detail.claim.claimed_by.is_empty());
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn completed_scheduled_task_triggers_review_handoff_or_stuck_alert_without_wedging() {
+    let Some((store, writer, _admin, _driver)) = setup_runner_db(
+        "completed_scheduled_task_triggers_review_handoff_or_stuck_alert_without_wedging",
+    )
+    .await
+    else {
+        return;
+    };
+
+    let tmp = make_temp_dir("handoff");
+    let sched_dir = tmp.join("schedules");
+    let state_dir = tmp.join("state");
+    let wt_root = tmp.join("worktrees");
+    fs::create_dir_all(&sched_dir).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&wt_root).unwrap();
+
+    let sweep_md = sched_dir.join("infra-pr-review.md");
+    fs::write(
+        &sweep_md,
+        "Review coworker PRs.\n\n## Acceptance\n- Sweep state file updated\n",
+    )
+    .unwrap();
+
+    let cfg = QmConfig::parse_str(&format!(
+        r#"
+worker_agent = "claude"
+
+[schedules.infra-pr-review]
+title = "Hourly PR review sweep"
+description_file = "{sweep_md}"
+role = "investigator"
+auto_dispatch = true
+"#,
+        sweep_md = sweep_md.display(),
+    ))
+    .unwrap();
+
+    let herdr = FakeHerdr::default();
+    let worktrees = FakeWorktrees {
+        root: wt_root.clone(),
+        calls: Mutex::new(Vec::new()),
+    };
+    let reviews = FakeReviewStarter::default();
+
+    // 1. First tick dispatches sweep task.
+    let first = execute_schedule_run(
+        &writer,
+        &cfg,
+        &sched_dir,
+        &state_dir,
+        &wt_root,
+        &herdr,
+        &worktrees,
+        &reviews,
+        &ScheduleRunRequest {
+            name: "infra-pr-review".to_string(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.outcome, SCHEDULE_OUTCOME_DISPATCHED);
+    let task_id = first.task_id.clone().unwrap();
+    let agent_name = first.agent_name.clone().unwrap();
+    let pane_id = first.pane_id.clone().unwrap();
+    let ws_id = first.workspace_id.clone().unwrap();
+
+    // 2. While worker pane is actively working, tick skips cleanly without review or alert.
+    herdr.state.lock().unwrap().running_agents.insert(
+        agent_name.clone(),
+        RunningAgent {
+            name: agent_name.clone(),
+            agent_kind: "claude".to_string(),
+            status: "working".to_string(),
+            workspace_id: ws_id.clone(),
+            tab_id: format!("{ws_id}:t1"),
+            pane_id: pane_id.clone(),
+            cwd: first.workdir.clone(),
+        },
+    );
+    let working = execute_schedule_run(
+        &writer,
+        &cfg,
+        &sched_dir,
+        &state_dir,
+        &wt_root,
+        &herdr,
+        &worktrees,
+        &reviews,
+        &ScheduleRunRequest {
+            name: "infra-pr-review".to_string(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(working.outcome, SCHEDULE_OUTCOME_SKIPPED_ACTIVE);
+    assert!(working.handoff.is_none());
+    assert!(!working.stuck_alert);
+    assert!(reviews.state.lock().unwrap().calls.is_empty());
+
+    // 3. Blocked worker raises an explicit stuck-active alert (and deduped task note).
+    herdr
+        .state
+        .lock()
+        .unwrap()
+        .running_agents
+        .get_mut(&agent_name)
+        .unwrap()
+        .status = "blocked".to_string();
+    let blocked = execute_schedule_run(
+        &writer,
+        &cfg,
+        &sched_dir,
+        &state_dir,
+        &wt_root,
+        &herdr,
+        &worktrees,
+        &reviews,
+        &ScheduleRunRequest {
+            name: "infra-pr-review".to_string(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(blocked.outcome, SCHEDULE_OUTCOME_SKIPPED_ACTIVE);
+    assert_eq!(blocked.handoff.as_deref(), Some("stuck_alert"));
+    assert!(blocked.stuck_alert);
+    assert!(blocked
+        .reason
+        .as_deref()
+        .unwrap()
+        .contains("worker_blocked"));
+    // Re-running blocked does not duplicate the STUCK ACTIVE note.
+    let _ = execute_schedule_run(
+        &writer,
+        &cfg,
+        &sched_dir,
+        &state_dir,
+        &wt_root,
+        &herdr,
+        &worktrees,
+        &reviews,
+        &ScheduleRunRequest {
+            name: "infra-pr-review".to_string(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let stuck_notes: Vec<_> = store
+        .list_notes(&task_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.body.starts_with("STUCK ACTIVE: [worker_blocked]"))
+        .collect();
+    assert_eq!(stuck_notes.len(), 1);
+
+    // 4. Worker records READY FOR VERIFICATION and sits idle -> automatic review hand-off!
+    writer
+        .add_note(
+            &task_id,
+            "claude",
+            "READY FOR VERIFICATION: state file updated with 0 new PRs",
+        )
+        .await
+        .unwrap();
+    herdr
+        .state
+        .lock()
+        .unwrap()
+        .running_agents
+        .get_mut(&agent_name)
+        .unwrap()
+        .status = "idle".to_string();
+
+    // First simulate review start failure -> stuck_alert event + deduped note.
+    reviews.state.lock().unwrap().next_result = Some(Err("herdr offline".to_string()));
+    let fail_handoff = execute_schedule_run(
+        &writer,
+        &cfg,
+        &sched_dir,
+        &state_dir,
+        &wt_root,
+        &herdr,
+        &worktrees,
+        &reviews,
+        &ScheduleRunRequest {
+            name: "infra-pr-review".to_string(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(fail_handoff.handoff.as_deref(), Some("stuck_alert"));
+    assert!(fail_handoff.stuck_alert);
+    assert!(fail_handoff
+        .reason
+        .as_deref()
+        .unwrap()
+        .contains("review_handoff_failed"));
+
+    // Now review start succeeds -> review_dispatched hand-off!
+    let handed_off = execute_schedule_run(
+        &writer,
+        &cfg,
+        &sched_dir,
+        &state_dir,
+        &wt_root,
+        &herdr,
+        &worktrees,
+        &reviews,
+        &ScheduleRunRequest {
+            name: "infra-pr-review".to_string(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(handed_off.outcome, SCHEDULE_OUTCOME_SKIPPED_ACTIVE);
+    assert_eq!(handed_off.handoff.as_deref(), Some("review_dispatched"));
+    assert_eq!(handed_off.review_outcome.as_deref(), Some("dispatched"));
+    assert_eq!(
+        handed_off.review_agent_name.as_deref(),
+        Some(format!("rev-{task_id}-r1").as_str())
+    );
+    assert!(!handed_off.stuck_alert);
+
+    let events = store
+        .list_events(0, Some("schedule"), Some("infra-pr-review"), 50)
+        .await
+        .unwrap();
+    assert!(events
+        .iter()
+        .any(|e| e.kind == EVENT_SCHEDULE_REVIEW_HANDOFF));
+    assert!(events.iter().any(|e| e.kind == EVENT_SCHEDULE_STUCK_ACTIVE));
+
+    // 5. Once independent reviewer closes the task, the next tick dispatches cleanly!
+    writer
+        .evaluate_close(&EvaluateCloseInput {
+            task_id: task_id.clone(),
+            actor: "reviewer:codex:r1".to_string(),
+            reason: "verified".to_string(),
+            evaluation: EvaluationInput {
+                criteria: vec![CriterionEvaluation {
+                    criterion: "Sweep state file updated".to_string(),
+                    status: CriterionStatus::Passed,
+                    evidence: "state file verified".to_string(),
+                    source: "notes".to_string(),
+                    blocked_by: String::new(),
+                }],
+                weak: None,
+            },
+            now: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        store.task_detail(&task_id, 5).await.unwrap().status,
+        "closed"
+    );
+
+    let next_tick = execute_schedule_run(
+        &writer,
+        &cfg,
+        &sched_dir,
+        &state_dir,
+        &wt_root,
+        &herdr,
+        &worktrees,
+        &reviews,
+        &ScheduleRunRequest {
+            name: "infra-pr-review".to_string(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(next_tick.outcome, SCHEDULE_OUTCOME_DISPATCHED);
+    let task2_id = next_tick.task_id.clone().unwrap();
+    assert_ne!(task2_id, task_id);
+
+    // 6. Task exited past grace period WITHOUT READY FOR VERIFICATION note also triggers hand-off.
+    let exited_handoff = execute_schedule_run(
+        &writer,
+        &cfg,
+        &sched_dir,
+        &state_dir,
+        &wt_root,
+        &herdr,
+        &worktrees,
+        &reviews,
+        &ScheduleRunRequest {
+            name: "infra-pr-review".to_string(),
+            stuck_worker_grace_secs: Some(0),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(exited_handoff.handoff.as_deref(), Some("review_dispatched"));
+    assert_eq!(exited_handoff.task_id.as_deref(), Some(task2_id.as_str()));
+
+    // 7. Awaiting operator attestation emits stuck alert WITHOUT modifying task notes.
+    writer
+        .evaluate_close(&EvaluateCloseInput {
+            task_id: task2_id.clone(),
+            actor: "reviewer:codex:r1".to_string(),
+            reason: "unverifiable".to_string(),
+            evaluation: EvaluationInput {
+                criteria: vec![CriterionEvaluation {
+                    criterion: "Sweep state file updated".to_string(),
+                    status: CriterionStatus::Blocked,
+                    evidence: String::new(),
+                    source: String::new(),
+                    blocked_by: "cannot verify external state".to_string(),
+                }],
+                weak: None,
+            },
+            now: None,
+        })
+        .await
+        .unwrap();
+    let notes_before = store.list_notes(&task2_id).await.unwrap().len();
+    let calls_before = reviews.state.lock().unwrap().calls.len();
+    let att_alert = execute_schedule_run(
+        &writer,
+        &cfg,
+        &sched_dir,
+        &state_dir,
+        &wt_root,
+        &herdr,
+        &worktrees,
+        &reviews,
+        &ScheduleRunRequest {
+            name: "infra-pr-review".to_string(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(att_alert.handoff.as_deref(), Some("stuck_alert"));
+    assert!(att_alert.stuck_alert);
+    assert!(att_alert
+        .reason
+        .as_deref()
+        .unwrap()
+        .contains("awaiting_operator_attestation"));
+    assert_eq!(
+        store.list_notes(&task2_id).await.unwrap().len(),
+        notes_before
+    );
+    assert_eq!(reviews.state.lock().unwrap().calls.len(), calls_before);
+
+    // 8. needs_me task skips cleanly without spawning reviewer or emitting stuck_alert.
+    writer
+        .set_status(&task2_id, "needs_me", "claude")
+        .await
+        .unwrap();
+    let needs_me = execute_schedule_run(
+        &writer,
+        &cfg,
+        &sched_dir,
+        &state_dir,
+        &wt_root,
+        &herdr,
+        &worktrees,
+        &reviews,
+        &ScheduleRunRequest {
+            name: "infra-pr-review".to_string(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(needs_me.outcome, SCHEDULE_OUTCOME_SKIPPED_ACTIVE);
+    assert!(needs_me.handoff.is_none());
+    assert!(!needs_me.stuck_alert);
+    assert_eq!(reviews.state.lock().unwrap().calls.len(), calls_before);
 
     let _ = fs::remove_dir_all(&tmp);
 }

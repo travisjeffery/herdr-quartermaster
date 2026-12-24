@@ -21,6 +21,8 @@ use crate::write::{append_event_tx, WriteStore};
 
 pub const SCHEDULE_LABEL_PREFIX: &str = "schedule:";
 pub const EVENT_SCHEDULE_EVALUATED: &str = "schedule.evaluated";
+pub const EVENT_SCHEDULE_REVIEW_HANDOFF: &str = "schedule.review_handoff";
+pub const EVENT_SCHEDULE_STUCK_ACTIVE: &str = "schedule.stuck_active";
 
 pub const SCHEDULE_OUTCOME_CREATED: &str = "created";
 pub const SCHEDULE_OUTCOME_DISPATCHED: &str = "dispatched";
@@ -149,6 +151,40 @@ impl WriteStore {
             source,
         })?;
         Ok(run)
+    }
+
+    /// Appends a schedule lifecycle event (such as `schedule.review_handoff` or
+    /// `schedule.stuck_active`) to `qm.events`.
+    pub async fn record_schedule_event(
+        &self,
+        event_kind: &str,
+        schedule_name: &str,
+        actor: &str,
+        payload: &Value,
+        now: Option<SystemTime>,
+    ) -> Result<(), StoreError> {
+        validate_schedule_name(schedule_name)?;
+        let kind = event_kind.trim();
+        if kind.is_empty() {
+            return Err(DomainError::InvalidInput("event kind is required".to_string()).into());
+        }
+        let now = truncate_to_micros(now.unwrap_or_else(SystemTime::now));
+        let actor = actor.trim();
+
+        let mut client = self.get_conn().await?;
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "begin record_schedule_event transaction",
+                source,
+            })?;
+        append_event_tx(&tx, kind, "schedule", schedule_name, actor, payload, now).await?;
+        tx.commit().await.map_err(|source| StoreError::Query {
+            context: "commit record_schedule_event transaction",
+            source,
+        })?;
+        Ok(())
     }
 
     /// Atomically enforces strict active-task deduplication under a per-schedule

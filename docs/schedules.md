@@ -140,6 +140,8 @@ Quartermaster always labels scheduled tasks with `schedule:<name>`. Before creat
 
 - No new task is created and no worker is dispatched.
 - The outcome is recorded as `skipped_active` with the active task ID.
+- When the active task is `in_progress` and its worker pane is idle/done or exited (either immediately upon a `READY FOR VERIFICATION` note, or after the 5-minute grace period), `qm-schedule-runner` automatically hands off to an independent reviewer (`quartermaster-rs review start <id> --allow-idle-worker`) and emits `schedule.review_handoff`.
+- If the active task is stuck (worker pane `blocked`, review loop `escalated`, `awaiting_operator_attestation`, or review hand-off failed), `qm-schedule-runner` emits `schedule.stuck_active`, records `stuck_alert: true` in `qm.schedule_runs.state_json`, logs a warning to stderr, and adds a deduped `STUCK ACTIVE:` note (skipped for `awaiting_operator_attestation` so `context_digest` is preserved).
 - Even `quartermaster schedule run <name> --force` enforces active-task deduplication so recurring jobs never pile up duplicate work.
 
 ### The schedule is the authorization

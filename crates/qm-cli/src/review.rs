@@ -40,6 +40,7 @@ pub struct ReviewStartRequest {
     pub reset: bool,
     pub no_dispatch: bool,
     pub focus: bool,
+    pub allow_idle_worker: bool,
     pub notes_limit: i64,
     pub requested_by: String,
 }
@@ -144,6 +145,16 @@ pub struct ReviewVerdictOutput {
     pub cleanup: Option<TaskCleanupReport>,
 }
 
+/// Reports whether a Herdr worker status means the worker is still actively
+/// running or blocked on a prompt (excludes idle/done/exited statuses so
+/// automated review hand-offs can proceed after a worker finishes its turn).
+pub fn is_working_or_blocked_worker_status(status: &str) -> bool {
+    !matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "stopped" | "failed" | "exited" | "dead" | "idle" | "done" | "completed"
+    )
+}
+
 /// Orchestrates `review start <id>`:
 ///
 /// 1. Observes whether the task's worker is still live in Herdr — if so,
@@ -217,7 +228,13 @@ pub async fn execute_review_start_with_policy(
         .find_running_agent(&worker_agent_name, work_pane)
         .await
     {
-        Ok(Some(running)) if is_live_worker_status(&running.status) => {
+        Ok(Some(running))
+            if if req.allow_idle_worker {
+                is_working_or_blocked_worker_status(&running.status)
+            } else {
+                is_live_worker_status(&running.status)
+            } =>
+        {
             let existing_loop = writer.review_loop(&task.id).await?;
             return Ok(ReviewStartOutput {
                 task_id: task.id,

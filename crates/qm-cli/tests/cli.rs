@@ -2015,11 +2015,53 @@ directory = "{wt}"
             return Err(format!("blocked pane must not be prompted: {blocked_send}"));
         }
 
-        // 5. Worker exits (removed from fake Herdr live agents, while claim stays in DB).
-        //    `review start` now dispatches a FRESH reviewing session (`rev-<id>-r1`).
-        state.lock().unwrap().agents.remove(&task_id);
+        // 5. Blocked pane refuses `--allow-idle-worker`; idle pane defers without flag
+        //    and dispatches a FRESH reviewing session (`rev-<id>-r1`) with `--allow-idle-worker`.
+        let blocked_rev: Value = serde_json::from_slice(
+            &run_cli(
+                &[
+                    "review",
+                    "start",
+                    &task_id,
+                    "--allow-idle-worker",
+                    "--agent",
+                    "codex",
+                    "--json",
+                ],
+                None,
+            )
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        if blocked_rev["outcome"] != "worker_running" {
+            return Err(format!(
+                "review start --allow-idle-worker must defer while blocked: {blocked_rev}"
+            ));
+        }
+        {
+            let mut guard = state.lock().unwrap();
+            if let Some(a) = guard.agents.get_mut(&task_id) {
+                a["agent_status"] = json!("idle");
+            }
+        }
+        let idle_default: Value =
+            serde_json::from_slice(&run_cli(&["review", "start", &task_id, "--json"], None).stdout)
+                .map_err(|e| e.to_string())?;
+        if idle_default["outcome"] != "worker_running" {
+            return Err(format!(
+                "default review start must still defer on idle worker: {idle_default}"
+            ));
+        }
         let rev_start_out = run_cli(
-            &["review", "start", &task_id, "--agent", "codex", "--json"],
+            &[
+                "review",
+                "start",
+                &task_id,
+                "--allow-idle-worker",
+                "--agent",
+                "codex",
+                "--json",
+            ],
             None,
         );
         if !rev_start_out.status.success() {
