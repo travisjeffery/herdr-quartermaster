@@ -23,9 +23,9 @@ use qm_store::{
     DispatchMode, DispatchRetrySummary, DomainError, PaneMetadataInput, PrimeData, QmConfig,
     RecordDispatchInput, RecordScheduleRunInput, ScheduleConfig, ScheduleRun, ScheduleTaskCreation,
     Store, StoreError, UnclaimTaskInput, WriteStore, DEFAULT_PRIME_NOTES_LIMIT,
-    DEFAULT_TASK_PRIORITY, QM_WORKER_TASK_ENV, SCHEDULE_LABEL_PREFIX, SCHEDULE_OUTCOME_CREATED,
-    SCHEDULE_OUTCOME_DISABLED, SCHEDULE_OUTCOME_DISPATCHED, SCHEDULE_OUTCOME_ERROR,
-    SCHEDULE_OUTCOME_SKIPPED_ACTIVE,
+    DEFAULT_TASK_PRIORITY, QM_WORKER_TASK_ENV, READY_FOR_VERIFICATION_PREFIX,
+    SCHEDULE_LABEL_PREFIX, SCHEDULE_OUTCOME_CREATED, SCHEDULE_OUTCOME_DISABLED,
+    SCHEDULE_OUTCOME_DISPATCHED, SCHEDULE_OUTCOME_ERROR, SCHEDULE_OUTCOME_SKIPPED_ACTIVE,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -984,8 +984,92 @@ fn render_schedule_brief(
     let _ = writeln!(out, "Context digest:  {}", data.context_digest);
     let _ = writeln!(
         out,
-        "\nWhen finished, record evidence notes (`quartermaster-rs note {} \"...\"`) and complete via verification (`quartermaster-rs prime {} --verify` / `quartermaster-rs review start {}`).",
-        data.id, data.id, data.id
+        "\nWhen finished, record evidence notes (`quartermaster-rs note {} \"...\"`).\n\
+         - If operator input or a human decision is needed, record the question in a note and run `quartermaster-rs status {} needs_me`.\n\
+         - Otherwise, leave a `{READY_FOR_VERIFICATION_PREFIX}: <evidence summary>` note for independent review / coordinator close. Do NOT call `review start`, `close --eval`, or `close --attest` yourself.\n\
+         - An independent reviewer will be started automatically by `quartermaster-rs schedules reconcile` once this worker pane is idle or exited.",
+        data.id, data.id
     );
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qm_store::{CriteriaSet, EvidencePointers, TaskClaim, WorkerIdentity};
+
+    #[test]
+    fn brief_footer_uses_ready_for_verification_and_forbids_self_review() {
+        let sched = ResolvedSchedule {
+            name: "daily-sweep".to_string(),
+            enabled: true,
+            title: "Daily sweep".to_string(),
+            description: "Sweep stale items.".to_string(),
+            acceptance_criteria: "Sweep done.".to_string(),
+            description_file: None,
+            repo: None,
+            role: Some("investigator".to_string()),
+            priority: 3,
+            labels: vec!["schedule:daily-sweep".to_string()],
+            auto_dispatch: true,
+            uses_worktree: false,
+            agent_kind: "claude".to_string(),
+            model: None,
+        };
+        let prime = PrimeData {
+            id: "t-abc123".to_string(),
+            title: "Daily sweep".to_string(),
+            status: "in_progress".to_string(),
+            priority: 3,
+            issue_type: "task".to_string(),
+            task_kind: "task".to_string(),
+            repo: None,
+            description: "Sweep stale items.".to_string(),
+            design: String::new(),
+            labels: vec!["schedule:daily-sweep".to_string()],
+            hold: None,
+            hold_active: false,
+            claim: TaskClaim {
+                claimed_by: "claude".to_string(),
+                fencing: 1,
+                claimed_at: None,
+                expires_at: None,
+            },
+            claim_expired: false,
+            parent: None,
+            children: Vec::new(),
+            total_children: 0,
+            children_truncated: false,
+            dependencies: Vec::new(),
+            criteria: CriteriaSet {
+                criteria: vec!["Sweep done.".to_string()],
+                derived: false,
+            },
+            criteria_digest: "a".repeat(64),
+            evidence_pointers: EvidencePointers::default(),
+            context_digest: "b".repeat(64),
+            notes: Vec::new(),
+            total_notes: 0,
+            notes_limit: 20,
+            notes_truncated: false,
+            notes_omitted: 0,
+            latest_dispatch: None,
+            close_verdict: None,
+            latest_evaluation: None,
+            pending_attestation: None,
+            review_loop: None,
+            siblings: Default::default(),
+            worker: WorkerIdentity::from_env_value(Some("t-abc123"), Some("t-abc123")),
+            created_at: "2026-12-24T22:00:00Z".to_string(),
+            updated_at: "2026-12-24T22:00:00Z".to_string(),
+        };
+
+        let brief = render_schedule_brief(&sched, &prime, "/tmp/work", "", None, None, 1);
+        assert!(brief.contains("READY FOR VERIFICATION:"));
+        assert!(brief.contains("Do NOT call `review start`, `close --eval`, or `close --attest`"));
+        assert!(!brief.contains("the next schedule evaluation"));
+        assert!(!brief.contains("quartermaster-rs prime t-abc123 --verify"));
+        assert!(!brief.contains("quartermaster-rs review start t-abc123"));
+        assert!(brief.contains("quartermaster-rs schedules reconcile"));
+    }
 }

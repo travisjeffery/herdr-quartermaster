@@ -1,0 +1,11 @@
+[Unit]
+Description=quartermaster: reconcile active scheduled tasks every 5 minutes
+
+[Timer]
+OnCalendar=*:0/5
+# A reconcile pass missed while the machine slept or was off runs at the next boot.
+Persistent=true
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

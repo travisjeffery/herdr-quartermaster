@@ -15,6 +15,7 @@ use serde::Serialize;
 use crate::dispatch::{DispatchOutput, FocusOutput};
 use crate::messages::MessageOutput;
 use crate::review::{ReviewAskOutput, ReviewStartOutcome, ReviewStartOutput, ReviewVerdictOutput};
+use crate::schedules::{ScheduleReconcileAction, ScheduleReconcileReport};
 
 const MAX_PRIME_NOTE_CHARS: usize = 2000;
 
@@ -526,6 +527,42 @@ pub fn render_catchup(data: &CatchupData) -> String {
         }
     }
 
+    if !data.stuck_scheduled_tasks.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nStuck scheduled tasks ({}):",
+            data.stuck_scheduled_tasks.len()
+        );
+        let id_w = data
+            .stuck_scheduled_tasks
+            .iter()
+            .map(|s| s.task_id.len())
+            .max()
+            .unwrap_or(2);
+        let sched_w = data
+            .stuck_scheduled_tasks
+            .iter()
+            .map(|s| s.schedule_name.len())
+            .max()
+            .unwrap_or(8);
+        for item in &data.stuck_scheduled_tasks {
+            let why = if item.summary.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", truncate(&single_line(&item.summary), 100))
+            };
+            let _ = writeln!(
+                out,
+                "  {:<id_w$}  [{}]  {:<sched_w$}  {}  {}{why}",
+                item.task_id,
+                item.reason_code,
+                item.schedule_name,
+                item.status,
+                truncate(&single_line(&item.title), 72),
+            );
+        }
+    }
+
     if !data.pending_cleanups.is_empty() {
         let _ = writeln!(out, "\nPending cleanups ({}):", data.pending_cleanups_count);
         let id_w = data
@@ -671,6 +708,72 @@ pub fn render_schedules(entries: &[ScheduleEntry]) -> String {
             out,
             "{:<name_w$}  {:<6}  {:<outcome_w$}  {:<eval_w$}  {}",
             entry.name, cfg, outcome, eval, task
+        );
+    }
+
+    let stuck: Vec<_> = entries.iter().flat_map(|e| e.stuck_tasks.iter()).collect();
+    if !stuck.is_empty() {
+        let _ = writeln!(out, "\nStuck scheduled tasks ({}):", stuck.len());
+        let id_w = stuck.iter().map(|s| s.task_id.len()).max().unwrap_or(2);
+        let sched_w = stuck
+            .iter()
+            .map(|s| s.schedule_name.len())
+            .max()
+            .unwrap_or(8);
+        for item in stuck {
+            let why = if item.summary.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", truncate(&single_line(&item.summary), 100))
+            };
+            let _ = writeln!(
+                out,
+                "  {:<id_w$}  [{}]  {:<sched_w$}  {}  {}{why}",
+                item.task_id,
+                item.reason_code,
+                item.schedule_name,
+                item.status,
+                truncate(&single_line(&item.title), 72),
+            );
+        }
+    }
+    out
+}
+
+pub fn render_schedule_reconcile(report: &ScheduleReconcileReport) -> String {
+    let mut out = String::new();
+    if report.skipped_locked {
+        let _ = writeln!(
+            out,
+            "Schedule reconcile skipped: another reconcile run holds the advisory lock."
+        );
+        return out;
+    }
+    let mode = if report.dry_run { " (dry-run)" } else { "" };
+    let _ = writeln!(
+        out,
+        "Schedule reconcile{mode}: scanned={} reviews_started={} stuck={} alerts_recorded={}",
+        report.scanned, report.reviews_started, report.stuck_count, report.alerts_recorded
+    );
+    for item in &report.items {
+        let action = match item.action {
+            ScheduleReconcileAction::ReviewStarted => "review_started",
+            ScheduleReconcileAction::AlreadyWorking => "already_working",
+            ScheduleReconcileAction::WaitingForReadiness => "waiting_for_readiness",
+            ScheduleReconcileAction::SkippedNeedsMe => "skipped_needs_me",
+            ScheduleReconcileAction::StuckAlerted => "stuck_alerted",
+            ScheduleReconcileAction::StuckAlreadyAlerted => "stuck_already_alerted",
+            ScheduleReconcileAction::WouldStartReview => "would_start_review",
+            ScheduleReconcileAction::WouldAlertStuck => "would_alert_stuck",
+        };
+        let _ = writeln!(
+            out,
+            "  {}  [{}]  {}  {} — {}",
+            item.task_id,
+            action,
+            item.schedule_name,
+            item.reason_code,
+            single_line(&item.summary)
         );
     }
     out

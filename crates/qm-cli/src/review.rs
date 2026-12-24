@@ -8,12 +8,12 @@ use qm_herdr::{
     DEFAULT_AGENT_START_TIMEOUT_MS,
 };
 use qm_store::{
-    agent_name_for_task, is_live_worker_status, is_valid_head_sha, require_head_sha,
-    resolve_repo_path, resolve_role_instructions, reviewer_agent_name_for_task, short_title,
-    validate_agent_kind, DispatchMode, DispatchRetrySummary, DomainError, DoorbellOutcome,
-    QmConfig, RecordDispatchInput, RequestReviewInput, RequestReviewOutcome, ReviewAskInput,
-    ReviewAskResult, ReviewLoop, ReviewVerdictInput, ReviewVerdictResult, StoreError,
-    TaskCleanupReport, WriteStore, DEFAULT_REVIEWER_ROLE, QM_WORKER_TASK_ENV,
+    agent_name_for_task, is_idle_or_done_worker_status, is_live_worker_status, is_valid_head_sha,
+    require_head_sha, resolve_repo_path, resolve_role_instructions, reviewer_agent_name_for_task,
+    short_title, validate_agent_kind, DispatchMode, DispatchRetrySummary, DomainError,
+    DoorbellOutcome, QmConfig, RecordDispatchInput, RequestReviewInput, RequestReviewOutcome,
+    ReviewAskInput, ReviewAskResult, ReviewLoop, ReviewVerdictInput, ReviewVerdictResult,
+    StoreError, TaskCleanupReport, WriteStore, DEFAULT_REVIEWER_ROLE, QM_WORKER_TASK_ENV,
 };
 use serde::Serialize;
 
@@ -42,6 +42,10 @@ pub struct ReviewStartRequest {
     pub focus: bool,
     pub notes_limit: i64,
     pub requested_by: String,
+    /// Internal-only option used by `schedules reconcile` to proceed when the
+    /// worker pane is settled in `idle` or `done` (still refusing `working`,
+    /// `blocked`, or unclassified live panes).
+    pub allow_idle_worker: bool,
 }
 
 /// Non-intervening state report for a live Herdr agent observed during review start.
@@ -213,11 +217,16 @@ pub async fn execute_review_start_with_policy(
 
     // Claimed-by-other / live worker is a STATE to observe, NEVER to clear, kill,
     // reclaim, or force. Check Herdr first before opening or dispatching a review.
+    // Internal callers (`schedules reconcile`) may set `allow_idle_worker` to
+    // proceed when the worker pane is settled in `idle` or `done`.
     match herdr
         .find_running_agent(&worker_agent_name, work_pane)
         .await
     {
-        Ok(Some(running)) if is_live_worker_status(&running.status) => {
+        Ok(Some(running))
+            if is_live_worker_status(&running.status)
+                && !(req.allow_idle_worker && is_idle_or_done_worker_status(&running.status)) =>
+        {
             let existing_loop = writer.review_loop(&task.id).await?;
             return Ok(ReviewStartOutput {
                 task_id: task.id,

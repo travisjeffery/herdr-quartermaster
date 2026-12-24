@@ -19,7 +19,9 @@ use crate::error::StoreError;
 use crate::messages::load_catchup_sibling_data_tx;
 use crate::migrate::{read_schema_status_from_client, validate_schema_status};
 use crate::review::{load_awaiting_attestation_tasks_tx, load_review_loop_summaries_tx};
-use crate::schedules::{discover_configured_schedules, merge_schedules};
+use crate::schedules::{
+    discover_configured_schedules, load_stuck_scheduled_tasks_tx, merge_schedules_with_stuck,
+};
 use crate::write::WriteStore;
 
 pub const DEFAULT_PG_SOCKET: &str = "/run/user/1000/qm-pg";
@@ -478,6 +480,7 @@ impl Store {
             })?;
         let recently_closed: Vec<TaskSummary> = closed_rows.iter().map(scan_task_summary).collect();
         let active_dispatches = load_active_dispatches_tx(&tx).await?;
+        let stuck_scheduled_tasks = load_stuck_scheduled_tasks_tx(&tx).await?;
         let pending_cleanups = load_pending_cleanups_tx(&tx).await?;
         let awaiting_attestation = load_awaiting_attestation_tasks_tx(&tx).await?;
         let active_review_loops = load_review_loop_summaries_tx(&tx, false).await?;
@@ -500,6 +503,7 @@ impl Store {
             other_open_decisions,
             active_review_loops,
             active_dispatches,
+            stuck_scheduled_tasks,
             pending_cleanups_count: pending_cleanups.len(),
             pending_cleanups,
             overdue_handoffs,
@@ -557,8 +561,49 @@ impl Store {
         schedules_dir: &Path,
     ) -> Result<Vec<ScheduleEntry>, StoreError> {
         let configured = discover_configured_schedules(schedules_dir)?;
-        let runs = self.schedule_runs().await?;
-        Ok(merge_schedules(configured, runs))
+        let mut client = self.get_conn().await?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "begin list_schedules transaction",
+                source,
+            })?;
+        let rows = tx
+            .query(
+                "SELECT name, last_eval_at, last_outcome, last_task_id, updated_at \
+                 FROM qm.schedule_runs \
+                 ORDER BY name ASC",
+                &[],
+            )
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "read qm.schedule_runs",
+                source,
+            })?;
+        let runs: Vec<ScheduleRun> = rows
+            .into_iter()
+            .map(|r| {
+                let last_eval_at: Option<SystemTime> = r.get(1);
+                let updated_at: SystemTime = r.get(4);
+                ScheduleRun {
+                    name: r.get(0),
+                    last_eval_at: last_eval_at.map(format_system_time_rfc3339),
+                    last_outcome: r.get(2),
+                    last_task_id: r.get(3),
+                    updated_at: format_system_time_rfc3339(updated_at),
+                }
+            })
+            .collect();
+        let stuck_tasks = load_stuck_scheduled_tasks_tx(&tx).await?;
+        tx.commit().await.map_err(|source| StoreError::Query {
+            context: "commit list_schedules transaction",
+            source,
+        })?;
+        Ok(merge_schedules_with_stuck(configured, runs, stuck_tasks))
     }
 
     pub async fn table_counts(&self) -> Result<TableCounts, StoreError> {

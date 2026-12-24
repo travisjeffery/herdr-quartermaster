@@ -10,6 +10,7 @@ mod herdr_metadata;
 mod messages;
 mod render;
 mod review;
+mod schedules;
 mod store_ops;
 
 use std::fs;
@@ -60,14 +61,16 @@ use render::{
     render_leases, render_message_detail, render_message_output, render_messages_list,
     render_post_close_cleanup, render_prime, render_review_ask_output, render_review_loop_detail,
     render_review_loop_summaries, render_review_start_output, render_review_verdict_output,
-    render_schedules, render_settle_report, render_status_change, render_steer_drain_result,
-    render_task_detail, render_tasks, render_unclaimed, render_verification_state,
-    render_verify_prime, render_workflow_prime, DepChangeOutput, DoctorConnection, DoctorReport,
-    HoldClearOutput, LabelChangeOutput, TaskClaimOutput, TaskStatusOutput,
+    render_schedule_reconcile, render_schedules, render_settle_report, render_status_change,
+    render_steer_drain_result, render_task_detail, render_tasks, render_unclaimed,
+    render_verification_state, render_verify_prime, render_workflow_prime, DepChangeOutput,
+    DoctorConnection, DoctorReport, HoldClearOutput, LabelChangeOutput, TaskClaimOutput,
+    TaskStatusOutput,
 };
 use review::{
     execute_review_ask, execute_review_start, execute_review_verdict, ReviewStartRequest,
 };
+use schedules::{execute_schedule_reconcile, ScheduleReconcileRequest};
 use serde::Serialize;
 
 const DEFAULT_NOTES_LIMIT: i64 = 20;
@@ -139,8 +142,11 @@ enum Command {
     },
     /// Show operator catch-up summary: status counts, holds, needs-you queue, recently closed
     Catchup,
-    /// List configured schedules alongside run state from qm.schedule_runs
-    Schedules,
+    /// List configured schedules alongside run state from qm.schedule_runs (or reconcile active scheduled tasks)
+    Schedules {
+        #[command(subcommand)]
+        action: Option<SchedulesCommand>,
+    },
     /// Inspect the canonical append-only qm.events log (read-only)
     Events {
         /// Only return events with seq > after_seq
@@ -398,6 +404,31 @@ enum HerdrCommand {
     Sort {
         /// Sort mode: `recent` (`state_change_seq desc`) or `clear` (restore config default)
         mode: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SchedulesCommand {
+    /// Reconcile active scheduled tasks: hand off ready workers to independent review and alert on stuck tasks
+    Reconcile {
+        /// Preview actions without starting reviews or writing stuck alerts
+        #[arg(long)]
+        dry_run: bool,
+        /// Reviewer role override (default: reviewer)
+        #[arg(long)]
+        reviewer_role: Option<String>,
+        /// Agent kind override for spawned reviewers
+        #[arg(long)]
+        agent: Option<String>,
+        /// Model override for spawned reviewers
+        #[arg(long)]
+        model: Option<String>,
+        /// Maximum recent task notes included in the reviewer brief
+        #[arg(long, default_value_t = DEFAULT_PRIME_NOTES_LIMIT)]
+        notes_limit: i64,
+        /// Actor recorded on reconcile alerts and review requests
+        #[arg(long)]
+        actor: Option<String>,
     },
 }
 
@@ -999,17 +1030,61 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             Ok(ExitCode::SUCCESS)
         }
 
-        Command::Schedules => {
-            let store = Store::connect_env().await?;
-            let schedules_dir = default_schedules_dir()?;
-            let entries = store.list_schedules(&schedules_dir).await?;
-            if as_json {
-                print_json(&entries)?;
-            } else {
-                print!("{}", render_schedules(&entries));
+        Command::Schedules { action } => match action {
+            None => {
+                let store = Store::connect_env().await?;
+                let schedules_dir = default_schedules_dir()?;
+                let entries = store.list_schedules(&schedules_dir).await?;
+                if as_json {
+                    print_json(&entries)?;
+                } else {
+                    print!("{}", render_schedules(&entries));
+                }
+                Ok(ExitCode::SUCCESS)
             }
-            Ok(ExitCode::SUCCESS)
-        }
+            Some(SchedulesCommand::Reconcile {
+                dry_run,
+                reviewer_role,
+                agent,
+                model,
+                notes_limit,
+                actor,
+            }) => {
+                let cfg_path = default_config_path()?;
+                let cfg = load_config_from_path(&cfg_path)?;
+                let state_dir = default_state_dir()?;
+                let writer = WriteStore::connect_env().await?;
+                let herdr = SocketHerdrBackend::from_env(None);
+                let resolved_actor = actor
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "schedule-reconcile".to_string());
+                let report = execute_schedule_reconcile(
+                    &writer,
+                    &cfg,
+                    &state_dir,
+                    &herdr,
+                    &ScheduleReconcileRequest {
+                        dry_run,
+                        actor: resolved_actor,
+                        reviewer_role: reviewer_role
+                            .unwrap_or_else(|| DEFAULT_REVIEWER_ROLE.to_string()),
+                        agent_kind: agent,
+                        model,
+                        notes_limit,
+                    },
+                )
+                .await?;
+                if as_json {
+                    print_json(&report)?;
+                } else {
+                    print!("{}", render_schedule_reconcile(&report));
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+        },
 
         Command::Events {
             after_seq,
@@ -2017,6 +2092,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         focus,
                         notes_limit,
                         requested_by: resolve_actor(actor.as_deref()),
+                        allow_idle_worker: false,
                     },
                 )
                 .await?;
