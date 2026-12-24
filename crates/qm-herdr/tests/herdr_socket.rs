@@ -1865,3 +1865,57 @@ async fn socket_client_reports_pane_metadata_and_detects_scrollback() {
         .expect("unknown_method should degrade cleanly");
     assert!(!backend.is_pane_scrolled("w1:p1").await.unwrap());
 }
+
+#[tokio::test]
+async fn socket_client_sets_and_clears_recent_agent_view() {
+    let srv = FakeHerdrServer::start(
+        "agent-view",
+        Arc::new(|method, params| match method {
+            "agent.view.set" => Ok(json!({
+                "type": "agent_view",
+                "active": true,
+                "source": params["source"],
+                "label": params["label"],
+            })),
+            "agent.view.clear" => Ok(json!({
+                "type": "agent_view",
+                "active": false,
+            })),
+            _ => Err(("unknown_method", "not implemented")),
+        }),
+    )
+    .await;
+
+    let client = HerdrSocketClient::new(&srv.socket_path);
+    let set_status = client
+        .agent_view_set_recent(HERDR_METADATA_SOURCE, "Recent")
+        .await
+        .unwrap();
+    assert!(set_status.active);
+    assert_eq!(set_status.source.as_deref(), Some(HERDR_METADATA_SOURCE));
+    assert_eq!(set_status.label.as_deref(), Some("Recent"));
+
+    let clear_status = client
+        .agent_view_clear(Some(HERDR_METADATA_SOURCE))
+        .await
+        .unwrap();
+    assert!(!clear_status.active);
+
+    let rec = srv.recorded();
+    let set_frame = rec
+        .iter()
+        .find(|r| r.method == "agent.view.set")
+        .expect("agent.view.set frame");
+    assert_eq!(set_frame.params["source"], HERDR_METADATA_SOURCE);
+    assert_eq!(set_frame.params["label"], "Recent");
+    assert_eq!(
+        set_frame.params["sort"],
+        json!([{ "field": "state_change_seq", "order": "desc" }])
+    );
+
+    let clear_frame = rec
+        .iter()
+        .find(|r| r.method == "agent.view.clear")
+        .expect("agent.view.clear frame");
+    assert_eq!(clear_frame.params["source"], HERDR_METADATA_SOURCE);
+}

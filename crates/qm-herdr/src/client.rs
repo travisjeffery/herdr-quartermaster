@@ -11,9 +11,9 @@ use tokio::time::timeout;
 
 use crate::error::HerdrError;
 use crate::protocol::{
-    evaluate_agent_readiness, resolve_socket_path, AgentInfo, AgentReadiness, OpenedTab,
-    OpenedWorkspace, PaneInfo, PaneProcessInfo, RpcRequest, RpcResponse, StartedAgent, TabInfo,
-    WorkspaceInfo, WorktreeInfo, RPC_CLIENT_ID,
+    evaluate_agent_readiness, resolve_socket_path, AgentInfo, AgentReadiness, AgentViewStatus,
+    OpenedTab, OpenedWorkspace, PaneInfo, PaneProcessInfo, RpcRequest, RpcResponse, StartedAgent,
+    TabInfo, WorkspaceInfo, WorktreeInfo, RPC_CLIENT_ID,
 };
 
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -283,6 +283,54 @@ impl HerdrSocketClient {
             )
             .await?;
         Ok(())
+    }
+
+    /// Sets Herdr's agent sidebar view (`agent.view.set`) to sort agents by
+    /// `state_change_seq` descending (most recently prompted/finished at top).
+    pub async fn agent_view_set_recent(
+        &self,
+        source: &str,
+        label: &str,
+    ) -> Result<AgentViewStatus, HerdrError> {
+        let trimmed_source = source.trim();
+        if trimmed_source.is_empty() {
+            return Err(HerdrError::InvalidInput(
+                "agent.view.set requires a non-empty source".to_string(),
+            ));
+        }
+        let mut params = serde_json::Map::new();
+        params.insert("source".to_string(), json!(trimmed_source));
+        if !label.trim().is_empty() {
+            params.insert("label".to_string(), json!(label.trim()));
+        }
+        params.insert(
+            "sort".to_string(),
+            json!([{ "field": "state_change_seq", "order": "desc" }]),
+        );
+        let res = self
+            .call(
+                "agent.view.set",
+                Value::Object(params),
+                self.default_timeout,
+            )
+            .await?;
+        decode_result("agent.view.set", res)
+    }
+
+    /// Clears a custom Herdr agent sidebar view (`agent.view.clear`), restoring
+    /// `config.toml`'s configured `agent_panel_sort`.
+    pub async fn agent_view_clear(
+        &self,
+        source: Option<&str>,
+    ) -> Result<AgentViewStatus, HerdrError> {
+        let params = match source.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => json!({ "source": s }),
+            None => json!({}),
+        };
+        let res = self
+            .call("agent.view.clear", params, self.default_timeout)
+            .await?;
+        decode_result("agent.view.clear", res)
     }
 
     pub async fn workspace_list(&self) -> Result<Vec<WorkspaceInfo>, HerdrError> {
