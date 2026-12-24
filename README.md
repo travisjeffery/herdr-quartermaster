@@ -97,10 +97,16 @@ Prime runs automatically via session hooks in all three harnesses:
 fencing token, prepares or reuses a git worktree for the task's repository,
 seeds `agy` folder trust when launching an `agy` worker, opens a Herdr pane
 with `QUARTERMASTER_TASK=<id>` set, waits for pane readiness, delivers the
-prime brief, and records the dispatch. `dispatch --attach <pane-id>` binds
+prime brief, reports display-only task metadata (`pane.report_metadata`) to
+Herdr, and records the dispatch. `dispatch --attach <pane-id>` binds
 an existing Herdr pane and worktree to a task claim, `dispatch --verify`
-launches a pane in verification mode, and `quartermaster focus <id>` jumps
-to a task's recorded Herdr pane.
+launches a pane in verification mode, `quartermaster focus <id>` jumps
+to a task's recorded Herdr pane, and `quartermaster herdr sync [--dry-run]`
+pushes current task status/title/repo metadata (`$qm_state`, `$qm_repo`,
+`$qm_title`, `$qm_task`, `$qm_status`, `$qm_mode`) to all matching live
+Herdr panes. Lifecycle updates (`status`, `hold`, `close`, `review verdict`)
+and in-pane `prime` calls refresh pane metadata best-effort without failing
+the primary command.
 
 ### Verification and close
 
@@ -249,6 +255,7 @@ machine-readable output.
 | `quartermaster prime [id] [--verify] [--skeleton] [--notes-limit N]` | Render a task brief (or verification evaluation skeleton) |
 | `quartermaster dispatch <id> [--attach <pane>] [--agent ...] [--model ...] [--verify] [--focus] [--ttl ...]` | Claim task, prepare worktree, start or attach Herdr pane, and deliver prime |
 | `quartermaster focus <id>` | Focus a task's recorded Herdr pane |
+| `quartermaster herdr sync [--dry-run]` | Push current task metadata (`pane.report_metadata`) to all matching live Herdr panes |
 | `quartermaster cleanup [id] [--sweep] [--dry-run] [--repo ...] [--limit N]` | Tear down Herdr panes/workspaces and merged worktrees/branches for closed tasks |
 
 ### Verification, review, and sibling messaging

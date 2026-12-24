@@ -19,6 +19,10 @@ use serde::Serialize;
 
 use crate::cleanup::run_post_close_cleanup;
 use crate::dispatch::CliError;
+use crate::herdr_metadata::{
+    pane_metadata_from_prime_data, pane_metadata_from_task_detail, refresh_task_panes_with_backend,
+    report_pane_metadata_best_effort,
+};
 use crate::messages::{mark_inbox_dirty_default, ring_doorbell_for_task};
 use crate::render::{render_review_dispatch_brief, ReviewDispatchBrief};
 
@@ -318,6 +322,13 @@ pub async fn execute_review_start_with_policy(
             .await?
         {
             if is_live_worker_status(&running_rev.status) {
+                let meta = pane_metadata_from_task_detail(
+                    &task,
+                    Some(DispatchMode::Verify),
+                    Some(next_round_hint),
+                    Some(&running_rev.name),
+                );
+                report_pane_metadata_best_effort(herdr, &running_rev.pane_id, &meta).await;
                 if req.focus {
                     herdr
                         .focus_dispatch(
@@ -507,6 +518,14 @@ pub async fn execute_review_start_with_policy(
         })
         .await?;
 
+    let pane_meta = pane_metadata_from_prime_data(
+        &fresh_prime,
+        Some(DispatchMode::Verify),
+        Some(round_res.round.round),
+        Some(&record.agent_name),
+    );
+    report_pane_metadata_best_effort(herdr, &record.pane_id, &pane_meta).await;
+
     Ok(ReviewStartOutput {
         task_id: task.id,
         outcome: ReviewStartOutcome::Dispatched,
@@ -601,6 +620,12 @@ pub async fn execute_review_verdict(
     } else {
         None
     };
+    if let (Ok(detail), Ok(dispatches)) = (
+        writer.task_detail(&verdict.close.task_id, 0).await,
+        writer.list_dispatches(&verdict.close.task_id).await,
+    ) {
+        refresh_task_panes_with_backend(writer, herdr, &detail, &dispatches).await;
+    }
     Ok(ReviewVerdictOutput {
         verdict,
         doorbell: db,

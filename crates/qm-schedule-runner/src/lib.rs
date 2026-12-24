@@ -17,14 +17,15 @@ use qm_herdr::{
     DEFAULT_AGENT_START_TIMEOUT_MS,
 };
 use qm_store::{
-    agent_name_for_task, clean_labels, expand_home, is_valid_schedule_name, resolve_repo_path,
-    resolve_role_instructions, short_title, split_schedule_acceptance, validate_claim_ttl,
-    ActiveScheduleTask, ClaimTaskInput, ConfigError, CreateTaskInput, DispatchMode,
-    DispatchRetrySummary, DomainError, PrimeData, QmConfig, RecordDispatchInput,
-    RecordScheduleRunInput, ScheduleConfig, ScheduleRun, ScheduleTaskCreation, Store, StoreError,
-    UnclaimTaskInput, WriteStore, DEFAULT_PRIME_NOTES_LIMIT, DEFAULT_TASK_PRIORITY,
-    QM_WORKER_TASK_ENV, SCHEDULE_LABEL_PREFIX, SCHEDULE_OUTCOME_CREATED, SCHEDULE_OUTCOME_DISABLED,
-    SCHEDULE_OUTCOME_DISPATCHED, SCHEDULE_OUTCOME_ERROR, SCHEDULE_OUTCOME_SKIPPED_ACTIVE,
+    agent_name_for_task, build_pane_metadata, clean_labels, expand_home, is_valid_schedule_name,
+    resolve_repo_path, resolve_role_instructions, short_title, split_schedule_acceptance,
+    validate_claim_ttl, ActiveScheduleTask, ClaimTaskInput, ConfigError, CreateTaskInput,
+    DispatchMode, DispatchRetrySummary, DomainError, PaneMetadataInput, PrimeData, QmConfig,
+    RecordDispatchInput, RecordScheduleRunInput, ScheduleConfig, ScheduleRun, ScheduleTaskCreation,
+    Store, StoreError, UnclaimTaskInput, WriteStore, DEFAULT_PRIME_NOTES_LIMIT,
+    DEFAULT_TASK_PRIORITY, QM_WORKER_TASK_ENV, SCHEDULE_LABEL_PREFIX, SCHEDULE_OUTCOME_CREATED,
+    SCHEDULE_OUTCOME_DISABLED, SCHEDULE_OUTCOME_DISPATCHED, SCHEDULE_OUTCOME_ERROR,
+    SCHEDULE_OUTCOME_SKIPPED_ACTIVE,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -887,6 +888,20 @@ async fn launch_scheduled_task(
             now: None,
         })
         .await?;
+
+    let pane_meta = build_pane_metadata(&PaneMetadataInput {
+        task_id: &prime_data.id,
+        title: &prime_data.title,
+        status: &prime_data.status,
+        repo: prime_data.repo.as_deref(),
+        mode: Some(DispatchMode::Work),
+        is_held: prime_data.hold_active,
+        review_round: None,
+        display_agent: Some(agent_name),
+    });
+    let _ = herdr
+        .report_pane_metadata(&opened.pane_id, &pane_meta)
+        .await;
 
     Ok(DispatchedSchedulePane {
         agent_name: agent_name.to_string(),

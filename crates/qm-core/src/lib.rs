@@ -13,6 +13,7 @@ pub mod error;
 pub mod ids;
 pub mod messages;
 pub mod models;
+pub mod pane_metadata;
 pub mod prime;
 pub mod review;
 pub mod time;
@@ -99,6 +100,14 @@ pub use models::{
     LEASE_STATE_HELD, LEASE_STATE_RELEASED, LEASE_TTL_DEFAULT_SECS, LEASE_TTL_MAX_SECS,
     LEASE_TTL_MIN_SECS, TASK_KIND_COUNCIL_HELPER, TASK_KIND_DEFAULT, TASK_KIND_REVIEW_HELPER,
     VALID_DEP_TYPES, VALID_TASK_KINDS, VALID_TASK_STATUSES,
+};
+pub use pane_metadata::{
+    build_pane_metadata, format_pane_state_label, is_valid_herdr_token_key,
+    parse_task_id_from_agent_name, sanitize_metadata_text, PaneMetadata, PaneMetadataInput,
+    ParsedAgentTaskIdentity, HERDR_METADATA_SOURCE, PANE_METADATA_DISPLAY_AGENT_MAX_CHARS,
+    PANE_METADATA_MAX_TOKENS, PANE_METADATA_TITLE_MAX_CHARS, PANE_METADATA_TOKEN_REPO_MAX_CHARS,
+    PANE_METADATA_TOKEN_STATE_MAX_CHARS, PANE_METADATA_TOKEN_TITLE_MAX_CHARS, TOKEN_QM_MODE,
+    TOKEN_QM_REPO, TOKEN_QM_STATE, TOKEN_QM_STATUS, TOKEN_QM_TASK, TOKEN_QM_TITLE,
 };
 pub use prime::{
     format_dispatch_attach_note, format_dispatch_failed_note, format_dispatch_note,

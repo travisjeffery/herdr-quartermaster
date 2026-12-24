@@ -3,7 +3,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
-use qm_core::{clean_posix_path, DispatchRetrySummary, QM_WORKER_TASK_ENV};
+use qm_core::{clean_posix_path, DispatchRetrySummary, PaneMetadata, QM_WORKER_TASK_ENV};
 
 use crate::client::{HerdrSocketClient, DEFAULT_AGENT_START_TIMEOUT_MS};
 use crate::error::HerdrError;
@@ -329,6 +329,26 @@ pub trait HerdrBackend: Send + Sync {
                 message: "pane.close not implemented on backend".to_string(),
             })
         })
+    }
+
+    /// Reports display-only Quartermaster metadata (`pane.report_metadata`) to
+    /// Herdr for a pane. Defaults to a no-op so minimal test fakes stay compatible.
+    fn report_pane_metadata<'a>(
+        &'a self,
+        _pane_id: &'a str,
+        _metadata: &'a PaneMetadata,
+    ) -> BoxFuture<'a, Result<(), HerdrError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Returns true if a pane's viewport is currently scrolled up from the
+    /// bottom, so background metadata refreshes can skip mutating scrolled
+    /// panes. Defaults to `Ok(false)`.
+    fn is_pane_scrolled<'a>(
+        &'a self,
+        _pane_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, HerdrError>> {
+        Box::pin(async { Ok(false) })
     }
 }
 
@@ -1169,6 +1189,35 @@ impl HerdrBackend for SocketHerdrBackend {
                 Err(err) => Err(err),
             }
         })
+    }
+
+    fn report_pane_metadata<'a>(
+        &'a self,
+        pane_id: &'a str,
+        metadata: &'a PaneMetadata,
+    ) -> BoxFuture<'a, Result<(), HerdrError>> {
+        Box::pin(async move {
+            let trimmed = pane_id.trim();
+            if trimmed.is_empty() {
+                return Ok(());
+            }
+            match self.client.pane_report_metadata(trimmed, metadata).await {
+                Ok(()) => Ok(()),
+                Err(HerdrError::Rpc { ref code, .. })
+                    if code == "unknown_method"
+                        || code == "method_not_found"
+                        || code == "pane_not_found"
+                        || code == "workspace_not_found" =>
+                {
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            }
+        })
+    }
+
+    fn is_pane_scrolled<'a>(&'a self, pane_id: &'a str) -> BoxFuture<'a, Result<bool, HerdrError>> {
+        Box::pin(async move { self.client.pane_is_scrolled(pane_id).await })
     }
 }
 
