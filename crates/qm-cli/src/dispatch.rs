@@ -19,6 +19,9 @@ use qm_store::{
 };
 use serde::Serialize;
 
+use crate::herdr_metadata::{
+    pane_metadata_from_prime_data, pane_metadata_from_task_detail, report_pane_metadata_best_effort,
+};
 use crate::render::render_dispatch_brief;
 
 /// Unified error type across store and Herdr operations in `qm-cli`.
@@ -326,6 +329,15 @@ pub async fn execute_dispatch_with_options(
             let recorded = writer.latest_dispatch(&req.task_id).await.ok().flatten();
             let recorded_pane = recorded.as_ref().map(|d| d.pane_id.as_str());
             if let Ok(Some(running)) = herdr.find_running_agent(&agent_name, recorded_pane).await {
+                if let Ok(detail) = writer.task_detail(&req.task_id, 0).await {
+                    let meta = pane_metadata_from_task_detail(
+                        &detail,
+                        Some(recorded.as_ref().map(|d| d.mode).unwrap_or(req.mode)),
+                        None,
+                        Some(&running.name),
+                    );
+                    report_pane_metadata_best_effort(herdr, &running.pane_id, &meta).await;
+                }
                 if req.focus {
                     herdr
                         .focus_dispatch(&running.workspace_id, &running.pane_id, &running.name)
@@ -351,6 +363,19 @@ pub async fn execute_dispatch_with_options(
         .as_ref()
         .map(|d| d.pane_id.as_str());
     if let Some(running) = herdr.find_running_agent(&agent_name, recorded_pane).await? {
+        let meta = pane_metadata_from_task_detail(
+            &preflight.task,
+            Some(
+                preflight
+                    .latest_dispatch
+                    .as_ref()
+                    .map(|d| d.mode)
+                    .unwrap_or(req.mode),
+            ),
+            None,
+            Some(&running.name),
+        );
+        report_pane_metadata_best_effort(herdr, &running.pane_id, &meta).await;
         if req.focus {
             herdr
                 .focus_dispatch(&running.workspace_id, &running.pane_id, &running.name)
@@ -418,6 +443,15 @@ pub async fn execute_dispatch_with_options(
             // Persist the loud failure record (event + note + needs_me) BEFORE
             // releasing the claim. If recording fails, do not silently release.
             writer.record_dispatch_failure(&failure).await?;
+            if let Ok(detail) = writer.task_detail(&claim_res.task.id, 0).await {
+                let meta = pane_metadata_from_task_detail(
+                    &detail,
+                    Some(failure.mode),
+                    None,
+                    Some(&failure.agent_name),
+                );
+                report_pane_metadata_best_effort(herdr, &failure.pane_id, &meta).await;
+            }
             if claim_res.acquired_new_claim {
                 let _ = writer
                     .unclaim_task(&UnclaimTaskInput {
@@ -662,6 +696,14 @@ async fn launch_claimed_task(
             crate::messages::clear_inbox_dirty(&state_dir, ctx.task_id);
         }
     }
+
+    let pane_meta = pane_metadata_from_prime_data(
+        &prime_data,
+        Some(record.mode),
+        None,
+        Some(&record.agent_name),
+    );
+    report_pane_metadata_best_effort(herdr, &record.pane_id, &pane_meta).await;
 
     Ok(DispatchOutput {
         task_id: record.task_id,
@@ -1253,6 +1295,16 @@ pub async fn execute_dispatch_attach(
             fence,
         })
         .await?;
+
+    if let Ok(fresh_detail) = writer.task_detail(&res.dispatch.task_id, 0).await {
+        let pane_meta = pane_metadata_from_task_detail(
+            &fresh_detail,
+            Some(res.dispatch.mode),
+            None,
+            Some(&res.dispatch.agent_name),
+        );
+        report_pane_metadata_best_effort(herdr, &res.dispatch.pane_id, &pane_meta).await;
+    }
 
     if req.focus {
         herdr

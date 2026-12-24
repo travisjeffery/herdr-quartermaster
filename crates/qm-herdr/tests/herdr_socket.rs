@@ -6,7 +6,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use qm_core::WorktreePreserveReason;
+use qm_core::{
+    build_pane_metadata, DispatchMode, PaneMetadataInput, WorktreePreserveReason,
+    HERDR_METADATA_SOURCE, TOKEN_QM_MODE, TOKEN_QM_REPO, TOKEN_QM_STATE, TOKEN_QM_STATUS,
+    TOKEN_QM_TASK, TOKEN_QM_TITLE,
+};
 use qm_herdr::{
     delete_merged_branch, evaluate_agent_readiness, git_common_dir, inspect_branch_for_deletion,
     inspect_git_checkout, inspect_worktree_for_cleanup, is_transient_readiness_error,
@@ -1767,4 +1771,97 @@ async fn socket_backend_start_and_prompt_retry_transient_agent_pane_busy() {
 
     assert_eq!(start_calls.load(Ordering::SeqCst), 3);
     assert_eq!(prompt_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn socket_client_reports_pane_metadata_and_detects_scrollback() {
+    let srv = FakeHerdrServer::start(
+        "pane-metadata",
+        Arc::new(|method, params| match method {
+            "pane.report_metadata" => Ok(json!({})),
+            "pane.get" if params["pane_id"] == "w1:p-scrolled" => Ok(json!({
+                "type": "pane_info",
+                "pane": {
+                    "pane_id": "w1:p-scrolled",
+                    "workspace_id": "w1",
+                    "tab_id": "w1:t1",
+                    "focused": false,
+                    "agent_status": "idle",
+                    "revision": 2,
+                    "scroll": {
+                        "offset_from_bottom": 12,
+                        "max_offset_from_bottom": 40,
+                        "viewport_rows": 50
+                    }
+                }
+            })),
+            "pane.get" => Ok(json!({
+                "type": "pane_info",
+                "pane": {
+                    "pane_id": "w1:p1",
+                    "workspace_id": "w1",
+                    "tab_id": "w1:t1",
+                    "focused": false,
+                    "agent_status": "idle",
+                    "revision": 1,
+                    "scroll": {
+                        "offset_from_bottom": 0,
+                        "max_offset_from_bottom": 0,
+                        "viewport_rows": 50
+                    }
+                }
+            })),
+            _ => Err(("unknown_method", "not implemented")),
+        }),
+    )
+    .await;
+
+    let client = HerdrSocketClient::new(&srv.socket_path);
+    let meta = build_pane_metadata(&PaneMetadataInput {
+        task_id: "t-meta01",
+        title: "Report task metadata",
+        status: "in_progress",
+        repo: None,
+        mode: Some(DispatchMode::Work),
+        is_held: false,
+        review_round: None,
+        display_agent: Some("t-meta01"),
+    });
+    client.pane_report_metadata("w1:p1", &meta).await.unwrap();
+
+    assert!(client.pane_is_scrolled("w1:p-scrolled").await.unwrap());
+    assert!(!client.pane_is_scrolled("w1:p1").await.unwrap());
+
+    let rec = srv.recorded();
+    let frame = rec
+        .iter()
+        .find(|r| r.method == "pane.report_metadata")
+        .expect("pane.report_metadata RPC frame");
+    assert_eq!(frame.params["pane_id"], "w1:p1");
+    assert_eq!(frame.params["source"], HERDR_METADATA_SOURCE);
+    assert_eq!(frame.params["title"], "t-meta01 · Report task metadata");
+    assert_eq!(frame.params["display_agent"], "t-meta01");
+    assert!(frame.params.get("ttl_ms").is_none());
+    assert_eq!(frame.params["tokens"][TOKEN_QM_TASK], "t-meta01");
+    assert_eq!(
+        frame.params["tokens"][TOKEN_QM_TITLE],
+        "Report task metadata"
+    );
+    assert_eq!(frame.params["tokens"][TOKEN_QM_REPO], Value::Null);
+    assert_eq!(frame.params["tokens"][TOKEN_QM_STATUS], "in_progress");
+    assert_eq!(frame.params["tokens"][TOKEN_QM_MODE], "work");
+    assert_eq!(frame.params["tokens"][TOKEN_QM_STATE], "in progress");
+
+    // Backend treats unknown_method on pane.report_metadata as a clean no-op.
+    let minimal_srv = FakeHerdrServer::start(
+        "pane-metadata-unknown",
+        Arc::new(|_method, _params| Err(("unknown_method", "unsupported"))),
+    )
+    .await;
+    let backend = SocketHerdrBackend::new(HerdrSocketClient::new(&minimal_srv.socket_path));
+    backend
+        .report_pane_metadata("w1:p1", &meta)
+        .await
+        .expect("unknown_method should degrade cleanly");
+    assert!(!backend.is_pane_scrolled("w1:p1").await.unwrap());
 }

@@ -6717,3 +6717,529 @@ directory = "{wt}"
         panic!("hook_midturn_steering_end_to_end_across_clients_and_smart_doorbell failed: {msg}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pane_metadata_reporting_across_dispatch_prime_lifecycle_and_herdr_sync() {
+    let Some((host, user)) = scratch_socket_or_skip(
+        "pane_metadata_reporting_across_dispatch_prime_lifecycle_and_herdr_sync",
+    ) else {
+        return;
+    };
+    if !ensure_database(&host, &user, DEFAULT_CLI_TEST_DB)
+        .await
+        .expect("ensure cli test database")
+    {
+        return;
+    }
+
+    let mut pg_cfg = PgConfig::new();
+    pg_cfg.host(&host);
+    pg_cfg.dbname(DEFAULT_CLI_TEST_DB);
+    pg_cfg.user(&user);
+    let (admin, conn) = pg_cfg.connect(NoTls).await.expect("connect cli admin");
+    let _driver = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    admin
+        .execute("SELECT pg_advisory_lock($1)", &[&CLI_TEST_LOCK_KEY])
+        .await
+        .expect("acquire cli test lock");
+    admin
+        .batch_execute("DROP SCHEMA IF EXISTS qm CASCADE")
+        .await
+        .expect("reset qm schema");
+
+    let tmp = make_temp_dir("pane-meta-e2e");
+    let repo_dir = tmp.join("sample-repo");
+    let wt_root = tmp.join("worktrees");
+    let state_dir = tmp.join("state");
+    fs::create_dir_all(&repo_dir).unwrap();
+    fs::create_dir_all(&wt_root).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test User"][..],
+    ] {
+        assert!(Command::new("git")
+            .current_dir(&repo_dir)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    fs::write(repo_dir.join("README.md"), "pane metadata e2e\n").unwrap();
+    assert!(Command::new("git")
+        .current_dir(&repo_dir)
+        .args(["add", "README.md"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .current_dir(&repo_dir)
+        .args(["commit", "-m", "init"])
+        .status()
+        .unwrap()
+        .success());
+
+    let sock_path = tmp.join("fake-herdr.sock");
+    let cfg_path = tmp.join("config.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"
+repo = "{repo}"
+worker_agent = "claude"
+base_branch = "main"
+branch_prefix = "tj/"
+herdr_socket = "{sock}"
+
+[repos]
+sample-repo = "{repo}"
+
+[worktrees]
+directory = "{wt}"
+"#,
+            repo = repo_dir.display(),
+            sock = sock_path.display(),
+            wt = wt_root.display(),
+        ),
+    )
+    .unwrap();
+
+    #[derive(Default)]
+    struct FakeMetaHerdr {
+        agents: BTreeMap<String, Value>,
+        scrolled_panes: std::collections::BTreeSet<String>,
+        metadata_reports: Vec<Value>,
+        next_ws: usize,
+    }
+    let herdr_state = Arc::new(Mutex::new(FakeMetaHerdr::default()));
+    let listener = UnixListener::bind(&sock_path).expect("bind fake herdr");
+    let srv_state = Arc::clone(&herdr_state);
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let st_ref = Arc::clone(&srv_state);
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap_or_else(|_| json!({}));
+                let id = req["id"].as_str().unwrap_or("quartermaster").to_string();
+                let method = req["method"].as_str().unwrap_or("").to_string();
+                let params = req["params"].clone();
+
+                let result = {
+                    let mut g = st_ref.lock().unwrap();
+                    match method.as_str() {
+                        "agent.list" => json!({
+                            "agents": g.agents.values().cloned().collect::<Vec<_>>()
+                        }),
+                        "agent.get" => {
+                            let target = params["target"].as_str().unwrap_or("");
+                            let agent = g
+                                .agents
+                                .values()
+                                .find(|a| {
+                                    a["name"].as_str() == Some(target)
+                                        || a["pane_id"].as_str() == Some(target)
+                                })
+                                .cloned()
+                                .unwrap_or_else(|| json!({}));
+                            json!({ "agent": agent })
+                        }
+                        "pane.get" => {
+                            let pid = params["pane_id"].as_str().unwrap_or("");
+                            let offset = if g.scrolled_panes.contains(pid) {
+                                15
+                            } else {
+                                0
+                            };
+                            json!({
+                                "pane": {
+                                    "pane_id": pid,
+                                    "workspace_id": pid.split(':').next().unwrap_or("w1"),
+                                    "tab_id": format!("{}:t1", pid.split(':').next().unwrap_or("w1")),
+                                    "focused": false,
+                                    "agent_status": "idle",
+                                    "revision": 1,
+                                    "scroll": {
+                                        "offset_from_bottom": offset,
+                                        "max_offset_from_bottom": offset,
+                                        "viewport_rows": 50
+                                    }
+                                }
+                            })
+                        }
+                        "pane.report_metadata" => {
+                            g.metadata_reports.push(params.clone());
+                            json!({})
+                        }
+                        "workspace.list" => json!({ "workspaces": [] }),
+                        "workspace.create" => {
+                            g.next_ws += 1;
+                            let n = g.next_ws;
+                            let ws = format!("w{n}");
+                            let tab = format!("{ws}:t1");
+                            let pane = format!("{ws}:p1");
+                            let cwd = params["cwd"].as_str().unwrap_or("").to_string();
+                            json!({
+                                "workspace": { "workspace_id": ws, "label": params["label"] },
+                                "tab": { "tab_id": tab, "workspace_id": ws, "label": "shell" },
+                                "root_pane": { "pane_id": pane, "workspace_id": ws, "tab_id": tab, "cwd": cwd }
+                            })
+                        }
+                        "tab.rename" | "workspace.close" | "pane.close" => json!({}),
+                        "agent.start" => {
+                            let name = params["name"].as_str().unwrap_or("").to_string();
+                            let kind = params["kind"].as_str().unwrap_or("claude").to_string();
+                            let pane_id = params["pane_id"].as_str().unwrap_or("w1:p1").to_string();
+                            let ws = pane_id.split(':').next().unwrap_or("w1").to_string();
+                            let tab_id = format!("{ws}:t1");
+                            let agent = json!({
+                                "name": name,
+                                "agent": kind,
+                                "agent_status": "working",
+                                "pane_id": pane_id,
+                                "tab_id": tab_id,
+                                "workspace_id": ws,
+                                "interactive_ready": true
+                            });
+                            g.agents.insert(pane_id.clone(), agent.clone());
+                            json!({ "agent": agent, "argv": [kind] })
+                        }
+                        "agent.prompt" => {
+                            let target = params["target"].as_str().unwrap_or("");
+                            let agent = g
+                                .agents
+                                .values()
+                                .find(|a| a["name"].as_str() == Some(target))
+                                .cloned()
+                                .unwrap_or_else(|| json!({}));
+                            json!({ "agent": agent })
+                        }
+                        _ => json!({}),
+                    }
+                };
+                let resp = json!({ "id": id, "result": result });
+                let mut out = serde_json::to_vec(&resp).unwrap();
+                out.push(b'\n');
+                let _ = w.write_all(&out).await;
+                let _ = w.flush().await;
+            });
+        }
+    });
+
+    let run_cli = |args: &[&str], task_env: Option<&str>, pane_env: Option<&str>| {
+        let mut cmd = Command::new(bin_path());
+        cmd.args(args)
+            .env("QM_PG_SOCKET", &host)
+            .env("QM_PG_DB", DEFAULT_CLI_TEST_DB)
+            .env("QM_PG_USER", &user)
+            .env("QM_CONFIG", &cfg_path)
+            .env("QM_STATE_DIR", &state_dir)
+            .env("HERDR_SOCKET_PATH", &sock_path);
+        match task_env {
+            Some(t) => {
+                cmd.env("QUARTERMASTER_TASK", t);
+            }
+            None => {
+                cmd.env_remove("QUARTERMASTER_TASK");
+            }
+        }
+        match pane_env {
+            Some(p) => {
+                cmd.env("HERDR_PANE_ID", p);
+            }
+            None => {
+                cmd.env_remove("HERDR_PANE_ID");
+            }
+        }
+        cmd.output().expect("spawn quartermaster-rs")
+    };
+
+    let res: Result<(), String> = (|| {
+        if !run_cli(&["init"], None, None).status.success() {
+            return Err("init failed".to_string());
+        }
+
+        // Create two tasks: one with repo and one closed task for sync coverage.
+        let created_out = run_cli(
+            &[
+                "create",
+                "Wire sidebar metadata reporting",
+                "--repo",
+                "sample-repo",
+                "--json",
+            ],
+            None,
+            None,
+        );
+        if !created_out.status.success() {
+            return Err(format!(
+                "create failed: {}",
+                String::from_utf8_lossy(&created_out.stderr)
+            ));
+        }
+        let created: Value =
+            serde_json::from_slice(&created_out.stdout).map_err(|e| e.to_string())?;
+        let task_id = created["id"].as_str().unwrap().to_string();
+
+        // 1. Dispatch reports pane.report_metadata immediately with in_progress + sample-repo.
+        let disp_out = run_cli(
+            &["dispatch", &task_id, "--agent", "claude", "--json"],
+            None,
+            None,
+        );
+        if !disp_out.status.success() {
+            return Err(format!(
+                "dispatch failed: {}",
+                String::from_utf8_lossy(&disp_out.stderr)
+            ));
+        }
+        let disp: Value = serde_json::from_slice(&disp_out.stdout).map_err(|e| e.to_string())?;
+        let pane_id = disp["pane_id"].as_str().unwrap().to_string();
+        {
+            let g = herdr_state.lock().unwrap();
+            let last = g
+                .metadata_reports
+                .last()
+                .ok_or("dispatch should emit pane.report_metadata")?;
+            if last["pane_id"] != pane_id
+                || last["source"] != "quartermaster"
+                || last["tokens"]["qm_task"] != task_id
+                || last["tokens"]["qm_repo"] != "sample-repo"
+                || last["tokens"]["qm_status"] != "in_progress"
+                || last["tokens"]["qm_state"] != "in progress"
+                || last["tokens"]["qm_mode"] != "work"
+            {
+                return Err(format!("unexpected dispatch metadata: {last}"));
+            }
+        }
+
+        // 2. Status change -> needs_me refreshes recorded pane with "needs you".
+        herdr_state.lock().unwrap().metadata_reports.clear();
+        let st_out = run_cli(&["status", &task_id, "needs_me", "--json"], None, None);
+        if !st_out.status.success() {
+            return Err(format!(
+                "status failed: {}",
+                String::from_utf8_lossy(&st_out.stderr)
+            ));
+        }
+        {
+            let g = herdr_state.lock().unwrap();
+            let last = g
+                .metadata_reports
+                .last()
+                .ok_or("status change should refresh pane metadata")?;
+            if last["pane_id"] != pane_id
+                || last["tokens"]["qm_status"] != "needs_me"
+                || last["tokens"]["qm_state"] != "needs you"
+            {
+                return Err(format!("unexpected status metadata: {last}"));
+            }
+        }
+
+        // 3. Move back to in_progress, then hold set -> "held", hold clear -> "in progress".
+        assert!(run_cli(&["status", &task_id, "in_progress"], None, None)
+            .status
+            .success());
+        herdr_state.lock().unwrap().metadata_reports.clear();
+        assert!(run_cli(
+            &["hold", "set", &task_id, "--reason", "waiting"],
+            None,
+            None
+        )
+        .status
+        .success());
+        {
+            let g = herdr_state.lock().unwrap();
+            let last = g
+                .metadata_reports
+                .last()
+                .ok_or("hold set should refresh pane metadata")?;
+            if last["tokens"]["qm_state"] != "held" {
+                return Err(format!("expected held qm_state, got: {last}"));
+            }
+        }
+        herdr_state.lock().unwrap().metadata_reports.clear();
+        assert!(run_cli(&["hold", "clear", &task_id], None, None)
+            .status
+            .success());
+        {
+            let g = herdr_state.lock().unwrap();
+            let last = g
+                .metadata_reports
+                .last()
+                .ok_or("hold clear should refresh pane metadata")?;
+            if last["tokens"]["qm_state"] != "in progress" {
+                return Err(format!(
+                    "expected in progress qm_state after clear, got: {last}"
+                ));
+            }
+        }
+
+        // 4. `prime` inside unrelated pane (QUARTERMASTER_TASK unset) must NOT tag HERDR_PANE_ID.
+        herdr_state.lock().unwrap().metadata_reports.clear();
+        let prime_foreign = run_cli(&["prime", &task_id, "--json"], None, Some("w99:p1"));
+        if !prime_foreign.status.success() {
+            return Err("prime (foreign) failed".to_string());
+        }
+        let _: Value = serde_json::from_slice(&prime_foreign.stdout)
+            .map_err(|e| format!("prime --json corrupted: {e}"))?;
+        if !herdr_state.lock().unwrap().metadata_reports.is_empty() {
+            return Err(
+                "prime from unrelated pane must not report metadata to HERDR_PANE_ID".to_string(),
+            );
+        }
+
+        // 5. `prime` inside worker pane (QUARTERMASTER_TASK == task_id) reports to HERDR_PANE_ID without corrupting --json.
+        let prime_self = run_cli(&["prime", "--json"], Some(&task_id), Some(&pane_id));
+        if !prime_self.status.success() {
+            return Err("prime (self) failed".to_string());
+        }
+        let prime_json: Value = serde_json::from_slice(&prime_self.stdout)
+            .map_err(|e| format!("prime --json invalid after metadata report: {e}"))?;
+        if prime_json["id"] != task_id {
+            return Err(format!("unexpected prime json id: {prime_json}"));
+        }
+        {
+            let g = herdr_state.lock().unwrap();
+            let last = g
+                .metadata_reports
+                .last()
+                .ok_or("prime in worker pane should report metadata")?;
+            if last["pane_id"] != pane_id || last["tokens"]["qm_task"] != task_id {
+                return Err(format!("unexpected prime metadata: {last}"));
+            }
+        }
+
+        // 6. Close task while worker pane stays live (cleanup skips live worker) -> pane refreshed to "closed".
+        herdr_state.lock().unwrap().metadata_reports.clear();
+        let close_out = run_cli(
+            &[
+                "close",
+                &task_id,
+                "--by-operator",
+                "--reason",
+                "verified manually",
+                "--json",
+            ],
+            None,
+            None,
+        );
+        if !close_out.status.success() {
+            return Err(format!(
+                "close failed: {}",
+                String::from_utf8_lossy(&close_out.stderr)
+            ));
+        }
+        {
+            let g = herdr_state.lock().unwrap();
+            let last = g
+                .metadata_reports
+                .last()
+                .ok_or("close should refresh lingering pane metadata")?;
+            if last["pane_id"] != pane_id
+                || last["tokens"]["qm_status"] != "closed"
+                || last["tokens"]["qm_state"] != "closed"
+            {
+                return Err(format!("unexpected close metadata: {last}"));
+            }
+        }
+
+        // 7. `herdr sync`: add an active scrolled pane + a non-QM pane + the lingering closed pane.
+        let active_out = run_cli(&["create", "Scrolled active task", "--json"], None, None);
+        let active_json: Value =
+            serde_json::from_slice(&active_out.stdout).map_err(|e| e.to_string())?;
+        let active_id = active_json["id"].as_str().unwrap().to_string();
+        {
+            let mut g = herdr_state.lock().unwrap();
+            g.agents.insert(
+                "w50:p1".to_string(),
+                json!({
+                    "name": active_id,
+                    "agent": "agy",
+                    "agent_status": "idle",
+                    "pane_id": "w50:p1",
+                    "tab_id": "w50:t1",
+                    "workspace_id": "w50"
+                }),
+            );
+            g.scrolled_panes.insert("w50:p1".to_string());
+            g.agents.insert(
+                "w60:p1".to_string(),
+                json!({
+                    "name": "unrelated-notes",
+                    "agent": "agy",
+                    "agent_status": "idle",
+                    "pane_id": "w60:p1",
+                    "tab_id": "w60:t1",
+                    "workspace_id": "w60"
+                }),
+            );
+            g.metadata_reports.clear();
+        }
+
+        let dry_out = run_cli(&["herdr", "sync", "--dry-run", "--json"], None, None);
+        if !dry_out.status.success() {
+            return Err(format!(
+                "herdr sync --dry-run failed: {}",
+                String::from_utf8_lossy(&dry_out.stderr)
+            ));
+        }
+        let dry: Value = serde_json::from_slice(&dry_out.stdout).map_err(|e| e.to_string())?;
+        if dry["dry_run"] != json!(true)
+            || dry["matched"] != json!(2)
+            || dry["unmatched"] != json!(1)
+            || dry["would_update"] != json!(1)
+            || dry["skipped"] != json!(1)
+            || !herdr_state.lock().unwrap().metadata_reports.is_empty()
+        {
+            return Err(format!("unexpected dry-run sync report: {dry}"));
+        }
+
+        let sync_out = run_cli(&["herdr", "sync", "--json"], None, None);
+        if !sync_out.status.success() {
+            return Err(format!(
+                "herdr sync failed: {}",
+                String::from_utf8_lossy(&sync_out.stderr)
+            ));
+        }
+        let synced: Value = serde_json::from_slice(&sync_out.stdout).map_err(|e| e.to_string())?;
+        if synced["updated"] != json!(1)
+            || synced["skipped"] != json!(1)
+            || synced["unmatched"] != json!(1)
+            || synced["failed"] != json!(0)
+        {
+            return Err(format!("unexpected live sync report: {synced}"));
+        }
+        let reports = herdr_state.lock().unwrap().metadata_reports.clone();
+        if reports.len() != 1 || reports[0]["pane_id"] != pane_id {
+            return Err(format!(
+                "expected exactly 1 pane metadata report for {pane_id}, got {reports:?}"
+            ));
+        }
+
+        Ok(())
+    })();
+
+    server_task.abort();
+    let _ = fs::remove_dir_all(&tmp);
+    let _ = admin
+        .execute("SELECT pg_advisory_unlock($1)", &[&CLI_TEST_LOCK_KEY])
+        .await;
+
+    if let Err(msg) = res {
+        panic!(
+            "pane_metadata_reporting_across_dispatch_prime_lifecycle_and_herdr_sync failed: {msg}"
+        );
+    }
+}

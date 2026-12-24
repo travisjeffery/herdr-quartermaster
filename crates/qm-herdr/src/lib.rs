@@ -17,8 +17,8 @@ pub use error::HerdrError;
 pub use protocol::{
     evaluate_agent_readiness, resolve_socket_path, AgentInfo, AgentReadiness, OpenedTab,
     OpenedWorkspace, PaneInfo, PaneProcessEntry, PaneProcessInfo, StartedAgent, TabInfo,
-    WorkspaceInfo, WorkspaceWorktreeInfo, WorktreeInfo, HERDR_SESSION_ENV, HERDR_SOCKET_PATH_ENV,
-    RPC_CLIENT_ID,
+    WorkspaceInfo, WorkspaceWorktreeInfo, WorktreeInfo, HERDR_PANE_ID_ENV, HERDR_SESSION_ENV,
+    HERDR_SOCKET_PATH_ENV, RPC_CLIENT_ID,
 };
 pub use runner::{
     is_transient_readiness_error, parse_env_var_from_proc_environ, start_and_deliver_prompt,

@@ -6,6 +6,7 @@
 
 mod cleanup;
 mod dispatch;
+mod herdr_metadata;
 mod messages;
 mod render;
 mod review;
@@ -22,6 +23,10 @@ use cleanup::{execute_cleanup_sweep, execute_cleanup_task, run_post_close_cleanu
 use dispatch::{
     execute_dispatch, execute_dispatch_attach, execute_focus, AttachDispatchRequest, CliError,
     DispatchRequest, GitWorktreePreparer,
+};
+use herdr_metadata::{
+    execute_herdr_sync, refresh_prime_pane_best_effort, refresh_task_panes_best_effort,
+    render_herdr_sync_report,
 };
 use messages::{
     execute_answer_message, execute_ask_question, execute_broadcast, execute_claim_file,
@@ -368,6 +373,21 @@ enum Command {
     Msg {
         #[command(subcommand)]
         action: MsgCommand,
+    },
+    /// Herdr integration helpers (sync pane metadata for live Quartermaster panes)
+    Herdr {
+        #[command(subcommand)]
+        action: HerdrCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum HerdrCommand {
+    /// Push current Quartermaster task metadata (`pane.report_metadata`) to all matching live Herdr panes
+    Sync {
+        /// Preview which live Herdr panes would be updated without calling `pane.report_metadata`
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -1137,6 +1157,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             let actor = resolve_actor(actor.as_deref());
             let writer = connect_writer_for_cli().await?;
             let updated = writer.set_status(&id, validated, &actor).await?;
+            let herdr_socket = load_optional_config().ok().and_then(|c| c.herdr_socket);
+            refresh_task_panes_best_effort(&writer, herdr_socket.as_deref(), &updated.id).await;
             let out = TaskStatusOutput {
                 id: updated.id,
                 status: updated.status,
@@ -1346,6 +1368,9 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         now: Some(now),
                     })
                     .await?;
+                let herdr_socket = load_optional_config().ok().and_then(|c| c.herdr_socket);
+                refresh_task_panes_best_effort(&writer, herdr_socket.as_deref(), &hold.task_id)
+                    .await;
                 if as_json {
                     print_json(&hold)?;
                 } else {
@@ -1357,6 +1382,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 let actor = resolve_actor(actor.as_deref());
                 let writer = connect_writer_for_cli().await?;
                 let cleared = writer.clear_hold(&id, &actor).await?;
+                let herdr_socket = load_optional_config().ok().and_then(|c| c.herdr_socket);
+                refresh_task_panes_best_effort(&writer, herdr_socket.as_deref(), &id).await;
                 let out = HoldClearOutput {
                     task_id: id,
                     cleared,
@@ -1623,13 +1650,15 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             // Strictly post-close, best-effort cleanup in the CLI layer after
             // any successful close (verified, attested, or operator) commits.
             // Never blocks, fails, or reopens the close.
+            let cfg = load_optional_config().unwrap_or_default();
             let cleanup = if res.closed {
-                let cfg = load_optional_config().unwrap_or_default();
                 let herdr = SocketHerdrBackend::from_env(cfg.herdr_socket.as_deref());
                 run_post_close_cleanup(&writer, &cfg, &herdr, &res.task_id, &actor).await
             } else {
                 None
             };
+            refresh_task_panes_best_effort(&writer, cfg.herdr_socket.as_deref(), &res.task_id)
+                .await;
 
             let closed = res.closed;
             let out = CloseCommandOutput {
@@ -1706,6 +1735,14 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             let data = store
                 .task_prime_data(&task_id, notes_limit, worker_task_env.as_deref())
                 .await?;
+
+            // Only tag the calling Herdr pane when this session IS that task's
+            // worker/reviewer (`$QUARTERMASTER_TASK == data.id`), never when an
+            // operator inspects another task from an unrelated pane.
+            if worker_task_env.as_deref() == Some(data.id.as_str()) {
+                let herdr_socket = load_optional_config().ok().and_then(|c| c.herdr_socket);
+                refresh_prime_pane_best_effort(herdr_socket.as_deref(), &data, verify).await;
+            }
 
             if skeleton {
                 let sk = build_evaluation_skeleton(&data.criteria);
@@ -2547,6 +2584,25 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     println!("{stdout}");
                 }
                 Ok(ExitCode::SUCCESS)
+            }
+        },
+
+        Command::Herdr { action } => match action {
+            HerdrCommand::Sync { dry_run } => {
+                let cfg = load_optional_config()?;
+                let store = Store::connect_env().await?;
+                let herdr = SocketHerdrBackend::from_env(cfg.herdr_socket.as_deref());
+                let report = execute_herdr_sync(&store, &herdr, dry_run).await?;
+                if as_json {
+                    print_json(&report)?;
+                } else {
+                    print!("{}", render_herdr_sync_report(&report));
+                }
+                if report.failed > 0 {
+                    Ok(ExitCode::FAILURE)
+                } else {
+                    Ok(ExitCode::SUCCESS)
+                }
             }
         },
     }

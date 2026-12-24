@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use qm_core::{is_valid_herdr_token_key, PaneMetadata, PANE_METADATA_MAX_TOKENS};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -453,6 +454,100 @@ impl HerdrSocketClient {
         }
         let out: Out = decode_result("pane.get", res)?;
         Ok(out.pane)
+    }
+
+    /// Returns true if the pane's terminal viewport is currently scrolled up
+    /// (`scroll.offset_from_bottom > 0`). Fails open (`Ok(false)`) when `pane.get`
+    /// is unsupported or returns no scroll metadata.
+    pub async fn pane_is_scrolled(&self, pane_id: &str) -> Result<bool, HerdrError> {
+        let trimmed = pane_id.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let res = match self
+            .call(
+                "pane.get",
+                json!({ "pane_id": trimmed }),
+                self.default_timeout,
+            )
+            .await
+        {
+            Ok(val) => val,
+            Err(HerdrError::Rpc { ref code, .. })
+                if code == "pane_not_found"
+                    || code == "unknown_method"
+                    || code == "method_not_found" =>
+            {
+                return Ok(false);
+            }
+            Err(err) => return Err(err),
+        };
+        let offset = res
+            .pointer("/pane/scroll/offset_from_bottom")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        Ok(offset > 0)
+    }
+
+    /// Reports display-only metadata (`pane.report_metadata`) for `pane_id`.
+    ///
+    /// Omits `ttl_ms` so task metadata persists across idle periods without
+    /// expiring. Token entries with `None` serialize as JSON `null` to clear
+    /// stale tokens on the pane.
+    pub async fn pane_report_metadata(
+        &self,
+        pane_id: &str,
+        metadata: &PaneMetadata,
+    ) -> Result<(), HerdrError> {
+        let trimmed_pane = pane_id.trim();
+        if trimmed_pane.is_empty() {
+            return Err(HerdrError::InvalidInput(
+                "pane.report_metadata requires a non-empty pane_id".to_string(),
+            ));
+        }
+        let trimmed_source = metadata.source.trim();
+        if trimmed_source.is_empty() {
+            return Err(HerdrError::InvalidInput(
+                "pane.report_metadata requires a non-empty source".to_string(),
+            ));
+        }
+        if metadata.tokens.len() > PANE_METADATA_MAX_TOKENS {
+            return Err(HerdrError::InvalidInput(format!(
+                "pane.report_metadata supports at most {PANE_METADATA_MAX_TOKENS} tokens"
+            )));
+        }
+        for key in metadata.tokens.keys() {
+            if !is_valid_herdr_token_key(key) {
+                return Err(HerdrError::InvalidInput(format!(
+                    "invalid Herdr metadata token key {key:?}"
+                )));
+            }
+        }
+
+        let mut params = serde_json::Map::new();
+        params.insert("pane_id".to_string(), json!(trimmed_pane));
+        params.insert("source".to_string(), json!(trimmed_source));
+        if let Some(ref title) = metadata.title {
+            if !title.trim().is_empty() {
+                params.insert("title".to_string(), json!(title));
+            }
+        }
+        if let Some(ref display_agent) = metadata.display_agent {
+            if !display_agent.trim().is_empty() {
+                params.insert("display_agent".to_string(), json!(display_agent));
+            }
+        }
+        if !metadata.tokens.is_empty() {
+            params.insert("tokens".to_string(), json!(metadata.tokens));
+        }
+        let _ = self
+            .call(
+                "pane.report_metadata",
+                Value::Object(params),
+                self.default_timeout,
+            )
+            .await?;
+        Ok(())
     }
 
     pub async fn pane_process_info(&self, pane_id: &str) -> Result<PaneProcessInfo, HerdrError> {

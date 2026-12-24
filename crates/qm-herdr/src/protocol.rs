@@ -5,6 +5,7 @@ use serde_json::Value;
 
 pub const HERDR_SOCKET_PATH_ENV: &str = "HERDR_SOCKET_PATH";
 pub const HERDR_SESSION_ENV: &str = "HERDR_SESSION";
+pub const HERDR_PANE_ID_ENV: &str = "HERDR_PANE_ID";
 pub const RPC_CLIENT_ID: &str = "quartermaster";
 
 /// Resolves the local Herdr Unix socket path using Herdr's lookup order:
