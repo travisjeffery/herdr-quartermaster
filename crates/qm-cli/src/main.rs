@@ -12,7 +12,7 @@ mod review;
 mod store_ops;
 
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::SystemTime;
@@ -25,8 +25,9 @@ use dispatch::{
 };
 use messages::{
     execute_answer_message, execute_ask_question, execute_broadcast, execute_claim_file,
-    execute_handoff, execute_pickup_handoff, execute_propose_interface, execute_release_file_claim,
-    execute_send_tell,
+    execute_handoff, execute_msg_hook, execute_pickup_handoff, execute_propose_interface,
+    execute_release_file_claim, execute_send_tell, read_inbox_dirty_snapshot,
+    sync_inbox_dirty_after_drain,
 };
 use qm_herdr::SocketHerdrBackend;
 use qm_store::{
@@ -36,11 +37,11 @@ use qm_store::{
     resolve_worktree_root, validate_writable_status, AnswerMessageInput, AskQuestionInput,
     AttestCloseInput, BroadcastInput, ClaimTaskInput, CleanupTrigger, CloseResult, ConnectConfig,
     CreateTaskInput, DispatchMode, DomainError, EvaluateCloseInput, FileClaimInput, HandoffInput,
-    InterfaceProposalInput, LeaseAcquireInput, LeaseReleaseInput, LeaseRenewInput,
-    OperatorCloseInput, PickupHandoffInput, QmConfig, ReleaseFileClaimInput, ReviewAskInput,
-    ReviewVerdictInput, SendTellInput, SetHoldInput, Store, StoreError, TaskCleanupReport,
-    TaskListFilter, UnclaimTaskInput, WeakCriteriaCloseInput, WeakCriteriaInput, WorkerIdentity,
-    WriteStore, DEFAULT_PG_DB, DEFAULT_PRIME_NOTES_LIMIT, DEFAULT_REVIEWER_ROLE,
+    HookClient, HookEvent, InterfaceProposalInput, LeaseAcquireInput, LeaseReleaseInput,
+    LeaseRenewInput, OperatorCloseInput, PickupHandoffInput, QmConfig, ReleaseFileClaimInput,
+    ReviewAskInput, ReviewVerdictInput, SendTellInput, SetHoldInput, Store, StoreError,
+    TaskCleanupReport, TaskListFilter, UnclaimTaskInput, WeakCriteriaCloseInput, WeakCriteriaInput,
+    WorkerIdentity, WriteStore, DEFAULT_PG_DB, DEFAULT_PRIME_NOTES_LIMIT, DEFAULT_REVIEWER_ROLE,
     MAX_CLOSE_INPUT_BYTES, QM_CONFIG_ENV, QM_WORKER_TASK_ENV,
 };
 use render::{
@@ -52,10 +53,10 @@ use render::{
     render_leases, render_message_detail, render_message_output, render_messages_list,
     render_post_close_cleanup, render_prime, render_review_ask_output, render_review_loop_detail,
     render_review_loop_summaries, render_review_start_output, render_review_verdict_output,
-    render_schedules, render_settle_report, render_status_change, render_task_detail, render_tasks,
-    render_unclaimed, render_verification_state, render_verify_prime, render_workflow_prime,
-    DepChangeOutput, DoctorConnection, DoctorReport, HoldClearOutput, LabelChangeOutput,
-    TaskClaimOutput, TaskStatusOutput,
+    render_schedules, render_settle_report, render_status_change, render_steer_drain_result,
+    render_task_detail, render_tasks, render_unclaimed, render_verification_state,
+    render_verify_prime, render_workflow_prime, DepChangeOutput, DoctorConnection, DoctorReport,
+    HoldClearOutput, LabelChangeOutput, TaskClaimOutput, TaskStatusOutput,
 };
 use review::{
     execute_review_ask, execute_review_start, execute_review_verdict, ReviewStartRequest,
@@ -495,6 +496,9 @@ enum MsgCommand {
         /// Sender actor identity
         #[arg(long)]
         actor: Option<String>,
+        /// Mark urgent so PreToolUse hooks deny the worker's next tool call with this steer
+        #[arg(long)]
+        urgent: bool,
         /// Skip the optional one-line Herdr doorbell
         #[arg(long)]
         no_doorbell: bool,
@@ -518,6 +522,9 @@ enum MsgCommand {
         /// Asking actor identity
         #[arg(long)]
         actor: Option<String>,
+        /// Mark urgent so PreToolUse hooks intercept the recipient's next tool call
+        #[arg(long)]
+        urgent: bool,
         /// Skip the optional one-line Herdr doorbell
         #[arg(long)]
         no_doorbell: bool,
@@ -544,6 +551,9 @@ enum MsgCommand {
         /// Proposing actor identity
         #[arg(long)]
         actor: Option<String>,
+        /// Mark urgent so PreToolUse hooks intercept the recipient's next tool call
+        #[arg(long)]
+        urgent: bool,
         /// Skip the optional one-line Herdr doorbell
         #[arg(long)]
         no_doorbell: bool,
@@ -558,6 +568,9 @@ enum MsgCommand {
         /// Answering actor identity
         #[arg(long)]
         actor: Option<String>,
+        /// Mark answer urgent so PreToolUse hooks intercept the asker's next tool call
+        #[arg(long)]
+        urgent: bool,
         /// Skip the optional one-line Herdr doorbell to the asker/reviewer
         #[arg(long)]
         no_doorbell: bool,
@@ -586,6 +599,9 @@ enum MsgCommand {
         /// Sender actor identity
         #[arg(long)]
         actor: Option<String>,
+        /// Mark urgent so PreToolUse hooks intercept active descendant workers
+        #[arg(long)]
+        urgent: bool,
         /// Also ring the plan task's pane if live (off by default for broadcasts)
         #[arg(long)]
         doorbell: bool,
@@ -660,6 +676,9 @@ enum MsgCommand {
         /// Sending actor identity
         #[arg(long)]
         actor: Option<String>,
+        /// Mark urgent so PreToolUse hooks intercept the recipient's next tool call
+        #[arg(long)]
+        urgent: bool,
         /// Skip the optional one-line Herdr doorbell
         #[arg(long)]
         no_doorbell: bool,
@@ -700,6 +719,32 @@ enum MsgCommand {
         /// Optional task ID filter (omit to settle all overdue messages)
         #[arg(long)]
         task: Option<String>,
+    },
+    /// Atomically drain undelivered mid-turn messages for a task (marks hook-delivered)
+    Drain {
+        /// Task identifier (defaults to $QUARTERMASTER_TASK)
+        task: Option<String>,
+        /// Only drain urgent messages (leaving normal ones pending)
+        #[arg(long)]
+        urgent_only: bool,
+        /// Caller actor identity (defaults to $QUARTERMASTER_ACTOR)
+        #[arg(long)]
+        actor: Option<String>,
+    },
+    /// Fast-path, fail-open harness hook adapter for mid-turn steering (claude, codex, agy)
+    Hook {
+        /// Harness client (`claude`, `codex`, or `agy`)
+        #[arg(long)]
+        client: String,
+        /// Hook event (`pre-tool-use`, `post-tool-use`, or `pre-invocation`)
+        #[arg(long)]
+        event: String,
+        /// Optional task ID override (defaults to $QUARTERMASTER_TASK)
+        #[arg(long)]
+        task: Option<String>,
+        /// Optional actor override (defaults to $QUARTERMASTER_ACTOR)
+        #[arg(long)]
+        actor: Option<String>,
     },
 }
 
@@ -2047,6 +2092,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 text,
                 from_task,
                 actor,
+                urgent,
                 no_doorbell,
             } => {
                 let cfg = load_optional_config()?;
@@ -2060,6 +2106,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         from_task_id: resolve_optional_from_task(from_task.as_deref()),
                         from_actor: resolve_actor(actor.as_deref()),
                         body: text.join(" "),
+                        urgent,
                         now: None,
                     },
                     !no_doorbell,
@@ -2079,6 +2126,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 within,
                 from_task,
                 actor,
+                urgent,
                 no_doorbell,
             } => {
                 let within_seconds = match within {
@@ -2101,6 +2149,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         question: question.join(" "),
                         default_action: default,
                         within_seconds,
+                        urgent,
                         now: None,
                     },
                     !no_doorbell,
@@ -2121,6 +2170,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 within,
                 from_task,
                 actor,
+                urgent,
                 no_doorbell,
             } => {
                 let within_seconds = match within {
@@ -2144,6 +2194,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         location: at,
                         default_action: default,
                         within_seconds,
+                        urgent,
                         now: None,
                     },
                     !no_doorbell,
@@ -2160,6 +2211,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 id,
                 answer,
                 actor,
+                urgent,
                 no_doorbell,
             } => {
                 let cfg = load_optional_config()?;
@@ -2172,6 +2224,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         message_id: id,
                         actor: resolve_actor(actor.as_deref()),
                         answer: answer.join(" "),
+                        urgent,
                         now: None,
                     },
                     !no_doorbell,
@@ -2202,6 +2255,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 ttl,
                 from_task,
                 actor,
+                urgent,
                 doorbell,
             } => {
                 let ttl_seconds = match ttl {
@@ -2223,6 +2277,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         from_actor: resolve_actor(actor.as_deref()),
                         body: text.join(" "),
                         ttl_seconds,
+                        urgent,
                         now: None,
                     },
                     doorbell,
@@ -2318,6 +2373,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 within,
                 from_task,
                 actor,
+                urgent,
                 no_doorbell,
             } => {
                 let within_seconds = match within {
@@ -2345,6 +2401,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         head_sha: head,
                         worktree_path: worktree,
                         within_seconds,
+                        urgent,
                         now: None,
                     },
                     !no_doorbell,
@@ -2411,6 +2468,83 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     print_json(&report)?;
                 } else {
                     print!("{}", render_settle_report(&report));
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            MsgCommand::Drain {
+                task,
+                urgent_only,
+                actor,
+            } => {
+                let task_id = resolve_lease_task(task.as_deref())?;
+                let caller_actor = actor
+                    .or_else(|| std::env::var("QUARTERMASTER_ACTOR").ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let state_dir = default_state_dir().ok();
+                let before = state_dir
+                    .as_deref()
+                    .and_then(|d| read_inbox_dirty_snapshot(d, &task_id));
+                let writer = connect_writer_for_cli().await?;
+                let res = writer
+                    .drain_hook_messages(
+                        &task_id,
+                        caller_actor.as_deref(),
+                        urgent_only,
+                        "cli",
+                        "drain",
+                        None,
+                    )
+                    .await?;
+                if let Some(ref dir) = state_dir {
+                    sync_inbox_dirty_after_drain(dir, &task_id, before.as_ref(), &res);
+                }
+                if as_json {
+                    print_json(&res)?;
+                } else {
+                    print!("{}", render_steer_drain_result(&res));
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            MsgCommand::Hook {
+                client,
+                event,
+                task,
+                actor,
+            } => {
+                if !io::stdin().is_terminal() {
+                    let _ = io::copy(&mut io::stdin().take(65_536), &mut io::sink());
+                }
+                let client = HookClient::parse(&client)?;
+                let event = HookEvent::parse(&event)?;
+                let resolved_task = task
+                    .or_else(|| std::env::var(QM_WORKER_TASK_ENV).ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let resolved_actor = actor
+                    .or_else(|| std::env::var("QUARTERMASTER_ACTOR").ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let state_dir = match default_state_dir() {
+                    Ok(dir) => dir,
+                    Err(_) => {
+                        let out = qm_store::render_hook_noop(client, event);
+                        if let Some(stdout) = out.stdout {
+                            println!("{stdout}");
+                        }
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                };
+                let out = execute_msg_hook(
+                    client,
+                    event,
+                    resolved_task.as_deref(),
+                    resolved_actor.as_deref(),
+                    &state_dir,
+                )
+                .await;
+                if let Some(stdout) = out.stdout {
+                    println!("{stdout}");
                 }
                 Ok(ExitCode::SUCCESS)
             }

@@ -9,17 +9,20 @@ use qm_core::{
     AskQuestionInput, BroadcastInput, DomainError, FileClaimInput, FileClaimResult, HandoffInput,
     InterfaceProposalInput, LeaseAcquireInput, LeaseReleaseInput, Message, PickupHandoffInput,
     PrimeSiblingInbox, ReleaseFileClaimInput, SendTellInput, SettleMessagesReport,
-    SiblingActivityItem, BROADCAST_DEFAULT_TTL_SECS, BROADCAST_MAX_TTL_SECS,
-    BROADCAST_MIN_TTL_SECS, DEFAULT_PRIME_SIBLING_LIMIT, EVENT_MESSAGE_ACKNOWLEDGED,
-    EVENT_MESSAGE_ANSWERED, EVENT_MESSAGE_DEFAULTED, EVENT_MESSAGE_EXPIRED,
-    EVENT_MESSAGE_PICKED_UP, EVENT_MESSAGE_SENT, EVENT_MESSAGE_WITHDRAWN,
-    FILE_CLAIM_DEFAULT_TTL_SECS, HANDOFF_DEFAULT_WITHIN_SECS, HANDOFF_MAX_WITHIN_SECS,
-    LEASE_STATE_HELD, MESSAGE_MAX_ANSWER_CHARS, MESSAGE_MAX_BODY_CHARS, MESSAGE_MAX_DEFAULT_CHARS,
+    SiblingActivityItem, SteerDrainResult, SteerItem, BROADCAST_DEFAULT_TTL_SECS,
+    BROADCAST_MAX_TTL_SECS, BROADCAST_MIN_TTL_SECS, DEFAULT_PRIME_SIBLING_LIMIT,
+    EVENT_MESSAGE_ACKNOWLEDGED, EVENT_MESSAGE_ANSWERED, EVENT_MESSAGE_DEFAULTED,
+    EVENT_MESSAGE_EXPIRED, EVENT_MESSAGE_HOOK_DELIVERED, EVENT_MESSAGE_PICKED_UP,
+    EVENT_MESSAGE_SENT, EVENT_MESSAGE_WITHDRAWN, FILE_CLAIM_DEFAULT_TTL_SECS,
+    HANDOFF_DEFAULT_WITHIN_SECS, HANDOFF_MAX_WITHIN_SECS, LEASE_STATE_HELD,
+    MESSAGE_MAX_ANSWER_CHARS, MESSAGE_MAX_BODY_CHARS, MESSAGE_MAX_DEFAULT_CHARS,
     MSG_KIND_BROADCAST, MSG_KIND_FILE_CLAIM, MSG_KIND_HANDOFF, MSG_KIND_INTERFACE_PROPOSAL,
-    MSG_KIND_QUESTION, MSG_KIND_REVIEW_QUESTION, MSG_KIND_TELL, MSG_STATE_ACKNOWLEDGED,
-    MSG_STATE_ANSWERED, MSG_STATE_DEFAULTED, MSG_STATE_EXPIRED, MSG_STATE_GRANTED, MSG_STATE_OPEN,
-    MSG_STATE_PICKED_UP, MSG_STATE_WITHDRAWN, QUESTION_DEFAULT_WITHIN_SECS,
-    QUESTION_MAX_WITHIN_SECS, QUESTION_MIN_WITHIN_SECS,
+    MSG_KIND_QUESTION, MSG_KIND_REVIEW_QUESTION, MSG_KIND_TELL,
+    MSG_META_ANSWER_HOOK_DELIVERED_BY_TASK, MSG_META_ANSWER_URGENT,
+    MSG_META_HOOK_DELIVERED_BY_TASK, MSG_META_URGENT, MSG_STATE_ACKNOWLEDGED, MSG_STATE_ANSWERED,
+    MSG_STATE_DEFAULTED, MSG_STATE_EXPIRED, MSG_STATE_GRANTED, MSG_STATE_OPEN, MSG_STATE_PICKED_UP,
+    MSG_STATE_WITHDRAWN, QUESTION_DEFAULT_WITHIN_SECS, QUESTION_MAX_WITHIN_SECS,
+    QUESTION_MIN_WITHIN_SECS,
 };
 use serde_json::{json, Value};
 use tokio_postgres::{IsolationLevel, Row, Transaction};
@@ -147,6 +150,11 @@ impl WriteStore {
         let _ = settle_overdue_messages_tx(&tx, Some(&touch), now).await?;
 
         let msg_id = mint_protocol_id("msg")?;
+        let metadata = if input.urgent {
+            json!({ MSG_META_URGENT: true })
+        } else {
+            json!({})
+        };
         let msg = insert_message_tx(
             &tx,
             InsertMessageParams {
@@ -163,7 +171,7 @@ impl WriteStore {
                 lease_resource: "",
                 lease_id: "",
                 round_key: "",
-                metadata: &json!({}),
+                metadata: &metadata,
                 now,
             },
         )
@@ -179,6 +187,7 @@ impl WriteStore {
                 "kind": MSG_KIND_TELL,
                 "from_task_id": from_task_id,
                 "to_task_id": to_task_id,
+                "urgent": input.urgent,
             }),
             now,
         )
@@ -232,6 +241,10 @@ impl WriteStore {
         let _ = settle_overdue_messages_tx(&tx, Some(&touch), now).await?;
 
         let msg_id = mint_protocol_id("msg")?;
+        let mut metadata = json!({ "within_seconds": within });
+        if input.urgent {
+            metadata[MSG_META_URGENT] = Value::Bool(true);
+        }
         let msg = insert_message_tx(
             &tx,
             InsertMessageParams {
@@ -248,7 +261,7 @@ impl WriteStore {
                 lease_resource: "",
                 lease_id: "",
                 round_key: "",
-                metadata: &json!({ "within_seconds": within }),
+                metadata: &metadata,
                 now,
             },
         )
@@ -265,6 +278,7 @@ impl WriteStore {
                 "from_task_id": from_task_id,
                 "to_task_id": to_task_id,
                 "deadline_at": format_system_time_rfc3339(deadline_at),
+                "urgent": input.urgent,
             }),
             now,
         )
@@ -323,6 +337,13 @@ impl WriteStore {
         let _ = settle_overdue_messages_tx(&tx, Some(&touch), now).await?;
 
         let msg_id = mint_protocol_id("msg")?;
+        let mut metadata = json!({
+            "location": location,
+            "within_seconds": within,
+        });
+        if input.urgent {
+            metadata[MSG_META_URGENT] = Value::Bool(true);
+        }
         let msg = insert_message_tx(
             &tx,
             InsertMessageParams {
@@ -339,10 +360,7 @@ impl WriteStore {
                 lease_resource: "",
                 lease_id: "",
                 round_key: "",
-                metadata: &json!({
-                    "location": location,
-                    "within_seconds": within,
-                }),
+                metadata: &metadata,
                 now,
             },
         )
@@ -360,6 +378,7 @@ impl WriteStore {
                 "to_task_id": to_task_id,
                 "location": location,
                 "deadline_at": format_system_time_rfc3339(deadline_at),
+                "urgent": input.urgent,
             }),
             now,
         )
@@ -479,18 +498,41 @@ impl WriteStore {
 
         match state.as_str() {
             MSG_STATE_OPEN => {
-                tx.execute(
-                    "UPDATE qm.messages \
-                     SET state = $2, answer_body = $3, answered_by = $4, \
-                         answered_at = $5, settled_at = $5, updated_at = $5 \
-                     WHERE id = $1",
-                    &[&msg_id, &MSG_STATE_ANSWERED, &answer, &actor, &now],
-                )
-                .await
-                .map_err(|source| StoreError::Query {
-                    context: "record in-time message answer",
-                    source,
-                })?;
+                if input.urgent {
+                    tx.execute(
+                        "UPDATE qm.messages \
+                         SET state = $2, answer_body = $3, answered_by = $4, \
+                             answered_at = $5, settled_at = $5, updated_at = $5, \
+                             metadata = jsonb_set(metadata, ARRAY[$6::text], 'true'::jsonb, true) \
+                         WHERE id = $1",
+                        &[
+                            &msg_id,
+                            &MSG_STATE_ANSWERED,
+                            &answer,
+                            &actor,
+                            &now,
+                            &MSG_META_ANSWER_URGENT,
+                        ],
+                    )
+                    .await
+                    .map_err(|source| StoreError::Query {
+                        context: "record urgent in-time message answer",
+                        source,
+                    })?;
+                } else {
+                    tx.execute(
+                        "UPDATE qm.messages \
+                         SET state = $2, answer_body = $3, answered_by = $4, \
+                             answered_at = $5, settled_at = $5, updated_at = $5 \
+                         WHERE id = $1",
+                        &[&msg_id, &MSG_STATE_ANSWERED, &answer, &actor, &now],
+                    )
+                    .await
+                    .map_err(|source| StoreError::Query {
+                        context: "record in-time message answer",
+                        source,
+                    })?;
+                }
                 append_event_tx(
                     &tx,
                     EVENT_MESSAGE_ANSWERED,
@@ -502,6 +544,7 @@ impl WriteStore {
                         "late": false,
                         "to_task_id": to_task_id,
                         "from_task_id": from_task_id,
+                        "urgent": input.urgent,
                     }),
                     now,
                 )
@@ -514,18 +557,34 @@ impl WriteStore {
                         "message {msg_id} already defaulted and already received a late answer"
                     )));
                 }
-                tx.execute(
-                    "UPDATE qm.messages \
-                     SET late_answer_body = $2, late_answered_by = $3, \
-                         late_answered_at = $4, updated_at = $4 \
-                     WHERE id = $1",
-                    &[&msg_id, &answer, &actor, &now],
-                )
-                .await
-                .map_err(|source| StoreError::Query {
-                    context: "record late answer after default",
-                    source,
-                })?;
+                if input.urgent {
+                    tx.execute(
+                        "UPDATE qm.messages \
+                         SET late_answer_body = $2, late_answered_by = $3, \
+                             late_answered_at = $4, updated_at = $4, \
+                             metadata = jsonb_set(metadata, ARRAY[$5::text], 'true'::jsonb, true) \
+                         WHERE id = $1",
+                        &[&msg_id, &answer, &actor, &now, &MSG_META_ANSWER_URGENT],
+                    )
+                    .await
+                    .map_err(|source| StoreError::Query {
+                        context: "record urgent late answer after default",
+                        source,
+                    })?;
+                } else {
+                    tx.execute(
+                        "UPDATE qm.messages \
+                         SET late_answer_body = $2, late_answered_by = $3, \
+                             late_answered_at = $4, updated_at = $4 \
+                         WHERE id = $1",
+                        &[&msg_id, &answer, &actor, &now],
+                    )
+                    .await
+                    .map_err(|source| StoreError::Query {
+                        context: "record late answer after default",
+                        source,
+                    })?;
+                }
                 append_event_tx(
                     &tx,
                     EVENT_MESSAGE_ANSWERED,
@@ -537,6 +596,7 @@ impl WriteStore {
                         "late": true,
                         "to_task_id": to_task_id,
                         "from_task_id": from_task_id,
+                        "urgent": input.urgent,
                     }),
                     now,
                 )
@@ -763,6 +823,10 @@ impl WriteStore {
         let _ = settle_overdue_messages_tx(&tx, Some(&touch), now).await?;
 
         let msg_id = mint_protocol_id("msg")?;
+        let mut metadata = json!({ "ttl_seconds": ttl });
+        if input.urgent {
+            metadata[MSG_META_URGENT] = Value::Bool(true);
+        }
         let msg = insert_message_tx(
             &tx,
             InsertMessageParams {
@@ -779,7 +843,7 @@ impl WriteStore {
                 lease_resource: "",
                 lease_id: "",
                 round_key: "",
-                metadata: &json!({ "ttl_seconds": ttl }),
+                metadata: &metadata,
                 now,
             },
         )
@@ -800,6 +864,7 @@ impl WriteStore {
                 "plan_task_id": plan_task_id,
                 "from_task_id": from_task_id,
                 "expires_at": expires_str,
+                "urgent": input.urgent,
             }),
             now,
         )
@@ -1057,7 +1122,7 @@ impl WriteStore {
         let _ = settle_overdue_messages_tx(&tx, Some(&touch), now).await?;
 
         let msg_id = mint_protocol_id("msg")?;
-        let metadata = json!({
+        let mut metadata = json!({
             "proven": proven,
             "unproven": unproven,
             "stopped_at": stopped_at,
@@ -1066,6 +1131,9 @@ impl WriteStore {
             "worktree_path": input.worktree_path.as_deref().map(str::trim).filter(|s| !s.is_empty()),
             "within_seconds": within,
         });
+        if input.urgent {
+            metadata[MSG_META_URGENT] = Value::Bool(true);
+        }
         let msg = insert_message_tx(
             &tx,
             InsertMessageParams {
@@ -1099,6 +1167,7 @@ impl WriteStore {
                 "from_task_id": from_task_id,
                 "to_task_id": to_task_id,
                 "deadline_at": format_system_time_rfc3339(deadline_at),
+                "urgent": input.urgent,
             }),
             now,
         )
@@ -1212,6 +1281,424 @@ impl WriteStore {
             source,
         })?;
         Ok(updated)
+    }
+
+    /// Returns all non-closed task IDs in the subtree rooted at `plan_task_id`
+    /// (including `plan_task_id` itself when non-closed), so broadcasts can arm
+    /// inbox dirty flags for every active child worker.
+    pub async fn active_descendant_task_ids(
+        &self,
+        plan_task_id: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let plan_task_id = require_task_id(plan_task_id, "plan task id")?;
+        let client = self.get_conn().await?;
+        let rows = client
+            .query(
+                "WITH RECURSIVE subtree(id, status, depth) AS ( \
+                     SELECT id, status, 0 FROM qm.tasks WHERE id = $1 \
+                     UNION ALL \
+                     SELECT t.id, t.status, s.depth + 1 \
+                     FROM subtree s \
+                     JOIN qm.tasks t ON t.parent_id = s.id \
+                     WHERE s.depth < 32 \
+                 ) \
+                 SELECT DISTINCT id FROM subtree WHERE status <> 'closed' ORDER BY id ASC",
+                &[&plan_task_id],
+            )
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "load active descendant task ids for broadcast",
+                source,
+            })?;
+        Ok(rows.into_iter().map(|r| r.get(0)).collect())
+    }
+
+    /// Atomically drains undelivered mid-turn hook messages (and question
+    /// answers) for `task_id`, marking drained rows delivered per-task in
+    /// `qm.messages.metadata` while keeping their lifecycle `state` intact.
+    ///
+    /// When `urgent_only` is true (`PreToolUse`), only urgent items are drained
+    /// and `remaining_pending` indicates whether non-urgent items still await
+    /// `PostToolUse` / `PreInvocation`.
+    pub async fn drain_hook_messages(
+        &self,
+        task_id: &str,
+        actor: Option<&str>,
+        urgent_only: bool,
+        client_name: &str,
+        event_name: &str,
+        now: Option<SystemTime>,
+    ) -> Result<SteerDrainResult, StoreError> {
+        self.drain_or_mark_hook_messages(
+            task_id,
+            actor,
+            urgent_only,
+            client_name,
+            event_name,
+            true,
+            now,
+        )
+        .await
+    }
+
+    /// Marks currently pending messages for `task_id` as already delivered via
+    /// the initial `dispatch` prime brief so the first tool call after launch
+    /// does not echo messages the worker just read at startup.
+    pub async fn mark_brief_messages_hook_delivered(
+        &self,
+        task_id: &str,
+        actor: Option<&str>,
+        now: Option<SystemTime>,
+    ) -> Result<usize, StoreError> {
+        let res = self
+            .drain_or_mark_hook_messages(task_id, actor, false, "dispatch", "prime", false, now)
+            .await?;
+        Ok(res.items.len())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn drain_or_mark_hook_messages(
+        &self,
+        task_id: &str,
+        actor: Option<&str>,
+        urgent_only: bool,
+        client_name: &str,
+        event_name: &str,
+        emit_event: bool,
+        now: Option<SystemTime>,
+    ) -> Result<SteerDrainResult, StoreError> {
+        let task_id = require_task_id(task_id, "task id")?;
+        let caller_actor = actor.map(str::trim).unwrap_or("").to_string();
+        let now = truncate_to_micros(now.unwrap_or_else(SystemTime::now));
+        let now_str = format_system_time_rfc3339(now);
+
+        let mut client = self.get_conn().await?;
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "begin drain_hook_messages transaction",
+                source,
+            })?;
+
+        verify_task_exists_tx(&tx, &task_id).await?;
+        let _ = settle_overdue_messages_tx(&tx, Some(&[task_id.as_str()]), now).await?;
+
+        // Walk ancestor chain for plan broadcasts and handoffs.
+        let ancestor_rows = tx
+            .query(
+                "WITH RECURSIVE ancestors(id, depth) AS ( \
+                     SELECT id, 0 FROM qm.tasks WHERE id = $1 \
+                     UNION ALL \
+                     SELECT t.parent_id, a.depth + 1 \
+                     FROM ancestors a \
+                     JOIN qm.tasks t ON t.id = a.id \
+                     WHERE t.parent_id IS NOT NULL AND a.depth < 32 \
+                 ) \
+                 SELECT id FROM ancestors ORDER BY depth ASC",
+                &[&task_id],
+            )
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "walk ancestor chain for hook message drain",
+                source,
+            })?;
+        let ancestor_ids: Vec<String> = ancestor_rows.into_iter().map(|r| r.get(0)).collect();
+
+        struct DrainCandidate {
+            item: SteerItem,
+            meta_key: &'static str,
+            delivery_key: String,
+        }
+
+        let mut candidates: Vec<DrainCandidate> = Vec::new();
+        let mut seen_keys: HashSet<(String, &'static str)> = HashSet::new();
+
+        // 1. Direct inbound open messages, ancestor broadcasts, and ancestor handoffs.
+        let inbound_sql = format!(
+            "SELECT {SELECT_MESSAGE_COLS} \
+             FROM qm.messages m \
+             JOIN qm.tasks t ON t.id = m.to_task_id \
+             WHERE ( \
+                 (m.to_task_id = $1 \
+                  AND m.kind IN ('tell','question','review_question','interface_proposal','handoff') \
+                  AND m.state = 'open') \
+                 OR (m.kind = 'broadcast' AND m.state = 'open' AND m.to_task_id = ANY($2)) \
+                 OR (m.kind = 'handoff' AND m.state IN ('open','expired') AND m.to_task_id = ANY($2)) \
+             ) \
+             AND NOT (COALESCE(m.metadata -> $3::text, '{{}}'::jsonb) ? $1) \
+             ORDER BY m.created_at ASC, m.id ASC \
+             FOR UPDATE OF m"
+        );
+        let inbound_rows = tx
+            .query(
+                &inbound_sql,
+                &[&task_id, &ancestor_ids, &MSG_META_HOOK_DELIVERED_BY_TASK],
+            )
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "lock inbound undelivered hook messages",
+                source,
+            })?;
+
+        for row in &inbound_rows {
+            let msg = scan_message(row, now)?;
+            if msg.kind == MSG_KIND_BROADCAST && msg.effective_state != MSG_STATE_OPEN {
+                continue;
+            }
+            if msg.kind != MSG_KIND_HANDOFF && msg.effective_state != MSG_STATE_OPEN {
+                continue;
+            }
+            // Do not echo a reviewer's own question back to the reviewer pane,
+            // or a task's own message back to the same actor on the same task.
+            if !caller_actor.is_empty()
+                && msg.from_actor == caller_actor
+                && (msg.kind == MSG_KIND_REVIEW_QUESTION
+                    || msg.from_task_id.as_deref() == Some(task_id.as_str()))
+            {
+                continue;
+            }
+            if !seen_keys.insert((msg.id.clone(), MSG_META_HOOK_DELIVERED_BY_TASK)) {
+                continue;
+            }
+            candidates.push(DrainCandidate {
+                item: SteerItem {
+                    message_id: msg.id.clone(),
+                    kind: msg.kind.clone(),
+                    is_answer: false,
+                    urgent: msg.urgent,
+                    from_label: message_sender_label(&msg),
+                    to_task_id: msg.to_task_id.clone(),
+                    body: msg.body.clone(),
+                    default_action: msg.default_action.clone(),
+                    deadline_at: msg.deadline_at.clone(),
+                    created_at: msg.created_at.clone(),
+                },
+                meta_key: MSG_META_HOOK_DELIVERED_BY_TASK,
+                delivery_key: task_id.clone(),
+            });
+        }
+
+        // 2. Answers (and late answers) to questions/proposals asked by `task_id`
+        //    or review questions authored by `caller_actor` on `task_id`.
+        let review_delivery_key = if caller_actor.is_empty() {
+            task_id.clone()
+        } else {
+            format!("{task_id}:{caller_actor}")
+        };
+        let answers_sql = format!(
+            "SELECT {SELECT_MESSAGE_COLS} \
+             FROM qm.messages m \
+             JOIN qm.tasks t ON t.id = m.to_task_id \
+             WHERE m.kind IN ('question','review_question','interface_proposal') \
+               AND (m.state = 'answered' OR m.late_answered_at IS NOT NULL) \
+               AND ( \
+                   (m.from_task_id = $1 \
+                    AND NOT (COALESCE(m.metadata -> $3::text, '{{}}'::jsonb) ? $1)) \
+                   OR (m.to_task_id = $1 AND m.kind = 'review_question' \
+                       AND $2::text <> '' AND m.from_actor = $2::text \
+                       AND NOT (COALESCE(m.metadata -> $3::text, '{{}}'::jsonb) ? $4::text)) \
+               ) \
+             ORDER BY COALESCE(m.late_answered_at, m.answered_at, m.updated_at) ASC, m.id ASC \
+             FOR UPDATE OF m"
+        );
+        let answer_rows = tx
+            .query(
+                &answers_sql,
+                &[
+                    &task_id,
+                    &caller_actor,
+                    &MSG_META_ANSWER_HOOK_DELIVERED_BY_TASK,
+                    &review_delivery_key,
+                ],
+            )
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "lock undelivered hook message answers",
+                source,
+            })?;
+
+        for row in &answer_rows {
+            let msg = scan_message(row, now)?;
+            let is_reviewer_delivery = msg.kind == MSG_KIND_REVIEW_QUESTION
+                && msg.to_task_id == task_id
+                && !caller_actor.is_empty()
+                && msg.from_actor == caller_actor;
+            let delivery_key = if is_reviewer_delivery {
+                review_delivery_key.clone()
+            } else {
+                task_id.clone()
+            };
+            if !seen_keys.insert((msg.id.clone(), MSG_META_ANSWER_HOOK_DELIVERED_BY_TASK)) {
+                continue;
+            }
+            let (answer_text, answerer) = if !msg.answer_body.is_empty() {
+                (
+                    format!(
+                        "Re: {}\nAnswer: {}",
+                        first_line_preview(&msg.body, 140),
+                        msg.answer_body
+                    ),
+                    if msg.answered_by.is_empty() {
+                        msg.to_task_id.clone()
+                    } else {
+                        msg.answered_by.clone()
+                    },
+                )
+            } else {
+                (
+                    format!(
+                        "Re: {}\nLate answer (after default): {}",
+                        first_line_preview(&msg.body, 140),
+                        msg.late_answer_body
+                    ),
+                    if msg.late_answered_by.is_empty() {
+                        msg.to_task_id.clone()
+                    } else {
+                        msg.late_answered_by.clone()
+                    },
+                )
+            };
+            let answer_urgent = msg
+                .metadata
+                .get(MSG_META_ANSWER_URGENT)
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            candidates.push(DrainCandidate {
+                item: SteerItem {
+                    message_id: msg.id.clone(),
+                    kind: msg.kind.clone(),
+                    is_answer: true,
+                    urgent: answer_urgent,
+                    from_label: answerer,
+                    to_task_id: task_id.clone(),
+                    body: answer_text,
+                    default_action: String::new(),
+                    deadline_at: None,
+                    created_at: msg
+                        .late_answered_at
+                        .or(msg.answered_at)
+                        .unwrap_or(msg.updated_at),
+                },
+                meta_key: MSG_META_ANSWER_HOOK_DELIVERED_BY_TASK,
+                delivery_key,
+            });
+        }
+
+        // Order urgent items first, then oldest first.
+        candidates.sort_by(|a, b| {
+            b.item
+                .urgent
+                .cmp(&a.item.urgent)
+                .then_with(|| a.item.created_at.cmp(&b.item.created_at))
+                .then_with(|| a.item.message_id.cmp(&b.item.message_id))
+        });
+
+        let mut to_deliver = Vec::new();
+        let mut remaining = Vec::new();
+        for cand in candidates {
+            if urgent_only && !cand.item.urgent {
+                remaining.push(cand);
+            } else {
+                to_deliver.push(cand);
+            }
+        }
+
+        let mut delivered_ids = Vec::with_capacity(to_deliver.len());
+        let mut urgent_count = 0usize;
+        for cand in &to_deliver {
+            tx.execute(
+                "UPDATE qm.messages \
+                 SET metadata = jsonb_set( \
+                     jsonb_set( \
+                         metadata, \
+                         ARRAY[$2::text], \
+                         COALESCE(metadata -> $2::text, '{}'::jsonb), \
+                         true \
+                     ), \
+                     ARRAY[$2::text, $3::text], \
+                     to_jsonb($4::text), \
+                     true \
+                 ) \
+                 WHERE id = $1",
+                &[
+                    &cand.item.message_id,
+                    &cand.meta_key,
+                    &cand.delivery_key,
+                    &now_str,
+                ],
+            )
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "mark message hook-delivered in metadata",
+                source,
+            })?;
+            delivered_ids.push(cand.item.message_id.clone());
+            if cand.item.urgent {
+                urgent_count += 1;
+            }
+        }
+
+        if emit_event && !delivered_ids.is_empty() {
+            append_event_tx(
+                &tx,
+                EVENT_MESSAGE_HOOK_DELIVERED,
+                "task",
+                &task_id,
+                &caller_actor,
+                &json!({
+                    "message_ids": delivered_ids,
+                    "urgent_count": urgent_count,
+                    "client": client_name,
+                    "event": event_name,
+                }),
+                now,
+            )
+            .await?;
+        }
+
+        tx.commit().await.map_err(|source| StoreError::Query {
+            context: "commit drain_hook_messages transaction",
+            source,
+        })?;
+
+        let items: Vec<SteerItem> = to_deliver.into_iter().map(|c| c.item).collect();
+        let has_urgent = items.iter().any(|i| i.urgent);
+        let remaining_pending = !remaining.is_empty();
+        let remaining_has_urgent = remaining.iter().any(|c| c.item.urgent);
+
+        Ok(SteerDrainResult {
+            task_id,
+            items,
+            has_urgent,
+            remaining_pending,
+            remaining_has_urgent,
+        })
+    }
+}
+
+fn message_sender_label(msg: &Message) -> String {
+    match (&msg.from_task_id, msg.from_actor.trim()) {
+        (Some(tid), "") => tid.clone(),
+        (Some(tid), actor) => format!("{tid} ({actor})"),
+        (None, "") => "sibling".to_string(),
+        (None, actor) => actor.to_string(),
+    }
+}
+
+fn first_line_preview(body: &str, max_chars: usize) -> String {
+    let first = body
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let count = first.chars().count();
+    if count > max_chars {
+        let mut s: String = first.chars().take(max_chars).collect();
+        s.push_str("...");
+        s
+    } else {
+        first.to_string()
     }
 }
 
@@ -2064,6 +2551,10 @@ pub(crate) fn scan_message(row: &Row, now: SystemTime) -> Result<Message, StoreE
     let metadata: Value = serde_json::from_str(&raw_meta).map_err(|err| {
         DomainError::InvalidInput(format!("corrupt message metadata json: {err}"))
     })?;
+    let urgent = metadata
+        .get(MSG_META_URGENT)
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let (effective_state, lazily_settled) =
         project_effective_state(&kind, &stored_state, deadline_at, to_task_closed, now);
 
@@ -2093,6 +2584,7 @@ pub(crate) fn scan_message(row: &Row, now: SystemTime) -> Result<Message, StoreE
         lease_resource: row.get(20),
         lease_id: row.get(21),
         round_key: row.get(22),
+        urgent,
         metadata,
         created_at: format_system_time_rfc3339(created_at),
         updated_at: format_system_time_rfc3339(updated_at),

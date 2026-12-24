@@ -262,6 +262,7 @@ async fn sibling_messaging_tell_question_lazy_default_broadcast_claim_handoff_an
             from_task_id: Some(child_a.id.clone()),
             from_actor: "worker-a".to_string(),
             body: "Schema changed on api/v2".to_string(),
+            urgent: false,
             now: None,
         })
         .await
@@ -298,6 +299,7 @@ async fn sibling_messaging_tell_question_lazy_default_broadcast_claim_handoff_an
             question: "Should timeout be 30s or 60s?".to_string(),
             default_action: "I'll use 30s".to_string(),
             within_seconds: Some(1800),
+            urgent: false,
             now: None,
         })
         .await
@@ -316,6 +318,7 @@ async fn sibling_messaging_tell_question_lazy_default_broadcast_claim_handoff_an
             message_id: q_ok.id.clone(),
             actor: "worker-b".to_string(),
             answer: "Use 60s for slow retries.".to_string(),
+            urgent: false,
             now: None,
         })
         .await
@@ -329,6 +332,7 @@ async fn sibling_messaging_tell_question_lazy_default_broadcast_claim_handoff_an
             message_id: q_ok.id.clone(),
             actor: "worker-b".to_string(),
             answer: "Actually 45s".to_string(),
+            urgent: false,
             now: None,
         })
         .await;
@@ -357,6 +361,7 @@ async fn sibling_messaging_tell_question_lazy_default_broadcast_claim_handoff_an
             question: "Keep legacy header?".to_string(),
             default_action: "I'll drop the legacy header".to_string(),
             within_seconds: Some(60),
+            urgent: false,
             now: Some(past),
         })
         .await
@@ -376,6 +381,7 @@ async fn sibling_messaging_tell_question_lazy_default_broadcast_claim_handoff_an
             message_id: q_late.id.clone(),
             actor: "worker-b".to_string(),
             answer: "Late note: keep it for v1 clients".to_string(),
+            urgent: false,
             now: None,
         })
         .await
@@ -394,6 +400,7 @@ async fn sibling_messaging_tell_question_lazy_default_broadcast_claim_handoff_an
                 message_id: q_late.id.clone(),
                 actor: "worker-b".to_string(),
                 answer: "second late".to_string(),
+                urgent: false,
                 now: None,
             })
             .await,
@@ -411,6 +418,7 @@ async fn sibling_messaging_tell_question_lazy_default_broadcast_claim_handoff_an
             location: "crates/api/src/page.rs".to_string(),
             default_action: "I'll ship Result<Page, ApiError>".to_string(),
             within_seconds: Some(1200),
+            urgent: false,
             now: None,
         })
         .await
@@ -426,6 +434,7 @@ async fn sibling_messaging_tell_question_lazy_default_broadcast_claim_handoff_an
             from_actor: "tj".to_string(),
             body: "All services must pin API version header v2".to_string(),
             ttl_seconds: Some(3600),
+            urgent: false,
             now: None,
         })
         .await
@@ -538,6 +547,7 @@ async fn sibling_messaging_tell_question_lazy_default_broadcast_claim_handoff_an
             head_sha: Some("1".repeat(40)),
             worktree_path: Some("/tmp/wt-retry".to_string()),
             within_seconds: Some(60),
+            urgent: false,
             now: Some(past),
         })
         .await
@@ -820,6 +830,7 @@ async fn review_loop_self_review_refusal_reviewer_ask_findings_attestation_and_v
             actor: "claude".to_string(),
             answer: "Yes, upstream allows 3 retries per burst; missing jitter is a real gap."
                 .to_string(),
+            urgent: false,
             now: None,
         })
         .await
@@ -1226,4 +1237,290 @@ async fn schedule_store_deduplication_and_run_watermarks() {
         ScheduleTaskCreation::Created(t2) => assert_ne!(t2.id, task1.id),
         other => panic!("expected fresh task after close, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn hook_midturn_steering_drain_urgency_broadcast_and_once_delivery() {
+    let Some(h) =
+        setup_phase5_db("hook_midturn_steering_drain_urgency_broadcast_and_once_delivery").await
+    else {
+        return;
+    };
+
+    let plan = h
+        .writer
+        .create_task(&CreateTaskInput {
+            title: "Steering Plan".to_string(),
+            actor: "tj".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let child_a = h
+        .writer
+        .create_task(&CreateTaskInput {
+            title: "Worker A".to_string(),
+            parent: Some(plan.id.clone()),
+            actor: "tj".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let child_b = h
+        .writer
+        .create_task(&CreateTaskInput {
+            title: "Worker B".to_string(),
+            parent: Some(plan.id.clone()),
+            actor: "tj".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let closed_child = h
+        .writer
+        .create_task(&CreateTaskInput {
+            title: "Closed Child".to_string(),
+            parent: Some(plan.id.clone()),
+            actor: "tj".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.writer
+        .close_by_operator(&qm_store::OperatorCloseInput {
+            task_id: closed_child.id.clone(),
+            actor: "tj".to_string(),
+            reason: "done".to_string(),
+            now: None,
+        })
+        .await
+        .unwrap();
+
+    // active_descendant_task_ids returns plan + open children, excluding closed_child.
+    let active_desc = h.writer.active_descendant_task_ids(&plan.id).await.unwrap();
+    assert!(active_desc.contains(&plan.id));
+    assert!(active_desc.contains(&child_a.id));
+    assert!(active_desc.contains(&child_b.id));
+    assert!(!active_desc.contains(&closed_child.id));
+
+    // Pre-dispatch message marked delivered via dispatch brief is NOT re-drained by hooks.
+    let pre_msg = h
+        .writer
+        .send_tell(&SendTellInput {
+            to_task_id: child_a.id.clone(),
+            from_task_id: None,
+            from_actor: "tj".to_string(),
+            body: "Already in opening brief".to_string(),
+            urgent: false,
+            now: None,
+        })
+        .await
+        .unwrap();
+    let marked = h
+        .writer
+        .mark_brief_messages_hook_delivered(&child_a.id, Some("claude"), None)
+        .await
+        .unwrap();
+    assert_eq!(marked, 1);
+    let empty_after_brief = h
+        .writer
+        .drain_hook_messages(
+            &child_a.id,
+            Some("claude"),
+            false,
+            "claude",
+            "post-tool-use",
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(empty_after_brief.items.is_empty());
+    // Lifecycle state remains open so prime / msg ack still see it.
+    assert_eq!(
+        h.store.get_message(&pre_msg.id).await.unwrap().state,
+        MSG_STATE_OPEN
+    );
+
+    // Send one normal and one urgent tell while worker is active.
+    let normal_tell = h
+        .writer
+        .send_tell(&SendTellInput {
+            to_task_id: child_a.id.clone(),
+            from_task_id: None,
+            from_actor: "tj".to_string(),
+            body: "FYI check lint".to_string(),
+            urgent: false,
+            now: None,
+        })
+        .await
+        .unwrap();
+    assert!(!normal_tell.urgent);
+
+    let urgent_tell = h
+        .writer
+        .send_tell(&SendTellInput {
+            to_task_id: child_a.id.clone(),
+            from_task_id: None,
+            from_actor: "tj".to_string(),
+            body: "STOP do not deploy to prod".to_string(),
+            urgent: true,
+            now: None,
+        })
+        .await
+        .unwrap();
+    assert!(urgent_tell.urgent);
+
+    // PreToolUse (`urgent_only = true`) drains ONLY the urgent tell and leaves normal pending.
+    let pre_drain = h
+        .writer
+        .drain_hook_messages(
+            &child_a.id,
+            Some("claude"),
+            true,
+            "claude",
+            "pre-tool-use",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pre_drain.items.len(), 1);
+    assert_eq!(pre_drain.items[0].message_id, urgent_tell.id);
+    assert!(pre_drain.has_urgent);
+    assert!(pre_drain.remaining_pending);
+    assert!(!pre_drain.remaining_has_urgent);
+
+    // Immediate second PreToolUse returns empty (never deadlocks the worker!).
+    let pre_drain_2 = h
+        .writer
+        .drain_hook_messages(
+            &child_a.id,
+            Some("claude"),
+            true,
+            "claude",
+            "pre-tool-use",
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(pre_drain_2.items.is_empty());
+    assert!(pre_drain_2.remaining_pending);
+
+    // PostToolUse (`urgent_only = false`) drains the remaining normal tell.
+    let post_drain = h
+        .writer
+        .drain_hook_messages(
+            &child_a.id,
+            Some("claude"),
+            false,
+            "claude",
+            "post-tool-use",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_drain.items.len(), 1);
+    assert_eq!(post_drain.items[0].message_id, normal_tell.id);
+    assert!(!post_drain.has_urgent);
+    assert!(!post_drain.remaining_pending);
+
+    // Plan broadcast reaches child_a and child_b independently (per-task delivery map).
+    let bc = h
+        .writer
+        .send_broadcast(&BroadcastInput {
+            plan_task_id: plan.id.clone(),
+            from_task_id: None,
+            from_actor: "tj".to_string(),
+            body: "Use v2 proto across every child".to_string(),
+            ttl_seconds: Some(3600),
+            urgent: true,
+            now: None,
+        })
+        .await
+        .unwrap();
+    let drain_a = h
+        .writer
+        .drain_hook_messages(
+            &child_a.id,
+            Some("claude"),
+            true,
+            "agy",
+            "pre-tool-use",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(drain_a.items.len(), 1);
+    assert_eq!(drain_a.items[0].message_id, bc.id);
+    // child_b still receives the broadcast independently!
+    let drain_b = h
+        .writer
+        .drain_hook_messages(
+            &child_b.id,
+            Some("codex"),
+            false,
+            "codex",
+            "post-tool-use",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(drain_b.items.len(), 1);
+    assert_eq!(drain_b.items[0].message_id, bc.id);
+
+    // Question + urgent answer delivers the answer back to asker once.
+    let q = h
+        .writer
+        .ask_question(&AskQuestionInput {
+            to_task_id: child_b.id.clone(),
+            from_task_id: Some(child_a.id.clone()),
+            from_actor: "worker-a".to_string(),
+            question: "Should we keep flag X?".to_string(),
+            default_action: "Keep flag X".to_string(),
+            within_seconds: Some(600),
+            urgent: false,
+            now: None,
+        })
+        .await
+        .unwrap();
+    let _ = h
+        .writer
+        .answer_message(&AnswerMessageInput {
+            message_id: q.id.clone(),
+            actor: "worker-b".to_string(),
+            answer: "Drop flag X immediately".to_string(),
+            urgent: true,
+            now: None,
+        })
+        .await
+        .unwrap();
+    let ans_drain = h
+        .writer
+        .drain_hook_messages(
+            &child_a.id,
+            Some("worker-a"),
+            true,
+            "claude",
+            "pre-tool-use",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ans_drain.items.len(), 1);
+    assert_eq!(ans_drain.items[0].message_id, q.id);
+    assert!(ans_drain.items[0].is_answer);
+    assert!(ans_drain.items[0].urgent);
+    assert!(ans_drain.items[0].body.contains("Drop flag X immediately"));
+    let ans_drain_again = h
+        .writer
+        .drain_hook_messages(
+            &child_a.id,
+            Some("worker-a"),
+            false,
+            "claude",
+            "post-tool-use",
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(ans_drain_again.items.is_empty());
 }

@@ -19,7 +19,7 @@ use serde::Serialize;
 
 use crate::cleanup::run_post_close_cleanup;
 use crate::dispatch::CliError;
-use crate::messages::ring_doorbell_for_task;
+use crate::messages::{mark_inbox_dirty_default, ring_doorbell_for_task};
 use crate::render::{render_review_dispatch_brief, ReviewDispatchBrief};
 
 /// Request parameters for `quartermaster-rs review start <id>`.
@@ -541,6 +541,7 @@ pub async fn execute_review_ask(
     doorbell: bool,
 ) -> Result<ReviewAskOutput, CliError> {
     let ask = writer.ask_review_question(input).await?;
+    mark_inbox_dirty_default(&ask.message.to_task_id, false);
     let db = ring_doorbell_for_task(
         writer,
         herdr,
@@ -580,6 +581,7 @@ pub async fn execute_review_verdict(
             ),
         }
     } else if let Some(ref fb) = verdict.feedback_message {
+        mark_inbox_dirty_default(&fb.to_task_id, false);
         ring_doorbell_for_task(
             writer,
             herdr,

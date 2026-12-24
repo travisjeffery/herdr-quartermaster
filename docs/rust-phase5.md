@@ -88,15 +88,25 @@ chain:
 - CLI verbs under `quartermaster-rs msg`:
   - `send` (alias `tell`), `ask`, `propose`, `answer`, `ack`, `broadcast`,
     `withdraw`, `claim` (riding `qm.leases` on `file:<sha256_16>`),
-    `release-claim`, `handoff`, `pickup`, `show`, `list`, `settle`.
+    `release-claim`, `handoff`, `pickup`, `show`, `list`, `settle`, `drain`, `hook`.
 - **Delivery path:** `prime` (and dispatch briefs) surfaces pending tells, open
   questions, answered/defaulted outgoing questions, active ancestor plan
   broadcasts, pending/overdue handoffs, active sibling file claims, and folded
   sibling activity (replacing the dropped pushed sibling digest).
-- **Optional Herdr doorbell:** after a store write, eligible live panes (never
-  `blocked`/`stopped`/`failed`) may receive a strictly one-line pointer via
+- **Hook-driven mid-turn steering (`msg hook` / `--urgent`):** outbound message
+  writes (`send`, `ask`, `propose`, `answer`, `broadcast`, `handoff`, and review
+  feedback) arm `<state_dir>/inbox-dirty/<task_id>` (`normal` or `urgent`).
+  Harness hooks invoke `quartermaster msg hook --client <claude|codex|agy>
+  --event <pre-tool-use|post-tool-use|pre-invocation>`: missing/non-urgent flags
+  short-circuit with zero DB I/O, `PostToolUse` (Claude/Codex) and
+  `PreInvocation` (`agy`) drain undelivered messages once into model context,
+  and `PreToolUse` denies the next tool call once when an `--urgent` message is
+  queued. Errors fail open so a DB hiccup never wedges a session.
+- **Smart Herdr doorbell:** after a store write, `idle` live panes (never
+  `blocked`/`stopped`/`failed`) receive a strictly one-line pointer via
   `herdr agent prompt` naming who, which task, message ID, and `msg show` —
-  never the payload.
+  never the payload. `working` panes on hook-steerable harnesses (`claude`,
+  `codex`, `agy`) skip terminal paste in favor of hook delivery.
 - **Lazy deadline settlement:** read-only commands (`prime`, `catchup`,
   `msg show`, `msg list`, `review status`) project passed deadlines as
   `defaulted`/`expired` without mutating the store; the next write touching
