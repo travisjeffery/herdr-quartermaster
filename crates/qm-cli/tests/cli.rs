@@ -7680,3 +7680,108 @@ directory = "{wt}"
         panic!("cleanup_sweep_tears_down_idle_and_done_panes_after_one_hour_grace_preserving_working_and_dirty failed: {msg}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn herdr_sort_sets_and_clears_recent_agent_view_via_cli() {
+    let tmp = make_temp_dir("herdr-sort-cli");
+    let sock_path = tmp.join("fake-herdr.sock");
+    let cfg_path = tmp.join("config.toml");
+    fs::write(
+        &cfg_path,
+        format!("herdr_socket = \"{}\"\n", sock_path.display()),
+    )
+    .unwrap();
+
+    let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let srv_calls = Arc::clone(&calls);
+    let listener = UnixListener::bind(&sock_path).expect("bind fake herdr");
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let calls_ref = Arc::clone(&srv_calls);
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap_or_else(|_| json!({}));
+                let id = req["id"].as_str().unwrap_or("quartermaster").to_string();
+                let method = req["method"].as_str().unwrap_or("").to_string();
+                let params = req["params"].clone();
+                calls_ref
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), params.clone()));
+
+                let result = match method.as_str() {
+                    "agent.view.set" => json!({
+                        "type": "agent_view",
+                        "active": true,
+                        "source": params["source"],
+                        "label": params["label"],
+                    }),
+                    "agent.view.clear" => json!({
+                        "type": "agent_view",
+                        "active": false,
+                    }),
+                    _ => json!({}),
+                };
+                let resp = json!({ "id": id, "result": result });
+                let mut out = serde_json::to_vec(&resp).unwrap();
+                out.push(b'\n');
+                let _ = w.write_all(&out).await;
+                let _ = w.flush().await;
+            });
+        }
+    });
+
+    let run = |args: &[&str]| {
+        Command::new(bin_path())
+            .args(args)
+            .env("QM_CONFIG", &cfg_path)
+            .env("HERDR_SOCKET_PATH", &sock_path)
+            .output()
+            .expect("spawn quartermaster-rs")
+    };
+
+    let set_out = run(&["herdr", "sort", "recent", "--json"]);
+    assert!(
+        set_out.status.success(),
+        "herdr sort recent failed: {}",
+        String::from_utf8_lossy(&set_out.stderr)
+    );
+    let set_json: Value = serde_json::from_slice(&set_out.stdout).expect("valid json");
+    assert_eq!(set_json["mode"], "recent");
+    assert_eq!(set_json["view"]["active"], json!(true));
+    assert_eq!(set_json["view"]["label"], "Recent");
+
+    let clear_out = run(&["herdr", "sort", "clear", "--json"]);
+    assert!(
+        clear_out.status.success(),
+        "herdr sort clear failed: {}",
+        String::from_utf8_lossy(&clear_out.stderr)
+    );
+    let clear_json: Value = serde_json::from_slice(&clear_out.stdout).expect("valid json");
+    assert_eq!(clear_json["mode"], "clear");
+    assert_eq!(clear_json["view"]["active"], json!(false));
+
+    let bad_out = run(&["herdr", "sort", "bogus"]);
+    assert!(!bad_out.status.success());
+
+    let recorded = calls.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].0, "agent.view.set");
+    assert_eq!(
+        recorded[0].1["sort"],
+        json!([{ "field": "state_change_seq", "order": "desc" }])
+    );
+    assert_eq!(recorded[1].0, "agent.view.clear");
+    assert_eq!(recorded[1].1["source"], "quartermaster");
+
+    server_task.abort();
+    let _ = fs::remove_dir_all(&tmp);
+}

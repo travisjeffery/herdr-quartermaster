@@ -2,11 +2,13 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::time::{Duration, SystemTime};
 
-use qm_herdr::{HerdrBackend, HerdrSocketClient, SocketHerdrBackend, HERDR_PANE_ID_ENV};
+use qm_herdr::{
+    AgentViewStatus, HerdrBackend, HerdrSocketClient, SocketHerdrBackend, HERDR_PANE_ID_ENV,
+};
 use qm_store::{
     build_pane_metadata, parse_rfc3339_utc, parse_task_id_from_agent_name, DispatchMode,
-    PaneMetadata, PaneMetadataInput, PrimeData, Store, StoreError, TaskDetail, TaskHold,
-    WriteStore, TOKEN_QM_STATE,
+    DomainError, PaneMetadata, PaneMetadataInput, PrimeData, Store, StoreError, TaskDetail,
+    TaskHold, WriteStore, HERDR_METADATA_SOURCE, TOKEN_QM_STATE,
 };
 use serde::Serialize;
 
@@ -522,4 +524,62 @@ pub fn render_herdr_sync_report(report: &HerdrSyncReport) -> String {
         );
     }
     out
+}
+
+/// Supported Herdr agent sidebar sort modes for `quartermaster herdr sort`.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HerdrSortMode {
+    Recent,
+    Clear,
+}
+
+impl HerdrSortMode {
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "recent" => Ok(Self::Recent),
+            "clear" | "default" | "reset" => Ok(Self::Clear),
+            other => Err(DomainError::InvalidInput(format!(
+                "unsupported Herdr sort mode {other:?} (expected `recent` or `clear`)"
+            ))),
+        }
+    }
+}
+
+/// Structured output returned by `quartermaster herdr sort <recent|clear>`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct HerdrSortOutput {
+    pub mode: HerdrSortMode,
+    pub view: AgentViewStatus,
+}
+
+/// Applies (`recent`: `state_change_seq desc`) or clears Herdr's custom agent
+/// sidebar view (`agent.view.set` / `agent.view.clear`).
+pub async fn execute_herdr_sort(
+    herdr: &dyn HerdrBackend,
+    mode: HerdrSortMode,
+) -> Result<HerdrSortOutput, CliError> {
+    let view = match mode {
+        HerdrSortMode::Recent => {
+            herdr
+                .set_agent_view_recent(HERDR_METADATA_SOURCE, "Recent")
+                .await?
+        }
+        HerdrSortMode::Clear => herdr.clear_agent_view(Some(HERDR_METADATA_SOURCE)).await?,
+    };
+    Ok(HerdrSortOutput { mode, view })
+}
+
+/// Renders a concise human confirmation for [`HerdrSortOutput`].
+pub fn render_herdr_sort_output(out: &HerdrSortOutput) -> String {
+    match out.mode {
+        HerdrSortMode::Recent => format!(
+            "Herdr sidebar sort set to Recent (state_change_seq desc; active={})\n",
+            out.view.active
+        ),
+        HerdrSortMode::Clear => format!(
+            "Herdr sidebar sort view cleared (restored config default; active={})\n",
+            out.view.active
+        ),
+    }
 }

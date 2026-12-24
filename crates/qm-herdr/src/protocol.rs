@@ -259,6 +259,17 @@ pub struct StartedAgent {
     pub argv: Vec<String>,
 }
 
+/// Active sidebar agent-view status returned by `agent.view.set` and `agent.view.clear`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentViewStatus {
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
 /// Observed readiness state of a Herdr agent pane before prompt delivery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentReadiness {

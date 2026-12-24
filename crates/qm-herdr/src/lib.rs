@@ -15,8 +15,8 @@ pub mod worktree;
 pub use client::{HerdrSocketClient, DEFAULT_AGENT_START_TIMEOUT_MS, DEFAULT_RPC_TIMEOUT};
 pub use error::HerdrError;
 pub use protocol::{
-    evaluate_agent_readiness, resolve_socket_path, AgentInfo, AgentReadiness, OpenedTab,
-    OpenedWorkspace, PaneInfo, PaneProcessEntry, PaneProcessInfo, StartedAgent, TabInfo,
+    evaluate_agent_readiness, resolve_socket_path, AgentInfo, AgentReadiness, AgentViewStatus,
+    OpenedTab, OpenedWorkspace, PaneInfo, PaneProcessEntry, PaneProcessInfo, StartedAgent, TabInfo,
     WorkspaceInfo, WorkspaceWorktreeInfo, WorktreeInfo, HERDR_PANE_ID_ENV, HERDR_SESSION_ENV,
     HERDR_SOCKET_PATH_ENV, RPC_CLIENT_ID,
 };

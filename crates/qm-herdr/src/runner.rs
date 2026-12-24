@@ -8,7 +8,8 @@ use qm_core::{clean_posix_path, DispatchRetrySummary, PaneMetadata, QM_WORKER_TA
 use crate::client::{HerdrSocketClient, DEFAULT_AGENT_START_TIMEOUT_MS};
 use crate::error::HerdrError;
 use crate::protocol::{
-    AgentInfo, AgentReadiness, PaneInfo, PaneProcessInfo, StartedAgent, WorkspaceInfo,
+    AgentInfo, AgentReadiness, AgentViewStatus, PaneInfo, PaneProcessInfo, StartedAgent,
+    WorkspaceInfo,
 };
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -349,6 +350,31 @@ pub trait HerdrBackend: Send + Sync {
         _pane_id: &'a str,
     ) -> BoxFuture<'a, Result<bool, HerdrError>> {
         Box::pin(async { Ok(false) })
+    }
+
+    /// Sets Herdr's agent sidebar view to sort by `state_change_seq` descending.
+    fn set_agent_view_recent<'a>(
+        &'a self,
+        source: &'a str,
+        label: &'a str,
+    ) -> BoxFuture<'a, Result<AgentViewStatus, HerdrError>> {
+        let source = source.to_string();
+        let label = label.to_string();
+        Box::pin(async move {
+            Ok(AgentViewStatus {
+                active: true,
+                source: Some(source),
+                label: Some(label),
+            })
+        })
+    }
+
+    /// Clears Herdr's custom agent sidebar view for `source`.
+    fn clear_agent_view<'a>(
+        &'a self,
+        _source: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<AgentViewStatus, HerdrError>> {
+        Box::pin(async { Ok(AgentViewStatus::default()) })
     }
 }
 
@@ -1218,6 +1244,21 @@ impl HerdrBackend for SocketHerdrBackend {
 
     fn is_pane_scrolled<'a>(&'a self, pane_id: &'a str) -> BoxFuture<'a, Result<bool, HerdrError>> {
         Box::pin(async move { self.client.pane_is_scrolled(pane_id).await })
+    }
+
+    fn set_agent_view_recent<'a>(
+        &'a self,
+        source: &'a str,
+        label: &'a str,
+    ) -> BoxFuture<'a, Result<AgentViewStatus, HerdrError>> {
+        Box::pin(async move { self.client.agent_view_set_recent(source, label).await })
+    }
+
+    fn clear_agent_view<'a>(
+        &'a self,
+        source: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<AgentViewStatus, HerdrError>> {
+        Box::pin(async move { self.client.agent_view_clear(source).await })
     }
 }
 

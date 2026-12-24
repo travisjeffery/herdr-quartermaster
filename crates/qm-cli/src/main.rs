@@ -25,8 +25,9 @@ use dispatch::{
     DispatchRequest, GitWorktreePreparer,
 };
 use herdr_metadata::{
-    execute_herdr_sync, refresh_prime_pane_best_effort, refresh_task_panes_best_effort,
-    render_herdr_sync_report,
+    execute_herdr_sort, execute_herdr_sync, refresh_prime_pane_best_effort,
+    refresh_task_panes_best_effort, render_herdr_sort_output, render_herdr_sync_report,
+    HerdrSortMode,
 };
 use messages::{
     execute_answer_message, execute_ask_question, execute_broadcast, execute_claim_file,
@@ -378,7 +379,7 @@ enum Command {
         #[command(subcommand)]
         action: MsgCommand,
     },
-    /// Herdr integration helpers (sync pane metadata for live Quartermaster panes)
+    /// Herdr integration helpers (sync pane metadata and manage agent sidebar sort)
     Herdr {
         #[command(subcommand)]
         action: HerdrCommand,
@@ -392,6 +393,11 @@ enum HerdrCommand {
         /// Preview which live Herdr panes would be updated without calling `pane.report_metadata`
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Set (`recent`: most recently prompted/finished first) or clear Herdr's agent sidebar sort view
+    Sort {
+        /// Sort mode: `recent` (`state_change_seq desc`) or `clear` (restore config default)
+        mode: String,
     },
 }
 
@@ -2616,6 +2622,18 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 } else {
                     Ok(ExitCode::SUCCESS)
                 }
+            }
+            HerdrCommand::Sort { mode } => {
+                let parsed = HerdrSortMode::parse(&mode)?;
+                let cfg = load_optional_config()?;
+                let herdr = SocketHerdrBackend::from_env(cfg.herdr_socket.as_deref());
+                let out = execute_herdr_sort(&herdr, parsed).await?;
+                if as_json {
+                    print_json(&out)?;
+                } else {
+                    print!("{}", render_herdr_sort_output(&out));
+                }
+                Ok(ExitCode::SUCCESS)
             }
         },
     }

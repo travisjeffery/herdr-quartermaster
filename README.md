@@ -259,6 +259,7 @@ machine-readable output.
 | `quartermaster dispatch <id> [--attach <pane>] [--agent ...] [--model ...] [--verify] [--focus] [--ttl ...]` | Claim task, prepare worktree, start or attach Herdr pane, and deliver prime |
 | `quartermaster focus <id>` | Focus a task's recorded Herdr pane |
 | `quartermaster herdr sync [--dry-run]` | Push current task metadata (`pane.report_metadata`) to all matching live Herdr panes |
+| `quartermaster herdr sort <recent\|clear>` | Sort Herdr's agent sidebar by `state_change_seq desc` (`recent`) or restore config default (`clear`) |
 | `quartermaster cleanup [id] [--sweep] [--dry-run] [--repo ...] [--limit N] [--idle-grace <dur>]` | Tear down Herdr panes/workspaces (after 1h grace for idle/done panes) and merged worktrees/branches for closed tasks |
 
 ### Verification, review, and sibling messaging
