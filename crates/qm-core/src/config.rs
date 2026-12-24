@@ -1,9 +1,12 @@
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::cleanup::DEFAULT_CLEANUP_IDLE_GRACE_SECS;
 use crate::error::DomainError;
 use crate::ids::clean_posix_path;
+use crate::time::parse_duration_seconds;
 
 /// Default agent kind when `worker_agent` is unset (or legacy `"auto"`, since
 /// quota routing is dropped in the Rust reimplementation).
@@ -34,6 +37,8 @@ pub struct QmConfig {
     pub store: Option<StoreSection>,
     #[serde(default)]
     pub worktrees: Option<WorktreesSection>,
+    #[serde(default)]
+    pub cleanup: Option<CleanupSection>,
     #[serde(default)]
     pub agents: BTreeMap<String, AgentSection>,
     #[serde(default)]
@@ -125,6 +130,15 @@ impl Default for ScheduleConfig {
 pub struct WorktreesSection {
     #[serde(default)]
     pub directory: Option<String>,
+}
+
+/// `[cleanup]` section of `config.toml`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct CleanupSection {
+    /// Grace window after task close before `idle`/`done` Herdr panes are torn
+    /// down (e.g. `"1h"`, `"30m"`, `"0s"`). Defaults to `1h`.
+    #[serde(default)]
+    pub idle_grace: Option<String>,
 }
 
 /// `[agents.<kind>]` section of `config.toml`.
@@ -249,6 +263,21 @@ impl QmConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(DEFAULT_BASE_BRANCH)
+    }
+
+    /// Returns the configured idle/done pane teardown grace window for closed
+    /// tasks (`[cleanup].idle_grace`), defaulting to 1 hour.
+    pub fn cleanup_idle_grace(&self) -> Result<Duration, DomainError> {
+        let Some(raw) = self
+            .cleanup
+            .as_ref()
+            .and_then(|c| c.idle_grace.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(Duration::from_secs(DEFAULT_CLEANUP_IDLE_GRACE_SECS));
+        };
+        parse_cleanup_idle_grace(raw)
     }
 
     /// Returns the configured branch prefix (empty string when unset).
@@ -779,6 +808,23 @@ fn extract_leading_v1_task_id(s: &str) -> Option<&str> {
     Some(&s[..8])
 }
 
+/// Parses a non-negative cleanup idle/done grace window duration (e.g. `"1h"`,
+/// `"30m"`, `"0s"`, `"0"`).
+pub fn parse_cleanup_idle_grace(raw: &str) -> Result<Duration, DomainError> {
+    let trimmed = raw.trim();
+    if trimmed == "0" {
+        return Ok(Duration::ZERO);
+    }
+    let secs = parse_duration_seconds(trimmed)
+        .map_err(|e| DomainError::InvalidInput(format!("cleanup idle_grace: {e}")))?;
+    if secs < 0 {
+        return Err(DomainError::InvalidInput(format!(
+            "cleanup idle_grace must be non-negative: {raw:?}"
+        )));
+    }
+    Ok(Duration::from_secs(secs as u64))
+}
+
 /// Truncates a task title to a clean word-bounded tab label.
 pub fn short_title(title: &str, max_len: usize) -> String {
     let collapsed = title.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -974,5 +1020,33 @@ port = 5432
             detect_foreign_task_id("fix-t-shirts", "t-abc123", "tj/"),
             None
         );
+    }
+
+    #[test]
+    fn cleanup_idle_grace_defaults_to_one_hour_and_parses_overrides() {
+        let default_cfg = QmConfig::parse_str("").unwrap();
+        assert_eq!(
+            default_cfg.cleanup_idle_grace().unwrap(),
+            Duration::from_secs(DEFAULT_CLEANUP_IDLE_GRACE_SECS)
+        );
+
+        let custom = QmConfig::parse_str(
+            r#"
+[cleanup]
+idle_grace = "30m"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            custom.cleanup_idle_grace().unwrap(),
+            Duration::from_secs(1_800)
+        );
+
+        let zero = QmConfig::parse_str("[cleanup]\nidle_grace = \"0s\"\n").unwrap();
+        assert_eq!(zero.cleanup_idle_grace().unwrap(), Duration::ZERO);
+        assert_eq!(parse_cleanup_idle_grace("0").unwrap(), Duration::ZERO);
+
+        let bad = QmConfig::parse_str("[cleanup]\nidle_grace = \"bogus\"\n").unwrap();
+        assert!(bad.cleanup_idle_grace().is_err());
     }
 }

@@ -7243,3 +7243,440 @@ directory = "{wt}"
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cleanup_sweep_tears_down_idle_and_done_panes_after_one_hour_grace_preserving_working_and_dirty(
+) {
+    let Some((host, user)) = scratch_socket_or_skip(
+        "cleanup_sweep_tears_down_idle_and_done_panes_after_one_hour_grace_preserving_working_and_dirty",
+    ) else {
+        return;
+    };
+    if !ensure_database(&host, &user, DEFAULT_CLI_TEST_DB)
+        .await
+        .expect("ensure cli test database")
+    {
+        return;
+    }
+
+    let mut pg_cfg = PgConfig::new();
+    pg_cfg.host(&host);
+    pg_cfg.dbname(DEFAULT_CLI_TEST_DB);
+    pg_cfg.user(&user);
+    let (admin, conn) = pg_cfg.connect(NoTls).await.expect("connect cli admin");
+    let _driver = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    admin
+        .execute("SELECT pg_advisory_lock($1)", &[&CLI_TEST_LOCK_KEY])
+        .await
+        .expect("acquire cli test lock");
+    admin
+        .batch_execute("DROP SCHEMA IF EXISTS qm CASCADE")
+        .await
+        .expect("reset qm schema");
+
+    let tmp = make_temp_dir("cleanup-idle-grace-e2e");
+    let repo_dir = tmp.join("sample-repo");
+    let wt_root = tmp.join("worktrees");
+    let state_dir = tmp.join("state");
+    fs::create_dir_all(&repo_dir).unwrap();
+    fs::create_dir_all(&wt_root).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test User"][..],
+    ] {
+        assert!(Command::new("git")
+            .current_dir(&repo_dir)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    fs::write(repo_dir.join("README.md"), "idle grace e2e\n").unwrap();
+    assert!(Command::new("git")
+        .current_dir(&repo_dir)
+        .args(["add", "README.md"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .current_dir(&repo_dir)
+        .args(["commit", "-m", "init"])
+        .status()
+        .unwrap()
+        .success());
+
+    let sock_path = tmp.join("fake-herdr.sock");
+    let cfg_path = tmp.join("config.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"
+repo = "{repo}"
+worker_agent = "claude"
+base_branch = "main"
+branch_prefix = "tj/"
+herdr_socket = "{sock}"
+
+[repos]
+sample-repo = "{repo}"
+
+[worktrees]
+directory = "{wt}"
+"#,
+            repo = repo_dir.display(),
+            sock = sock_path.display(),
+            wt = wt_root.display(),
+        ),
+    )
+    .unwrap();
+
+    #[derive(Default)]
+    struct FakeGraceHerdr {
+        agents: BTreeMap<String, Value>,
+        workspaces: BTreeMap<String, Value>,
+        panes: BTreeMap<String, Value>,
+        closed_workspaces: Vec<String>,
+        next_ws: usize,
+    }
+    let herdr_state = Arc::new(Mutex::new(FakeGraceHerdr::default()));
+    let listener = UnixListener::bind(&sock_path).expect("bind fake herdr");
+    let srv_state = Arc::clone(&herdr_state);
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let st_ref = Arc::clone(&srv_state);
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap_or_else(|_| json!({}));
+                let id = req["id"].as_str().unwrap_or("quartermaster").to_string();
+                let method = req["method"].as_str().unwrap_or("").to_string();
+                let params = req["params"].clone();
+
+                let resp = {
+                    let mut g = st_ref.lock().unwrap();
+                    match method.as_str() {
+                        "agent.list" => json!({
+                            "id": id,
+                            "result": { "agents": g.agents.values().cloned().collect::<Vec<_>>() }
+                        }),
+                        "agent.get" => {
+                            let target = params["target"].as_str().unwrap_or("");
+                            if let Some(a) = g.agents.values().find(|a| {
+                                a["name"].as_str() == Some(target)
+                                    || a["pane_id"].as_str() == Some(target)
+                            }) {
+                                json!({ "id": id, "result": { "agent": a } })
+                            } else {
+                                json!({ "id": id, "error": { "code": "agent_not_found", "message": "not found" } })
+                            }
+                        }
+                        "workspace.list" => json!({
+                            "id": id,
+                            "result": { "workspaces": g.workspaces.values().cloned().collect::<Vec<_>>() }
+                        }),
+                        "workspace.get" => {
+                            let ws_id = params["workspace_id"].as_str().unwrap_or("");
+                            if let Some(ws) = g.workspaces.get(ws_id) {
+                                json!({ "id": id, "result": { "workspace": ws } })
+                            } else {
+                                json!({ "id": id, "error": { "code": "workspace_not_found", "message": "gone" } })
+                            }
+                        }
+                        "pane.list" => {
+                            let ws_filter = params["workspace_id"].as_str();
+                            if let Some(ws_id) = ws_filter {
+                                if !g.workspaces.contains_key(ws_id) {
+                                    json!({ "id": id, "error": { "code": "workspace_not_found", "message": "gone" } })
+                                } else {
+                                    let ps: Vec<Value> = g
+                                        .panes
+                                        .values()
+                                        .filter(|p| p["workspace_id"].as_str() == Some(ws_id))
+                                        .cloned()
+                                        .collect();
+                                    json!({ "id": id, "result": { "panes": ps } })
+                                }
+                            } else {
+                                json!({ "id": id, "result": { "panes": g.panes.values().cloned().collect::<Vec<_>>() } })
+                            }
+                        }
+                        "workspace.create" => {
+                            g.next_ws += 1;
+                            let n = g.next_ws;
+                            let ws = format!("w{n}");
+                            let tab = format!("{ws}:t1");
+                            let pane = format!("{ws}:p1");
+                            let cwd = params["cwd"].as_str().unwrap_or("").to_string();
+                            let label = params["label"].as_str().unwrap_or("").to_string();
+                            let ws_val = json!({
+                                "workspace_id": ws,
+                                "label": label,
+                                "pane_count": 1,
+                                "tab_count": 1
+                            });
+                            let pane_val = json!({
+                                "pane_id": pane,
+                                "workspace_id": ws,
+                                "tab_id": tab,
+                                "cwd": cwd
+                            });
+                            g.workspaces.insert(ws.clone(), ws_val.clone());
+                            g.panes.insert(pane.clone(), pane_val.clone());
+                            json!({
+                                "id": id,
+                                "result": {
+                                    "workspace": ws_val,
+                                    "tab": { "tab_id": tab, "workspace_id": ws, "label": "shell" },
+                                    "root_pane": pane_val
+                                }
+                            })
+                        }
+                        "workspace.close" => {
+                            let ws_id = params["workspace_id"].as_str().unwrap_or("").to_string();
+                            if g.workspaces.remove(&ws_id).is_some() {
+                                g.panes
+                                    .retain(|_, p| p["workspace_id"].as_str() != Some(&ws_id));
+                                g.agents
+                                    .retain(|_, a| a["workspace_id"].as_str() != Some(&ws_id));
+                                g.closed_workspaces.push(ws_id);
+                                json!({ "id": id, "result": {} })
+                            } else {
+                                json!({ "id": id, "error": { "code": "workspace_not_found", "message": "gone" } })
+                            }
+                        }
+                        "agent.start" => {
+                            let name = params["name"].as_str().unwrap_or("").to_string();
+                            let kind = params["kind"].as_str().unwrap_or("claude").to_string();
+                            let pane_id = params["pane_id"].as_str().unwrap_or("w1:p1").to_string();
+                            let ws = pane_id.split(':').next().unwrap_or("w1").to_string();
+                            let tab_id = format!("{ws}:t1");
+                            let agent = json!({
+                                "name": name,
+                                "agent": kind,
+                                "agent_status": "idle",
+                                "pane_id": pane_id,
+                                "tab_id": tab_id,
+                                "workspace_id": ws,
+                                "interactive_ready": true
+                            });
+                            g.agents.insert(name, agent.clone());
+                            json!({ "id": id, "result": { "agent": agent, "argv": [kind] } })
+                        }
+                        "agent.prompt" => {
+                            let target = params["target"].as_str().unwrap_or("");
+                            let agent = g.agents.get(target).cloned().unwrap_or_else(|| json!({}));
+                            json!({ "id": id, "result": { "agent": agent } })
+                        }
+                        "pane.report_metadata" | "tab.rename" => json!({ "id": id, "result": {} }),
+                        _ => json!({ "id": id, "result": {} }),
+                    }
+                };
+                let mut out = serde_json::to_vec(&resp).unwrap();
+                out.push(b'\n');
+                let _ = w.write_all(&out).await;
+                let _ = w.flush().await;
+            });
+        }
+    });
+
+    let run_cli = |args: &[&str]| {
+        Command::new(bin_path())
+            .args(args)
+            .env("QM_PG_SOCKET", &host)
+            .env("QM_PG_DB", DEFAULT_CLI_TEST_DB)
+            .env("QM_PG_USER", &user)
+            .env("QM_CONFIG", &cfg_path)
+            .env("QM_STATE_DIR", &state_dir)
+            .env("HERDR_SOCKET_PATH", &sock_path)
+            .env_remove("QUARTERMASTER_TASK")
+            .env_remove("HERDR_PANE_ID")
+            .output()
+            .expect("spawn quartermaster-rs")
+    };
+
+    let res: Result<(), String> = async {
+        if !run_cli(&["init"]).status.success() {
+            return Err("init failed".to_string());
+        }
+
+        let setup_closed_task =
+            |title: &str, agent_status: &str, make_dirty: bool| -> Result<(String, String, PathBuf), String> {
+                let c_out = run_cli(&["create", title, "--repo", "sample-repo", "--json"]);
+                if !c_out.status.success() {
+                    return Err(format!("create {title} failed"));
+                }
+                let cj: Value =
+                    serde_json::from_slice(&c_out.stdout).map_err(|e| e.to_string())?;
+                let tid = cj["id"].as_str().unwrap().to_string();
+
+                let d_out = run_cli(&["dispatch", &tid, "--agent", "claude", "--json"]);
+                if !d_out.status.success() {
+                    return Err(format!(
+                        "dispatch {tid} failed: {}",
+                        String::from_utf8_lossy(&d_out.stderr)
+                    ));
+                }
+                let dj: Value =
+                    serde_json::from_slice(&d_out.stdout).map_err(|e| e.to_string())?;
+                let ws_id = dj["workspace_id"].as_str().unwrap().to_string();
+                let wt_path = PathBuf::from(dj["worktree_path"].as_str().unwrap());
+
+                if make_dirty {
+                    fs::write(wt_path.join("uncommitted.txt"), "keep dirty\n").unwrap();
+                }
+                {
+                    let mut g = herdr_state.lock().unwrap();
+                    if let Some(a) = g.agents.get_mut(&tid) {
+                        a["agent_status"] = json!(agent_status);
+                    }
+                }
+
+                let cl_out = run_cli(&[
+                    "close",
+                    &tid,
+                    "--by-operator",
+                    "--reason",
+                    "done",
+                    "--json",
+                ]);
+                if !cl_out.status.success() {
+                    return Err(format!(
+                        "close {tid} failed: {}",
+                        String::from_utf8_lossy(&cl_out.stderr)
+                    ));
+                }
+                let clj: Value =
+                    serde_json::from_slice(&cl_out.stdout).map_err(|e| e.to_string())?;
+                if clj["cleanup"]["outcome"] != "skipped_live_worker" {
+                    return Err(format!(
+                        "expected immediate post-close skip for {tid} ({agent_status}), got: {clj}"
+                    ));
+                }
+                Ok((tid, ws_id, wt_path))
+            };
+
+        let (t_working, ws_working, wt_working) =
+            setup_closed_task("Working past grace", "working", false)?;
+        let (t_recent_idle, ws_recent_idle, wt_recent_idle) =
+            setup_closed_task("Idle within grace", "idle", false)?;
+        let (t_old_done_clean, ws_old_done_clean, wt_old_done_clean) =
+            setup_closed_task("Done past grace clean", "done", false)?;
+        let (t_old_idle_dirty, ws_old_idle_dirty, wt_old_idle_dirty) =
+            setup_closed_task("Idle past grace dirty", "idle", true)?;
+
+        admin
+            .execute(
+                "UPDATE qm.tasks SET closed_at = NOW() - INTERVAL '65 minutes' WHERE id = ANY($1)",
+                &[&vec![
+                    t_working.clone(),
+                    t_old_done_clean.clone(),
+                    t_old_idle_dirty.clone(),
+                ]],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let sweep_out = run_cli(&["cleanup", "--sweep", "--json"]);
+        if !sweep_out.status.success() {
+            return Err(format!(
+                "cleanup --sweep failed: {}",
+                String::from_utf8_lossy(&sweep_out.stderr)
+            ));
+        }
+        let sweep: Value = serde_json::from_slice(&sweep_out.stdout).map_err(|e| e.to_string())?;
+        if sweep["cleaned"] != json!(1)
+            || sweep["preserved"] != json!(1)
+            || sweep["skipped_live_worker"] != json!(2)
+            || sweep["failed"] != json!(0)
+        {
+            return Err(format!("unexpected sweep counts: {sweep}"));
+        }
+
+        if !wt_working.exists()
+            || herdr_state
+                .lock()
+                .unwrap()
+                .closed_workspaces
+                .contains(&ws_working)
+        {
+            return Err("working agent past 1h grace must remain protected".to_string());
+        }
+        if !wt_recent_idle.exists()
+            || herdr_state
+                .lock()
+                .unwrap()
+                .closed_workspaces
+                .contains(&ws_recent_idle)
+        {
+            return Err("idle agent within 1h grace must remain protected".to_string());
+        }
+        if wt_old_done_clean.exists()
+            || !herdr_state
+                .lock()
+                .unwrap()
+                .closed_workspaces
+                .contains(&ws_old_done_clean)
+        {
+            return Err(
+                "done agent past 1h grace with clean worktree should be fully cleaned".to_string(),
+            );
+        }
+        if !wt_old_idle_dirty.exists()
+            || !herdr_state
+                .lock()
+                .unwrap()
+                .closed_workspaces
+                .contains(&ws_old_idle_dirty)
+        {
+            return Err(
+                "idle agent past 1h grace with dirty worktree should close workspace and preserve worktree"
+                    .to_string(),
+            );
+        }
+
+        let cu_out = run_cli(&["catchup", "--json"]);
+        if !cu_out.status.success() {
+            return Err("catchup --json failed".to_string());
+        }
+        let cu: Value = serde_json::from_slice(&cu_out.stdout).map_err(|e| e.to_string())?;
+        let pending_ids: Vec<&str> = cu["pending_cleanups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["task_id"].as_str())
+            .collect();
+        if pending_ids.len() != 2
+            || !pending_ids.contains(&t_working.as_str())
+            || !pending_ids.contains(&t_recent_idle.as_str())
+        {
+            return Err(format!(
+                "expected only working + within-grace idle in pending_cleanups, got: {cu}"
+            ));
+        }
+
+        Ok(())
+    }
+    .await;
+
+    server_task.abort();
+    let _ = fs::remove_dir_all(&tmp);
+    let _ = admin
+        .execute("SELECT pg_advisory_unlock($1)", &[&CLI_TEST_LOCK_KEY])
+        .await;
+
+    if let Err(msg) = res {
+        panic!("cleanup_sweep_tears_down_idle_and_done_panes_after_one_hour_grace_preserving_working_and_dirty failed: {msg}");
+    }
+}

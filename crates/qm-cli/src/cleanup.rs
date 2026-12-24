@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use qm_herdr::{
     canonical_or_clean_path, delete_merged_branch, inspect_branch_for_deletion,
@@ -7,12 +8,13 @@ use qm_herdr::{
     BranchDeleteOutcome, BranchMergeStatus, HerdrBackend, HerdrError, WorktreeInspection,
 };
 use qm_store::{
-    is_live_worker_status, resolve_repo_path, ActiveDispatch, BranchCleanupAction,
+    evaluate_cleanup_worker_teardown, format_grace_duration, is_live_worker_status,
+    parse_rfc3339_utc, resolve_repo_path, ActiveDispatch, BranchCleanupAction,
     BranchCleanupOutcome, CleanupEventSummary, CleanupOverallOutcome, CleanupSweepReport,
     CleanupTrigger, ClosedDispatchedTask, DispatchMode, DispatchRecord, DomainError,
     HerdrCleanupAction, HerdrCleanupOutcome, QmConfig, RecordCleanupInput, Store, StoreError,
-    TaskCleanupReport, WorktreeCleanupAction, WorktreeCleanupOutcome, WorktreePreserveReason,
-    WriteStore, DEFAULT_BASE_BRANCH,
+    TaskCleanupReport, WorkerTeardownDecision, WorktreeCleanupAction, WorktreeCleanupOutcome,
+    WorktreePreserveReason, WriteStore, DEFAULT_BASE_BRANCH,
 };
 
 use crate::dispatch::CliError;
@@ -107,6 +109,7 @@ pub async fn run_post_close_cleanup(
         false,
         None,
         None,
+        None,
     )
     .await
     {
@@ -129,15 +132,23 @@ pub async fn execute_cleanup_task(
     actor: &str,
     trigger: CleanupTrigger,
     dry_run: bool,
+    idle_grace_override: Option<Duration>,
     preloaded_active: Option<&[ActiveDispatch]>,
     preloaded_task: Option<&ClosedDispatchedTask>,
 ) -> Result<TaskCleanupReport, CliError> {
-    let (resolved_id, task_title, task_repo, dispatches, latest_cleanup) =
+    let idle_grace = match idle_grace_override {
+        Some(d) => d,
+        None => cfg.cleanup_idle_grace()?,
+    };
+    let now = SystemTime::now();
+
+    let (resolved_id, task_title, task_repo, closed_at_str, dispatches, latest_cleanup) =
         if let Some(ct) = preloaded_task {
             (
                 ct.task_id.clone(),
                 Some(ct.title.clone()),
                 ct.repo.clone(),
+                ct.closed_at.clone(),
                 ct.dispatches.clone(),
                 ct.latest_cleanup.clone(),
             )
@@ -156,10 +167,14 @@ pub async fn execute_cleanup_task(
                 detail.id,
                 Some(detail.title),
                 detail.repo,
+                detail.closed_at,
                 dispatches,
                 latest_cleanup,
             )
         };
+    let closed_at = closed_at_str
+        .as_deref()
+        .and_then(|s| parse_rfc3339_utc(s).ok());
 
     if dispatches.is_empty() {
         return Ok(TaskCleanupReport {
@@ -275,7 +290,16 @@ pub async fn execute_cleanup_task(
             any_liveness_check_failed: false,
         }
     } else {
-        evaluate_herdr_cleanup(&dispatches, &other_active, herdr, dry_run).await
+        evaluate_herdr_cleanup(
+            &dispatches,
+            &other_active,
+            herdr,
+            closed_at,
+            now,
+            idle_grace,
+            dry_run,
+        )
+        .await
     };
 
     // 2. Git worktree & branch inspection / removal under live-worker + dirty/unmerged rails.
@@ -409,6 +433,7 @@ pub async fn execute_cleanup_task(
 /// Scans closed tasks that have recorded `task.dispatched` events and either
 /// lists those with remaining live machinery (`dry_run = true`) or cleans them
 /// under the exact same rails as single-task cleanup (`dry_run = false`).
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_cleanup_sweep(
     store: CleanupStore<'_>,
     cfg: &QmConfig,
@@ -417,6 +442,7 @@ pub async fn execute_cleanup_sweep(
     limit: Option<i64>,
     actor: &str,
     dry_run: bool,
+    idle_grace_override: Option<Duration>,
 ) -> Result<CleanupSweepReport, CliError> {
     if let Some(lim) = limit {
         if lim < 0 {
@@ -425,6 +451,10 @@ pub async fn execute_cleanup_sweep(
             );
         }
     }
+    let idle_grace = match idle_grace_override {
+        Some(d) => d,
+        None => cfg.cleanup_idle_grace()?,
+    };
 
     let closed_tasks = store.list_closed_dispatched_tasks(repo, limit).await?;
     let active_dispatches = store.list_active_dispatches().await?;
@@ -454,6 +484,7 @@ pub async fn execute_cleanup_sweep(
             actor,
             CleanupTrigger::Sweep,
             dry_run,
+            Some(idle_grace),
             Some(&active_dispatches),
             Some(ct),
         )
@@ -544,10 +575,28 @@ struct WorkspaceTargetGroup {
     agent_names: Vec<String>,
 }
 
+enum GroupAgentTeardownCheck {
+    /// At least one matching agent blocks teardown (either actively
+    /// working/blocked/unknown, or idle/done within the closed-task grace window).
+    Blocked {
+        agent: AgentInfo,
+        decision: WorkerTeardownDecision,
+    },
+    /// All matching agents are either absent, exited/stopped/failed/dead, or
+    /// idle/done past the closed-task grace window.
+    Eligible {
+        /// Any idle/done agents whose grace window expired (`(label, status)`).
+        expired_idle_agents: Vec<(String, String)>,
+    },
+}
+
 async fn evaluate_herdr_cleanup(
     dispatches: &[DispatchRecord],
     other_active: &[&ActiveDispatch],
     herdr: &dyn HerdrBackend,
+    closed_at: Option<SystemTime>,
+    now: SystemTime,
+    idle_grace: Duration,
     dry_run: bool,
 ) -> HerdrEvalResult {
     let groups = build_workspace_groups(dispatches);
@@ -595,18 +644,23 @@ async fn evaluate_herdr_cleanup(
     let mut any_liveness_check_failed = false;
 
     for group in groups {
-        // 1. Live-worker rail: check agent.list and agent.get using the exact
-        //    same `is_live_worker_status` notion review.rs uses.
-        match find_live_agent_for_group(&group, &agents, herdr).await {
-            Ok(Some(live)) => {
+        // 1. Live-worker + idle/done grace-window rail: inspect every matching
+        //    agent in the group so an active worker/reviewer always blocks
+        //    teardown even if a sibling agent is idle past grace.
+        let expired_idle_note = match check_group_agent_teardown(
+            &group, &agents, herdr, closed_at, now, idle_grace,
+        )
+        .await
+        {
+            Ok(GroupAgentTeardownCheck::Blocked { agent, decision }) => {
                 any_live_worker = true;
-                let agent_label = live
+                let agent_label = agent
                     .name
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
                     .or_else(|| group.agent_names.first().map(String::as_str))
                     .unwrap_or("worker");
-                let pane_label = if live.pane_id.trim().is_empty() {
+                let pane_label = if agent.pane_id.trim().is_empty() {
                     group
                         .pane_ids
                         .first()
@@ -614,28 +668,47 @@ async fn evaluate_herdr_cleanup(
                         .unwrap_or("-")
                         .to_string()
                 } else {
-                    live.pane_id.clone()
+                    agent.pane_id.clone()
                 };
-                let ws_label = if live.workspace_id.trim().is_empty() {
+                let ws_label = if agent.workspace_id.trim().is_empty() {
                     non_empty_opt(&group.workspace_id)
                 } else {
-                    Some(live.workspace_id.clone())
+                    Some(agent.workspace_id.clone())
                 };
+                let reason = match decision {
+                        WorkerTeardownDecision::BlockedWithinGrace { remaining, grace } => {
+                            let grace_str = format_grace_duration(grace);
+                            match remaining {
+                                Some(rem) => format!(
+                                    "live worker {agent_label} (status={}) still attached in pane {pane_label}; waiting for {grace_str} idle grace window ({} remaining)",
+                                    agent.agent_status,
+                                    format_grace_duration(rem)
+                                ),
+                                None => format!(
+                                    "live worker {agent_label} (status={}) still attached in pane {pane_label}; missing closed_at for {grace_str} idle grace window",
+                                    agent.agent_status
+                                ),
+                            }
+                        }
+                        _ => format!(
+                            "live worker {agent_label} (status={}) still attached in pane {pane_label}; skipping teardown",
+                            agent.agent_status
+                        ),
+                    };
                 outcomes.push(HerdrCleanupOutcome {
                     action: HerdrCleanupAction::SkippedLiveWorker,
                     workspace_id: ws_label,
-                    pane_id: Some(pane_label.clone()),
+                    pane_id: Some(pane_label),
                     agent_name: Some(agent_label.to_string()),
-                    live_agent_status: Some(live.agent_status.clone()),
+                    live_agent_status: Some(agent.agent_status),
                     shared_workspace: false,
-                    reason: format!(
-                        "live worker {agent_label} (status={}) still attached in pane {pane_label}; skipping teardown",
-                        live.agent_status
-                    ),
+                    reason,
                 });
                 continue;
             }
-            Ok(None) => {}
+            Ok(GroupAgentTeardownCheck::Eligible {
+                expired_idle_agents,
+            }) => format_expired_idle_note(&expired_idle_agents, idle_grace),
             Err(err) => {
                 any_liveness_check_failed = true;
                 outcomes.push(HerdrCleanupOutcome {
@@ -649,23 +722,23 @@ async fn evaluate_herdr_cleanup(
                 });
                 continue;
             }
-        }
+        };
 
         // Degenerate dispatch with pane_id only (no workspace_id).
         if group.workspace_id.is_empty() {
             for pane_id in &group.pane_ids {
-                outcomes.push(
-                    close_single_pane_target(
-                        None,
-                        pane_id,
-                        group.agent_names.first().map(String::as_str),
-                        false,
-                        other_active,
-                        herdr,
-                        dry_run,
-                    )
-                    .await,
-                );
+                let mut outcome = close_single_pane_target(
+                    None,
+                    pane_id,
+                    group.agent_names.first().map(String::as_str),
+                    false,
+                    other_active,
+                    herdr,
+                    dry_run,
+                )
+                .await;
+                append_reason_note(&mut outcome, expired_idle_note.as_deref());
+                outcomes.push(outcome);
             }
             continue;
         }
@@ -867,6 +940,7 @@ async fn evaluate_herdr_cleanup(
                     HerdrCleanupAction::PaneClosed | HerdrCleanupAction::WouldClosePane
                 ) {
                     outcome.reason = format!("{} ({shared_note})", outcome.reason);
+                    append_reason_note(&mut outcome, expired_idle_note.as_deref());
                 }
                 outcomes.push(outcome);
             }
@@ -875,7 +949,7 @@ async fn evaluate_herdr_cleanup(
 
         // Exclusive workspace: close the whole workspace (ending its panes & session).
         if dry_run {
-            outcomes.push(HerdrCleanupOutcome {
+            let mut outcome = HerdrCleanupOutcome {
                 action: HerdrCleanupAction::WouldCloseWorkspace,
                 workspace_id: Some(ws_id.clone()),
                 pane_id: group.pane_ids.first().cloned(),
@@ -883,20 +957,26 @@ async fn evaluate_herdr_cleanup(
                 live_agent_status: None,
                 shared_workspace: false,
                 reason: format!("would close exclusive workspace {ws_id}"),
-            });
+            };
+            append_reason_note(&mut outcome, expired_idle_note.as_deref());
+            outcomes.push(outcome);
             continue;
         }
 
         match herdr.close_workspace(ws_id).await {
-            Ok(true) => outcomes.push(HerdrCleanupOutcome {
-                action: HerdrCleanupAction::WorkspaceClosed,
-                workspace_id: Some(ws_id.clone()),
-                pane_id: group.pane_ids.first().cloned(),
-                agent_name: group.agent_names.first().cloned(),
-                live_agent_status: None,
-                shared_workspace: false,
-                reason: format!("closed workspace {ws_id}"),
-            }),
+            Ok(true) => {
+                let mut outcome = HerdrCleanupOutcome {
+                    action: HerdrCleanupAction::WorkspaceClosed,
+                    workspace_id: Some(ws_id.clone()),
+                    pane_id: group.pane_ids.first().cloned(),
+                    agent_name: group.agent_names.first().cloned(),
+                    live_agent_status: None,
+                    shared_workspace: false,
+                    reason: format!("closed workspace {ws_id}"),
+                };
+                append_reason_note(&mut outcome, expired_idle_note.as_deref());
+                outcomes.push(outcome);
+            }
             Ok(false) => outcomes.push(HerdrCleanupOutcome {
                 action: HerdrCleanupAction::AlreadyGone,
                 workspace_id: Some(ws_id.clone()),
@@ -925,15 +1005,60 @@ async fn evaluate_herdr_cleanup(
     }
 }
 
-async fn find_live_agent_for_group(
+fn append_reason_note(outcome: &mut HerdrCleanupOutcome, note: Option<&str>) {
+    if let Some(extra) = note.filter(|s| !s.is_empty()) {
+        if matches!(
+            outcome.action,
+            HerdrCleanupAction::WorkspaceClosed
+                | HerdrCleanupAction::PaneClosed
+                | HerdrCleanupAction::WouldCloseWorkspace
+                | HerdrCleanupAction::WouldClosePane
+        ) {
+            outcome.reason = format!("{} ({extra})", outcome.reason);
+        }
+    }
+}
+
+fn format_expired_idle_note(expired: &[(String, String)], idle_grace: Duration) -> Option<String> {
+    if expired.is_empty() {
+        return None;
+    }
+    let grace_str = format_grace_duration(idle_grace);
+    let summary: Vec<String> = expired
+        .iter()
+        .map(|(label, status)| format!("{status} agent {label}"))
+        .collect();
+    Some(format!(
+        "{} past {grace_str} grace window",
+        summary.join(", ")
+    ))
+}
+
+async fn check_group_agent_teardown(
     group: &WorkspaceTargetGroup,
     agents: &[AgentInfo],
     herdr: &dyn HerdrBackend,
-) -> Result<Option<AgentInfo>, HerdrError> {
+    closed_at: Option<SystemTime>,
+    now: SystemTime,
+    idle_grace: Duration,
+) -> Result<GroupAgentTeardownCheck, HerdrError> {
     let pane_set: BTreeSet<&str> = group.pane_ids.iter().map(String::as_str).collect();
     let name_set: BTreeSet<&str> = group.agent_names.iter().map(String::as_str).collect();
 
-    if let Some(found) = agents.iter().find(|a| {
+    let mut matched: Vec<AgentInfo> = Vec::new();
+    let mut seen_keys: BTreeSet<(String, String)> = BTreeSet::new();
+
+    let mut push_unique = |a: AgentInfo| {
+        let key = (
+            a.pane_id.trim().to_string(),
+            a.name.as_deref().unwrap_or("").trim().to_string(),
+        );
+        if seen_keys.insert(key) {
+            matched.push(a);
+        }
+    };
+
+    for a in agents {
         let name_match = a
             .name
             .as_deref()
@@ -942,9 +1067,9 @@ async fn find_live_agent_for_group(
         let pane_match = !a.pane_id.trim().is_empty()
             && pane_set.contains(a.pane_id.as_str())
             && a.agent.is_some();
-        (name_match || pane_match) && is_live_worker_status(&a.agent_status)
-    }) {
-        return Ok(Some(found.clone()));
+        if name_match || pane_match {
+            push_unique(a.clone());
+        }
     }
 
     // Secondary targeted check via `agent.get` in case a backend reports an
@@ -954,13 +1079,48 @@ async fn find_live_agent_for_group(
             continue;
         }
         if let Some(agent) = herdr.get_agent(target).await? {
-            if is_live_worker_status(&agent.agent_status) {
-                return Ok(Some(agent));
-            }
+            push_unique(agent);
         }
     }
 
-    Ok(None)
+    let mut grace_blocker: Option<(AgentInfo, WorkerTeardownDecision)> = None;
+    let mut expired_idle_agents: Vec<(String, String)> = Vec::new();
+
+    for agent in matched {
+        let decision =
+            evaluate_cleanup_worker_teardown(&agent.agent_status, closed_at, now, idle_grace);
+        match decision {
+            WorkerTeardownDecision::BlockedActive => {
+                return Ok(GroupAgentTeardownCheck::Blocked { agent, decision });
+            }
+            WorkerTeardownDecision::BlockedWithinGrace { .. } => {
+                if grace_blocker.is_none() {
+                    grace_blocker = Some((agent, decision));
+                }
+            }
+            WorkerTeardownDecision::EligibleIdleGraceExpired { .. } => {
+                let label = agent
+                    .name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        (!agent.pane_id.trim().is_empty()).then_some(agent.pane_id.as_str())
+                    })
+                    .unwrap_or("worker")
+                    .to_string();
+                expired_idle_agents.push((label, agent.agent_status.trim().to_ascii_lowercase()));
+            }
+            WorkerTeardownDecision::EligibleExited => {}
+        }
+    }
+
+    if let Some((agent, decision)) = grace_blocker {
+        return Ok(GroupAgentTeardownCheck::Blocked { agent, decision });
+    }
+
+    Ok(GroupAgentTeardownCheck::Eligible {
+        expired_idle_agents,
+    })
 }
 
 async fn close_single_pane_target(
@@ -1856,7 +2016,16 @@ mod tests {
             &prep.path,
             &prep.branch,
         )];
-        let heval = evaluate_herdr_cleanup(&dispatches, &[], &herdr, false).await;
+        let heval = evaluate_herdr_cleanup(
+            &dispatches,
+            &[],
+            &herdr,
+            Some(SystemTime::UNIX_EPOCH),
+            SystemTime::UNIX_EPOCH + Duration::from_secs(7_200),
+            Duration::from_secs(3_600),
+            false,
+        )
+        .await;
         assert!(heval.any_live_worker);
         assert_eq!(heval.outcomes.len(), 1);
         assert_eq!(
@@ -1938,13 +2107,18 @@ mod tests {
         )];
 
         // Dry-run previews pane-only close without mutating Herdr.
-        let dry = evaluate_herdr_cleanup(&dispatches, &[], &herdr, true).await;
+        let closed_at = Some(SystemTime::UNIX_EPOCH);
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(7_200);
+        let grace = Duration::from_secs(3_600);
+        let dry =
+            evaluate_herdr_cleanup(&dispatches, &[], &herdr, closed_at, now, grace, true).await;
         assert_eq!(dry.outcomes[0].action, HerdrCleanupAction::WouldClosePane);
         assert!(dry.outcomes[0].shared_workspace);
         assert!(herdr.state.lock().unwrap().closed_panes.is_empty());
 
         // Real run closes ONLY w-shared:p1 and leaves w-shared + w-shared:p2 intact.
-        let live = evaluate_herdr_cleanup(&dispatches, &[], &herdr, false).await;
+        let live =
+            evaluate_herdr_cleanup(&dispatches, &[], &herdr, closed_at, now, grace, false).await;
         assert_eq!(live.outcomes[0].action, HerdrCleanupAction::PaneClosed);
         assert!(live.outcomes[0].shared_workspace);
         let st = herdr.state.lock().unwrap();
@@ -1991,7 +2165,11 @@ mod tests {
             "tj/ex",
         )];
 
-        let first = evaluate_herdr_cleanup(&dispatches, &[], &herdr, false).await;
+        let closed_at = Some(SystemTime::UNIX_EPOCH);
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(7_200);
+        let grace = Duration::from_secs(3_600);
+        let first =
+            evaluate_herdr_cleanup(&dispatches, &[], &herdr, closed_at, now, grace, false).await;
         assert!(!first.any_live_worker);
         assert_eq!(
             first.outcomes[0].action,
@@ -2000,7 +2178,8 @@ mod tests {
         assert_eq!(herdr.state.lock().unwrap().closed_workspaces, vec!["w5"]);
 
         // Second run observes already-gone as success without issuing another close.
-        let second = evaluate_herdr_cleanup(&dispatches, &[], &herdr, false).await;
+        let second =
+            evaluate_herdr_cleanup(&dispatches, &[], &herdr, closed_at, now, grace, false).await;
         assert_eq!(second.outcomes[0].action, HerdrCleanupAction::AlreadyGone);
         assert_eq!(herdr.state.lock().unwrap().closed_workspaces.len(), 1);
     }
@@ -2149,7 +2328,16 @@ mod tests {
             &clean_wt.branch,
         )];
 
-        let heval = evaluate_herdr_cleanup(&dispatches, &[], &herdr, false).await;
+        let heval = evaluate_herdr_cleanup(
+            &dispatches,
+            &[],
+            &herdr,
+            Some(SystemTime::UNIX_EPOCH),
+            SystemTime::UNIX_EPOCH + Duration::from_secs(7_200),
+            Duration::from_secs(3_600),
+            false,
+        )
+        .await;
         assert!(heval.any_liveness_check_failed);
         assert_eq!(heval.outcomes[0].action, HerdrCleanupAction::Failed);
 
@@ -2165,6 +2353,272 @@ mod tests {
         assert_eq!(wt_out.action, WorktreeCleanupAction::SkippedHerdrUnverified);
         assert_eq!(br_out.action, BranchCleanupAction::SkippedHerdrUnverified);
         assert!(clean_wt.path.exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn herdr_cleanup_idle_done_grace_window_protects_active_and_dirty_worktrees() {
+        let tmp = scratch_dir("idle-grace");
+        let repo = tmp.join("repo");
+        let wt_root = tmp.join("wts");
+        init_repo(&repo);
+
+        let closed_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let grace = Duration::from_secs(3_600);
+        let within_grace = closed_at + Duration::from_secs(1_800); // 30m after close
+        let past_grace = closed_at + Duration::from_secs(3_660); // 61m after close
+
+        // 1. Idle agent within 1h grace is skipped; past 1h grace closes workspace + removes clean merged worktree.
+        let clean_wt =
+            prepare_task_worktree(&repo, &wt_root, "tj/", "main", "t-grc001", "Grace clean")
+                .unwrap();
+        let herdr_clean = FakeHerdr::new(FakeHerdrState {
+            agents: vec![AgentInfo {
+                name: Some("t-grc001".to_string()),
+                agent: Some("agy".to_string()),
+                agent_status: "idle".to_string(),
+                pane_id: "w10:p1".to_string(),
+                tab_id: "w10:t1".to_string(),
+                workspace_id: "w10".to_string(),
+                ..Default::default()
+            }],
+            workspaces: vec![WorkspaceInfo {
+                workspace_id: "w10".to_string(),
+                label: "t-grc001".to_string(),
+                pane_count: 1,
+                tab_count: 1,
+                ..Default::default()
+            }],
+            panes: vec![PaneInfo {
+                pane_id: "w10:p1".to_string(),
+                workspace_id: "w10".to_string(),
+                tab_id: "w10:t1".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let dispatches_clean = vec![sample_dispatch(
+            "t-grc001",
+            "w10",
+            "w10:p1",
+            &clean_wt.path,
+            &clean_wt.branch,
+        )];
+
+        let before = evaluate_herdr_cleanup(
+            &dispatches_clean,
+            &[],
+            &herdr_clean,
+            Some(closed_at),
+            within_grace,
+            grace,
+            false,
+        )
+        .await;
+        assert!(before.any_live_worker);
+        assert_eq!(
+            before.outcomes[0].action,
+            HerdrCleanupAction::SkippedLiveWorker
+        );
+        assert!(before.outcomes[0].reason.contains("1h idle grace window"));
+        assert!(before.outcomes[0].reason.contains("30m remaining"));
+        assert!(herdr_clean
+            .state
+            .lock()
+            .unwrap()
+            .closed_workspaces
+            .is_empty());
+
+        let after = evaluate_herdr_cleanup(
+            &dispatches_clean,
+            &[],
+            &herdr_clean,
+            Some(closed_at),
+            past_grace,
+            grace,
+            false,
+        )
+        .await;
+        assert!(!after.any_live_worker);
+        assert_eq!(
+            after.outcomes[0].action,
+            HerdrCleanupAction::WorkspaceClosed
+        );
+        assert!(after.outcomes[0]
+            .reason
+            .contains("idle agent t-grc001 past 1h grace window"));
+        let (wt_clean, br_clean) = evaluate_worktree_and_branch_cleanup(
+            &dispatches_clean,
+            &[],
+            Some(&repo),
+            "main",
+            after.any_live_worker,
+            after.any_liveness_check_failed,
+            false,
+        );
+        assert_eq!(wt_clean.action, WorktreeCleanupAction::Removed);
+        assert_eq!(br_clean.action, BranchCleanupAction::Deleted);
+        assert!(!clean_wt.path.exists());
+
+        // 2. Done agent past 1h grace closes workspace, while dirty worktree stays preserved.
+        let dirty_wt =
+            prepare_task_worktree(&repo, &wt_root, "tj/", "main", "t-grc002", "Grace dirty")
+                .unwrap();
+        fs::write(dirty_wt.path.join("uncommitted.txt"), "keep\n").unwrap();
+        let herdr_dirty = FakeHerdr::new(FakeHerdrState {
+            agents: vec![AgentInfo {
+                name: Some("t-grc002".to_string()),
+                agent: Some("agy".to_string()),
+                agent_status: "done".to_string(),
+                pane_id: "w11:p1".to_string(),
+                tab_id: "w11:t1".to_string(),
+                workspace_id: "w11".to_string(),
+                ..Default::default()
+            }],
+            workspaces: vec![WorkspaceInfo {
+                workspace_id: "w11".to_string(),
+                label: "t-grc002".to_string(),
+                pane_count: 1,
+                tab_count: 1,
+                ..Default::default()
+            }],
+            panes: vec![PaneInfo {
+                pane_id: "w11:p1".to_string(),
+                workspace_id: "w11".to_string(),
+                tab_id: "w11:t1".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let dispatches_dirty = vec![sample_dispatch(
+            "t-grc002",
+            "w11",
+            "w11:p1",
+            &dirty_wt.path,
+            &dirty_wt.branch,
+        )];
+        let after_dirty = evaluate_herdr_cleanup(
+            &dispatches_dirty,
+            &[],
+            &herdr_dirty,
+            Some(closed_at),
+            past_grace,
+            grace,
+            false,
+        )
+        .await;
+        assert!(!after_dirty.any_live_worker);
+        assert_eq!(
+            after_dirty.outcomes[0].action,
+            HerdrCleanupAction::WorkspaceClosed
+        );
+        let (wt_dirty, br_dirty) = evaluate_worktree_and_branch_cleanup(
+            &dispatches_dirty,
+            &[],
+            Some(&repo),
+            "main",
+            after_dirty.any_live_worker,
+            after_dirty.any_liveness_check_failed,
+            false,
+        );
+        assert_eq!(wt_dirty.action, WorktreeCleanupAction::Preserved);
+        assert_eq!(
+            wt_dirty.preserve_reason,
+            Some(WorktreePreserveReason::Dirty)
+        );
+        assert_eq!(br_dirty.action, BranchCleanupAction::Preserved);
+        assert!(dirty_wt.path.exists());
+
+        // 3. Multi-agent group: idle worker past grace + working reviewer STILL blocks teardown.
+        let mut rev_disp = sample_dispatch(
+            "t-grc003",
+            "w12",
+            "w12:p2",
+            Path::new("/tmp/unused"),
+            "tj/g3",
+        );
+        rev_disp.mode = DispatchMode::Verify;
+        rev_disp.agent_name = "rev-t-grc003-r1".to_string();
+        let dispatches_multi = vec![
+            sample_dispatch(
+                "t-grc003",
+                "w12",
+                "w12:p1",
+                Path::new("/tmp/unused"),
+                "tj/g3",
+            ),
+            rev_disp,
+        ];
+        let herdr_multi = FakeHerdr::new(FakeHerdrState {
+            agents: vec![
+                AgentInfo {
+                    name: Some("t-grc003".to_string()),
+                    agent: Some("agy".to_string()),
+                    agent_status: "idle".to_string(),
+                    pane_id: "w12:p1".to_string(),
+                    tab_id: "w12:t1".to_string(),
+                    workspace_id: "w12".to_string(),
+                    ..Default::default()
+                },
+                AgentInfo {
+                    name: Some("rev-t-grc003-r1".to_string()),
+                    agent: Some("codex".to_string()),
+                    agent_status: "working".to_string(),
+                    pane_id: "w12:p2".to_string(),
+                    tab_id: "w12:t2".to_string(),
+                    workspace_id: "w12".to_string(),
+                    ..Default::default()
+                },
+            ],
+            workspaces: vec![WorkspaceInfo {
+                workspace_id: "w12".to_string(),
+                label: "t-grc003".to_string(),
+                pane_count: 2,
+                tab_count: 2,
+                ..Default::default()
+            }],
+            panes: vec![
+                PaneInfo {
+                    pane_id: "w12:p1".to_string(),
+                    workspace_id: "w12".to_string(),
+                    tab_id: "w12:t1".to_string(),
+                    ..Default::default()
+                },
+                PaneInfo {
+                    pane_id: "w12:p2".to_string(),
+                    workspace_id: "w12".to_string(),
+                    tab_id: "w12:t2".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let multi_eval = evaluate_herdr_cleanup(
+            &dispatches_multi,
+            &[],
+            &herdr_multi,
+            Some(closed_at),
+            past_grace,
+            grace,
+            false,
+        )
+        .await;
+        assert!(multi_eval.any_live_worker);
+        assert_eq!(
+            multi_eval.outcomes[0].action,
+            HerdrCleanupAction::SkippedLiveWorker
+        );
+        assert_eq!(
+            multi_eval.outcomes[0].live_agent_status.as_deref(),
+            Some("working")
+        );
+        assert!(herdr_multi
+            .state
+            .lock()
+            .unwrap()
+            .closed_workspaces
+            .is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
     }

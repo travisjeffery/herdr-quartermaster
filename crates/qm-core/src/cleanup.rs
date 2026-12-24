@@ -1,8 +1,12 @@
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
 use crate::prime::DispatchRecord;
+
+/// Default grace window after a task is closed before an `idle` or `done`
+/// interactive agent pane is torn down by cleanup (1 hour).
+pub const DEFAULT_CLEANUP_IDLE_GRACE_SECS: u64 = 3_600;
 
 /// Canonical `qm.events` kind recorded on every post-close or standalone
 /// cleanup attempt (referencing the task's dispatch record without deleting or
@@ -16,13 +20,122 @@ pub const EVENT_TASK_CLEANUP: &str = "task.cleanup";
 pub const CLEANUP_NOTE_PREFIX: &str = "CLEANUP:";
 
 /// Reports whether a Herdr agent status represents a genuinely live worker
-/// (not stopped, failed, exited, or dead). Shared between the review loop and
-/// post-close cleanup so both enforce the exact same liveness notion.
+/// (not stopped, failed, exited, or dead). Used by the review loop and by
+/// cleanup's foreign-agent shared-workspace guard.
 pub fn is_live_worker_status(status: &str) -> bool {
     !matches!(
         status.trim().to_ascii_lowercase().as_str(),
         "stopped" | "failed" | "exited" | "dead"
     )
+}
+
+/// Reports whether a Herdr agent status is a settled interactive state (`idle`
+/// or `done`) eligible for closed-task teardown once the grace window elapses.
+/// Actively running (`working`), approval-waiting (`blocked`), and unclassified
+/// (`unknown`/empty) agents are never eligible for grace-window teardown.
+pub fn is_idle_or_done_worker_status(status: &str) -> bool {
+    matches!(status.trim().to_ascii_lowercase().as_str(), "idle" | "done")
+}
+
+/// Cleanup teardown eligibility decision for one Herdr agent attached to a
+/// closed task's dispatch target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerTeardownDecision {
+    /// Agent is already exited/stopped/failed/dead; tear down immediately.
+    EligibleExited,
+    /// Agent is `idle` or `done` and the closed task's grace window has elapsed.
+    EligibleIdleGraceExpired { elapsed: Duration, grace: Duration },
+    /// Agent is actively working, blocked, or unclassified; never tear down.
+    BlockedActive,
+    /// Agent is `idle` or `done`, but the closed task is still within the grace
+    /// window (or `closed_at` is missing/in the future); defer teardown.
+    BlockedWithinGrace {
+        remaining: Option<Duration>,
+        grace: Duration,
+    },
+}
+
+impl WorkerTeardownDecision {
+    pub fn blocks_teardown(self) -> bool {
+        matches!(self, Self::BlockedActive | Self::BlockedWithinGrace { .. })
+    }
+}
+
+/// Evaluates whether a Herdr agent on a closed task blocks teardown under the
+/// configured `idle_grace` window (default: 1h).
+///
+/// - Exited/stopped/failed/dead agents are immediately eligible.
+/// - `working`, `blocked`, `unknown`, and unrecognized statuses always block.
+/// - `idle` and `done` agents block until `now >= closed_at + idle_grace`.
+///   Missing or future `closed_at` fails safe by blocking until verified.
+pub fn evaluate_cleanup_worker_teardown(
+    status: &str,
+    closed_at: Option<SystemTime>,
+    now: SystemTime,
+    idle_grace: Duration,
+) -> WorkerTeardownDecision {
+    if !is_live_worker_status(status) {
+        return WorkerTeardownDecision::EligibleExited;
+    }
+    if !is_idle_or_done_worker_status(status) {
+        return WorkerTeardownDecision::BlockedActive;
+    }
+    let Some(closed_ts) = closed_at else {
+        return WorkerTeardownDecision::BlockedWithinGrace {
+            remaining: None,
+            grace: idle_grace,
+        };
+    };
+    let Ok(elapsed) = now.duration_since(closed_ts) else {
+        return WorkerTeardownDecision::BlockedWithinGrace {
+            remaining: Some(idle_grace),
+            grace: idle_grace,
+        };
+    };
+    if elapsed >= idle_grace {
+        WorkerTeardownDecision::EligibleIdleGraceExpired {
+            elapsed,
+            grace: idle_grace,
+        }
+    } else {
+        WorkerTeardownDecision::BlockedWithinGrace {
+            remaining: Some(idle_grace.saturating_sub(elapsed)),
+            grace: idle_grace,
+        }
+    }
+}
+
+/// Formats a [`Duration`] concisely for cleanup reasons (e.g. `1h`, `45m`,
+/// `1h30m`, `30s`, `0s`).
+pub fn format_grace_duration(d: Duration) -> String {
+    let total_secs = d.as_secs();
+    if total_secs == 0 {
+        return "0s".to_string();
+    }
+    let days = total_secs / 86_400;
+    let rem = total_secs % 86_400;
+    let hours = rem / 3_600;
+    let rem = rem % 3_600;
+    let mins = rem / 60;
+    let secs = rem % 60;
+
+    let mut out = String::new();
+    if days > 0 {
+        out.push_str(&format!("{days}d"));
+    }
+    if hours > 0 {
+        out.push_str(&format!("{hours}h"));
+    }
+    if mins > 0 {
+        out.push_str(&format!("{mins}m"));
+    }
+    if secs > 0 && days == 0 && hours == 0 {
+        out.push_str(&format!("{secs}s"));
+    }
+    if out.is_empty() {
+        out.push_str(&format!("{total_secs}s"));
+    }
+    out
 }
 
 fn is_false(v: &bool) -> bool {
@@ -861,6 +974,106 @@ mod tests {
         assert!(!is_live_worker_status("FAILED"));
         assert!(!is_live_worker_status("exited"));
         assert!(!is_live_worker_status(" dead "));
+    }
+
+    #[test]
+    fn cleanup_worker_teardown_enforces_idle_done_grace_and_protects_active() {
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let grace = Duration::from_secs(DEFAULT_CLEANUP_IDLE_GRACE_SECS);
+
+        // Exited/stopped/failed/dead are immediately eligible regardless of closed_at.
+        for status in ["exited", "stopped", "failed", "dead"] {
+            assert_eq!(
+                evaluate_cleanup_worker_teardown(status, Some(base), base, grace),
+                WorkerTeardownDecision::EligibleExited
+            );
+            assert_eq!(
+                evaluate_cleanup_worker_teardown(status, None, base, grace),
+                WorkerTeardownDecision::EligibleExited
+            );
+        }
+
+        // working/blocked/unknown/empty ALWAYS block even long after close.
+        let way_later = base + Duration::from_secs(86_400);
+        for status in ["working", "blocked", "unknown", ""] {
+            let dec = evaluate_cleanup_worker_teardown(status, Some(base), way_later, grace);
+            assert_eq!(dec, WorkerTeardownDecision::BlockedActive);
+            assert!(dec.blocks_teardown());
+        }
+
+        // idle and done block within 1h grace and become eligible at/after 1h.
+        for status in ["idle", "done", " IDLE ", "DONE"] {
+            assert!(is_idle_or_done_worker_status(status));
+
+            let at_close = evaluate_cleanup_worker_teardown(status, Some(base), base, grace);
+            assert_eq!(
+                at_close,
+                WorkerTeardownDecision::BlockedWithinGrace {
+                    remaining: Some(grace),
+                    grace,
+                }
+            );
+            assert!(at_close.blocks_teardown());
+
+            let just_before = evaluate_cleanup_worker_teardown(
+                status,
+                Some(base),
+                base + Duration::from_secs(3_599),
+                grace,
+            );
+            assert_eq!(
+                just_before,
+                WorkerTeardownDecision::BlockedWithinGrace {
+                    remaining: Some(Duration::from_secs(1)),
+                    grace,
+                }
+            );
+
+            let at_boundary = evaluate_cleanup_worker_teardown(
+                status,
+                Some(base),
+                base + Duration::from_secs(3_600),
+                grace,
+            );
+            assert_eq!(
+                at_boundary,
+                WorkerTeardownDecision::EligibleIdleGraceExpired {
+                    elapsed: Duration::from_secs(3_600),
+                    grace,
+                }
+            );
+            assert!(!at_boundary.blocks_teardown());
+
+            // Missing closed_at or future closed_at fails safe by blocking.
+            assert!(
+                evaluate_cleanup_worker_teardown(status, None, way_later, grace).blocks_teardown()
+            );
+            assert!(evaluate_cleanup_worker_teardown(
+                status,
+                Some(base + Duration::from_secs(60)),
+                base,
+                grace
+            )
+            .blocks_teardown());
+
+            // Explicit 0s grace allows immediate teardown of idle/done.
+            assert!(
+                !evaluate_cleanup_worker_teardown(status, Some(base), base, Duration::ZERO)
+                    .blocks_teardown()
+            );
+        }
+
+        // Explicit 0s grace still protects working agents.
+        assert_eq!(
+            evaluate_cleanup_worker_teardown("working", Some(base), way_later, Duration::ZERO),
+            WorkerTeardownDecision::BlockedActive
+        );
+
+        assert_eq!(format_grace_duration(Duration::ZERO), "0s");
+        assert_eq!(format_grace_duration(Duration::from_secs(45)), "45s");
+        assert_eq!(format_grace_duration(Duration::from_secs(2_520)), "42m");
+        assert_eq!(format_grace_duration(Duration::from_secs(3_600)), "1h");
+        assert_eq!(format_grace_duration(Duration::from_secs(5_400)), "1h30m");
     }
 
     #[test]
