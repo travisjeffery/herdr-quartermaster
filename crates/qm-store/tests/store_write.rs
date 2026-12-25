@@ -182,10 +182,10 @@ async fn migration_idempotency_checksum_and_full_legacy_import() {
     run_fresh!(
         "migration_idempotency_checksum_and_full_legacy_import",
         |h| {
-            // 1. Running migrate() again is idempotent and returns v1.
+            // 1. Running migrate() again is idempotent and returns current schema.
             let status = h.writer.migrate().await.map_err(|e| e.to_string())?;
             check(
-                status.versions == vec![1, 2] && status.max_version == CURRENT_SCHEMA_VERSION,
+                status.versions == vec![1, 2, 3] && status.max_version == CURRENT_SCHEMA_VERSION,
                 format!("unexpected schema status: {status:?}"),
             )?;
 

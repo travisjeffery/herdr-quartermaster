@@ -1,15 +1,15 @@
 use std::time::{Duration, SystemTime};
 
 use qm_core::{
-    advisory_lock_id, clean_posix_path, criteria_digest, enumerate_criteria,
-    evaluation_context_digest, extract_evidence_pointers, format_dispatch_attach_note,
-    format_dispatch_failed_note, format_dispatch_note, format_system_time_rfc3339, require_task_id,
-    sort_prime_dependencies, truncate_to_micros, validate_claim_ttl, ActiveDispatch,
-    AttachDispatchResult, ClaimTaskInput, DispatchFailureRecord, DispatchMode, DispatchRecord,
-    DispatchRetrySummary, DomainError, PrimeData, PrimeDependency, RecordDispatchAttachInput,
-    RecordDispatchFailureInput, RecordDispatchInput, TaskClaim, TaskDetail, TaskHold, TaskNote,
-    TaskRelationSummary, WorkerIdentity, DEFAULT_PRIME_CHILDREN_LIMIT, DEP_BLOCKS,
-    EVENT_TASK_DISPATCHED, EVENT_TASK_DISPATCH_ATTACHED, EVENT_TASK_DISPATCH_FAILED,
+    advisory_lock_id, criteria_digest, enumerate_criteria, evaluation_context_digest,
+    extract_evidence_pointers, format_dispatch_attach_note, format_dispatch_failed_note,
+    format_dispatch_note, format_system_time_rfc3339, require_task_id, sort_prime_dependencies,
+    truncate_to_micros, validate_claim_ttl, ActiveDispatch, AttachDispatchResult, ClaimTaskInput,
+    DispatchFailureRecord, DispatchMode, DispatchRecord, DispatchRetrySummary, DomainError,
+    PrimeData, PrimeDependency, RecordDispatchAttachInput, RecordDispatchFailureInput,
+    RecordDispatchInput, TaskClaim, TaskDetail, TaskHold, TaskNote, TaskRelationSummary,
+    WorkerIdentity, DEFAULT_PRIME_CHILDREN_LIMIT, DEP_BLOCKS, EVENT_TASK_DISPATCHED,
+    EVENT_TASK_DISPATCH_ATTACHED, EVENT_TASK_DISPATCH_FAILED,
 };
 use serde_json::{json, Value};
 use tokio_postgres::{IsolationLevel, Transaction};
@@ -17,9 +17,13 @@ use tokio_postgres::{IsolationLevel, Transaction};
 use crate::close::load_task_detail_verification_tx;
 use crate::error::{AlreadyClaimedInfo, StoreError};
 use crate::messages::{load_prime_sibling_inbox_tx, settle_overdue_messages_tx};
+use crate::projections::{
+    insert_failed_dispatch_tx, normalize_worktree_path, scan_dispatch_projection_row,
+    upsert_active_dispatch_tx, UpsertDispatchProjection,
+};
 use crate::review::load_review_loop_tx;
 use crate::store::{fetch_task_detail, Store};
-use crate::write::{append_event_tx, WriteStore};
+use crate::write::{append_event_tx, append_event_with_seq_tx, WriteStore};
 
 /// Non-mutating eligibility snapshot returned by [`WriteStore::preflight_dispatch`].
 #[derive(Debug, Clone)]
@@ -347,7 +351,7 @@ impl WriteStore {
             &input.retries,
         );
 
-        let event_id = append_event_tx(
+        let (event_id, event_seq) = append_event_with_seq_tx(
             &tx,
             EVENT_TASK_DISPATCHED,
             "task",
@@ -355,6 +359,39 @@ impl WriteStore {
             actor,
             &payload,
             now,
+        )
+        .await?;
+
+        let model_opt = input
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let tab_opt = input
+            .tab_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        upsert_active_dispatch_tx(
+            &tx,
+            UpsertDispatchProjection {
+                event_id: &event_id,
+                event_seq,
+                task_id: &task_id,
+                mode: input.mode,
+                actor,
+                agent_name,
+                agent_kind,
+                model: model_opt,
+                workspace_id,
+                pane_id,
+                tab_id: tab_opt,
+                worktree_path,
+                branch,
+                claim_fencing: input.claim_fencing,
+                retries: &input.retries,
+                dispatched_at: now,
+            },
         )
         .await?;
 
@@ -466,18 +503,18 @@ impl WriteStore {
             })?;
         let row = tx
             .query_opt(
-                "SELECT event_id, payload::text \
-                 FROM qm.events \
-                 WHERE entity_type = 'task' \
-                   AND entity_id = $1 \
-                   AND kind = $2 \
-                 ORDER BY seq DESC \
+                "SELECT event_id, agent_name, agent_kind, model, workspace_id, \
+                        pane_id, tab_id, worktree_path, branch, claim_fencing \
+                 FROM qm.task_dispatches \
+                 WHERE task_id = $1 \
+                   AND state = 'failed' \
+                 ORDER BY event_seq DESC \
                  LIMIT 1",
-                &[&task_id, &EVENT_TASK_DISPATCH_FAILED],
+                &[&task_id],
             )
             .await
             .map_err(|source| StoreError::Query {
-                context: "read latest task.dispatch_failed event",
+                context: "read latest failed dispatch projection",
                 source,
             })?;
         tx.commit().await.map_err(|source| StoreError::Query {
@@ -487,28 +524,17 @@ impl WriteStore {
         let Some(row) = row else {
             return Ok(None);
         };
-        let event_id: String = row.get(0);
-        let raw_payload: String = row.get(1);
-        let payload: Value = serde_json::from_str(&raw_payload).map_err(|err| {
-            DomainError::InvalidInput(format!("corrupt task.dispatch_failed payload json: {err}"))
-        })?;
         Ok(Some(DispatchFailureSummary {
-            event_id,
-            agent_name: payload["agent_name"].as_str().unwrap_or("").to_string(),
-            agent_kind: payload["agent_kind"].as_str().unwrap_or("").to_string(),
-            model: payload["model"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string),
-            workspace_id: payload["workspace_id"].as_str().unwrap_or("").to_string(),
-            pane_id: payload["pane_id"].as_str().unwrap_or("").to_string(),
-            tab_id: payload["tab_id"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string),
-            worktree_path: payload["worktree_path"].as_str().unwrap_or("").to_string(),
-            branch: payload["branch"].as_str().unwrap_or("").to_string(),
-            claim_fencing: payload["claim_fencing"].as_i64().unwrap_or(0),
+            event_id: row.get(0),
+            agent_name: row.get(1),
+            agent_kind: row.get(2),
+            model: row.get::<_, Option<String>>(3).filter(|s| !s.is_empty()),
+            workspace_id: row.get(4),
+            pane_id: row.get(5),
+            tab_id: row.get::<_, Option<String>>(6).filter(|s| !s.is_empty()),
+            worktree_path: row.get(7),
+            branch: row.get(8),
+            claim_fencing: row.get(9),
         }))
     }
 
@@ -803,7 +829,7 @@ impl WriteStore {
             claim_fencing,
             &d.retries,
         );
-        let event_id = append_event_tx(
+        let (event_id, event_seq) = append_event_with_seq_tx(
             &tx,
             EVENT_TASK_DISPATCHED,
             "task",
@@ -811,6 +837,29 @@ impl WriteStore {
             actor,
             &dispatch_payload,
             now,
+        )
+        .await?;
+
+        upsert_active_dispatch_tx(
+            &tx,
+            UpsertDispatchProjection {
+                event_id: &event_id,
+                event_seq,
+                task_id: &task_id,
+                mode: d.mode,
+                actor,
+                agent_name,
+                agent_kind,
+                model: model_clean.as_deref(),
+                workspace_id,
+                pane_id,
+                tab_id: tab_clean.as_deref(),
+                worktree_path,
+                branch,
+                claim_fencing,
+                retries: &d.retries,
+                dispatched_at: now,
+            },
         )
         .await?;
 
@@ -1073,7 +1122,7 @@ impl WriteStore {
             }
         }
 
-        let event_id = append_event_tx(
+        let (event_id, event_seq) = append_event_with_seq_tx(
             &tx,
             EVENT_TASK_DISPATCH_FAILED,
             "task",
@@ -1081,6 +1130,39 @@ impl WriteStore {
             actor,
             &payload,
             now,
+        )
+        .await?;
+
+        let fail_model = input
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let fail_tab = input
+            .tab_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        insert_failed_dispatch_tx(
+            &tx,
+            UpsertDispatchProjection {
+                event_id: &event_id,
+                event_seq,
+                task_id: &task_id,
+                mode: input.mode,
+                actor,
+                agent_name,
+                agent_kind,
+                model: fail_model,
+                workspace_id,
+                pane_id,
+                tab_id: fail_tab,
+                worktree_path,
+                branch,
+                claim_fencing: input.claim_fencing,
+                retries: &input.retries,
+                dispatched_at: now,
+            },
         )
         .await?;
 
@@ -1215,13 +1297,20 @@ async fn check_dispatch_eligibility_tx(
 
     let blocker_rows = tx
         .query(
-            "SELECT d.depends_on_task_id, blocker.status \
+            "SELECT COALESCE(d.depends_on_task_id, d.depends_on_external) AS dep_ref, \
+                    CASE \
+                        WHEN d.depends_on_external IS NOT NULL THEN 'external' \
+                        ELSE COALESCE(blocker.status, 'unknown') \
+                    END AS dep_status \
              FROM qm.task_dependencies d \
-             JOIN qm.tasks blocker ON blocker.id = d.depends_on_task_id \
+             LEFT JOIN qm.tasks blocker ON blocker.id = d.depends_on_task_id \
              WHERE d.task_id = $1 \
                AND d.dep_type = $2 \
-               AND blocker.status <> 'closed' \
-             ORDER BY d.depends_on_task_id ASC",
+               AND ( \
+                   d.depends_on_external IS NOT NULL \
+                   OR blocker.status IS DISTINCT FROM 'closed' \
+               ) \
+             ORDER BY dep_ref ASC",
             &[&task_id, &DEP_BLOCKS],
         )
         .await
@@ -1498,6 +1587,7 @@ pub(crate) async fn fetch_task_prime_data(
         &acceptance_criteria,
         &status,
         close_verdict_id.as_deref(),
+        Some(&context_digest),
     )
     .await?;
 
@@ -1617,35 +1707,23 @@ pub(crate) async fn load_latest_dispatch_by_mode_tx(
     let mode_str = mode.as_str();
     let row = tx
         .query_opt(
-            "SELECT event_id, actor, payload::text, created_at \
-             FROM qm.events \
-             WHERE entity_type = 'task' \
-               AND entity_id = $1 \
-               AND kind = $2 \
-               AND COALESCE(payload->>'mode', 'work') = $3 \
-             ORDER BY seq DESC \
+            "SELECT task_id, event_id, dispatched_at, actor, agent_name, agent_kind, \
+                    model, mode, workspace_id, pane_id, tab_id, worktree_path, \
+                    branch, claim_fencing, retries_json::text \
+             FROM qm.task_dispatches \
+             WHERE task_id = $1 \
+               AND state <> 'failed' \
+               AND mode = $2 \
+             ORDER BY event_seq DESC \
              LIMIT 1",
-            &[&task_id, &EVENT_TASK_DISPATCHED, &mode_str],
+            &[&task_id, &mode_str],
         )
         .await
         .map_err(|source| StoreError::Query {
-            context: "read latest task.dispatched event by mode",
+            context: "read latest task dispatch projection by mode",
             source,
         })?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let event_id: String = row.get(0);
-    let actor: String = row.get(1);
-    let raw_payload: String = row.get(2);
-    let created_at: SystemTime = row.get(3);
-    Ok(Some(decode_dispatch_record(
-        task_id,
-        event_id,
-        actor,
-        &raw_payload,
-        created_at,
-    )?))
+    Ok(row.as_ref().map(|r| scan_dispatch_projection_row(r, 0)))
 }
 
 pub(crate) async fn load_latest_dispatch_tx(
@@ -1654,34 +1732,22 @@ pub(crate) async fn load_latest_dispatch_tx(
 ) -> Result<Option<DispatchRecord>, StoreError> {
     let row = tx
         .query_opt(
-            "SELECT event_id, actor, payload::text, created_at \
-             FROM qm.events \
-             WHERE entity_type = 'task' \
-               AND entity_id = $1 \
-               AND kind = $2 \
-             ORDER BY seq DESC \
+            "SELECT task_id, event_id, dispatched_at, actor, agent_name, agent_kind, \
+                    model, mode, workspace_id, pane_id, tab_id, worktree_path, \
+                    branch, claim_fencing, retries_json::text \
+             FROM qm.task_dispatches \
+             WHERE task_id = $1 \
+               AND state <> 'failed' \
+             ORDER BY event_seq DESC \
              LIMIT 1",
-            &[&task_id, &EVENT_TASK_DISPATCHED],
+            &[&task_id],
         )
         .await
         .map_err(|source| StoreError::Query {
-            context: "read latest task.dispatched event",
+            context: "read latest task dispatch projection",
             source,
         })?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let event_id: String = row.get(0);
-    let actor: String = row.get(1);
-    let raw_payload: String = row.get(2);
-    let created_at: SystemTime = row.get(3);
-    Ok(Some(decode_dispatch_record(
-        task_id,
-        event_id,
-        actor,
-        &raw_payload,
-        created_at,
-    )?))
+    Ok(row.as_ref().map(|r| scan_dispatch_projection_row(r, 0)))
 }
 
 pub(crate) async fn load_active_dispatches_tx(
@@ -1689,36 +1755,61 @@ pub(crate) async fn load_active_dispatches_tx(
 ) -> Result<Vec<ActiveDispatch>, StoreError> {
     let rows = tx
         .query(
-            "SELECT t.id, t.title, t.status, t.priority, t.repo, t.claimed_by, \
-                    e.event_id, e.actor, e.payload::text, e.created_at \
-             FROM qm.tasks t \
-             JOIN LATERAL ( \
-                 SELECT event_id, actor, payload, created_at, seq \
-                 FROM qm.events \
-                 WHERE entity_type = 'task' \
-                   AND entity_id = t.id \
-                   AND kind = $1 \
-                 ORDER BY seq DESC \
-                 LIMIT 1 \
-             ) e ON TRUE \
-             WHERE t.status <> 'closed' \
-             ORDER BY e.created_at DESC, e.seq DESC, t.id ASC",
-            &[&EVENT_TASK_DISPATCHED],
+            "SELECT task_id, title, status, priority, repo, claimed_by, \
+                    event_id, dispatched_at, actor, agent_name, agent_kind, \
+                    model, mode, workspace_id, pane_id, tab_id, worktree_path, \
+                    branch, claim_fencing, retries_json::text \
+             FROM ( \
+                 SELECT DISTINCT ON (t.id) \
+                        t.id AS task_id, t.title, t.status, t.priority, t.repo, t.claimed_by, \
+                        d.event_id, d.dispatched_at, d.actor, d.agent_name, d.agent_kind, \
+                        d.model, d.mode, d.workspace_id, d.pane_id, d.tab_id, d.worktree_path, \
+                        d.branch, d.claim_fencing, d.retries_json, d.event_seq \
+                 FROM qm.tasks t \
+                 JOIN qm.task_dispatches d ON d.task_id = t.id \
+                 WHERE t.status <> 'closed' \
+                   AND d.state <> 'failed' \
+                 ORDER BY t.id, d.event_seq DESC \
+             ) latest \
+             ORDER BY dispatched_at DESC, event_seq DESC, task_id ASC",
+            &[],
         )
         .await
         .map_err(|source| StoreError::Query {
-            context: "read active dispatches for catchup",
+            context: "read active dispatches from projection",
             source,
         })?;
 
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let task_id: String = row.get(0);
-        let event_id: String = row.get(6);
-        let actor: String = row.get(7);
-        let raw_payload: String = row.get(8);
-        let created_at: SystemTime = row.get(9);
-        let dispatch = decode_dispatch_record(&task_id, event_id, actor, &raw_payload, created_at)?;
+        let dispatched_at: SystemTime = row.get(7);
+        let mode_raw: String = row.get(12);
+        let mode = if mode_raw == "verify" {
+            DispatchMode::Verify
+        } else {
+            DispatchMode::Work
+        };
+        let retries_raw: String = row.get(19);
+        let retries =
+            serde_json::from_str::<DispatchRetrySummary>(&retries_raw).unwrap_or_default();
+        let dispatch = DispatchRecord {
+            task_id: task_id.clone(),
+            event_id: row.get(6),
+            dispatched_at: format_system_time_rfc3339(dispatched_at),
+            actor: row.get(8),
+            agent_name: row.get(9),
+            agent_kind: row.get(10),
+            model: row.get::<_, Option<String>>(11).filter(|s| !s.is_empty()),
+            mode,
+            workspace_id: row.get(13),
+            pane_id: row.get(14),
+            tab_id: row.get::<_, Option<String>>(15).filter(|s| !s.is_empty()),
+            worktree_path: row.get(16),
+            branch: row.get(17),
+            claim_fencing: row.get(18),
+            retries,
+        };
         out.push(ActiveDispatch {
             task_id,
             title: row.get(1),
@@ -1730,49 +1821,6 @@ pub(crate) async fn load_active_dispatches_tx(
         });
     }
     Ok(out)
-}
-
-pub(crate) fn decode_dispatch_record(
-    task_id: &str,
-    event_id: String,
-    actor: String,
-    raw_payload: &str,
-    created_at: SystemTime,
-) -> Result<DispatchRecord, StoreError> {
-    let payload: Value = serde_json::from_str(raw_payload).map_err(|err| {
-        DomainError::InvalidInput(format!("corrupt task.dispatched payload json: {err}"))
-    })?;
-    let mode = match payload.get("mode").and_then(Value::as_str) {
-        Some("verify") => DispatchMode::Verify,
-        _ => DispatchMode::Work,
-    };
-    let retries = payload
-        .get("retries")
-        .and_then(|v| serde_json::from_value::<DispatchRetrySummary>(v.clone()).ok())
-        .unwrap_or_default();
-    Ok(DispatchRecord {
-        task_id: task_id.to_string(),
-        event_id,
-        dispatched_at: format_system_time_rfc3339(created_at),
-        actor,
-        agent_name: payload["agent_name"].as_str().unwrap_or("").to_string(),
-        agent_kind: payload["agent_kind"].as_str().unwrap_or("").to_string(),
-        model: payload["model"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string),
-        mode,
-        workspace_id: payload["workspace_id"].as_str().unwrap_or("").to_string(),
-        pane_id: payload["pane_id"].as_str().unwrap_or("").to_string(),
-        tab_id: payload["tab_id"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string),
-        worktree_path: payload["worktree_path"].as_str().unwrap_or("").to_string(),
-        branch: payload["branch"].as_str().unwrap_or("").to_string(),
-        claim_fencing: payload["claim_fencing"].as_i64().unwrap_or(0),
-        retries,
-    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1816,22 +1864,73 @@ async fn find_conflicting_active_dispatch_tx(
     worktree_path: &str,
 ) -> Result<Option<ActiveDispatch>, StoreError> {
     let want_pane = pane_id.trim();
-    let want_wt = clean_posix_path(worktree_path.trim());
-    let active = load_active_dispatches_tx(tx).await?;
-    for item in active {
-        if item.task_id == task_id {
-            continue;
-        }
-        if !want_pane.is_empty() && item.dispatch.pane_id == want_pane {
-            return Ok(Some(item));
-        }
-        if !want_wt.is_empty()
-            && want_wt != "."
-            && !item.dispatch.worktree_path.trim().is_empty()
-            && clean_posix_path(item.dispatch.worktree_path.trim()) == want_wt
-        {
-            return Ok(Some(item));
-        }
+    let want_wt = normalize_worktree_path(worktree_path);
+    let check_wt = !want_wt.is_empty() && want_wt != ".";
+    if want_pane.is_empty() && !check_wt {
+        return Ok(None);
     }
-    Ok(None)
+
+    let row = tx
+        .query_opt(
+            "SELECT t.id, t.title, t.status, t.priority, t.repo, t.claimed_by, \
+                    d.event_id, d.dispatched_at, d.actor, d.agent_name, d.agent_kind, \
+                    d.model, d.mode, d.workspace_id, d.pane_id, d.tab_id, d.worktree_path, \
+                    d.branch, d.claim_fencing, d.retries_json::text \
+             FROM qm.task_dispatches d \
+             JOIN qm.tasks t ON t.id = d.task_id \
+             WHERE d.state IN ('launching', 'active') \
+               AND t.status <> 'closed' \
+               AND d.task_id <> $1 \
+               AND ( \
+                   ($2 <> '' AND d.pane_id = $2) \
+                   OR ($3 AND d.worktree_path_norm = $4) \
+               ) \
+             ORDER BY (d.pane_id = $2) DESC, d.event_seq DESC \
+             LIMIT 1",
+            &[&task_id, &want_pane, &check_wt, &want_wt],
+        )
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "check conflicting active dispatch in projection",
+            source,
+        })?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let conflict_task_id: String = row.get(0);
+    let dispatched_at: SystemTime = row.get(7);
+    let mode_raw: String = row.get(12);
+    let mode = if mode_raw == "verify" {
+        DispatchMode::Verify
+    } else {
+        DispatchMode::Work
+    };
+    let retries_raw: String = row.get(19);
+    let retries = serde_json::from_str::<DispatchRetrySummary>(&retries_raw).unwrap_or_default();
+    let dispatch = DispatchRecord {
+        task_id: conflict_task_id.clone(),
+        event_id: row.get(6),
+        dispatched_at: format_system_time_rfc3339(dispatched_at),
+        actor: row.get(8),
+        agent_name: row.get(9),
+        agent_kind: row.get(10),
+        model: row.get::<_, Option<String>>(11).filter(|s| !s.is_empty()),
+        mode,
+        workspace_id: row.get(13),
+        pane_id: row.get(14),
+        tab_id: row.get::<_, Option<String>>(15).filter(|s| !s.is_empty()),
+        worktree_path: row.get(16),
+        branch: row.get(17),
+        claim_fencing: row.get(18),
+        retries,
+    };
+    Ok(Some(ActiveDispatch {
+        task_id: conflict_task_id,
+        title: row.get(1),
+        status: row.get(2),
+        priority: row.get(3),
+        repo: row.get(4),
+        claimed_by: row.get(5),
+        dispatch,
+    }))
 }

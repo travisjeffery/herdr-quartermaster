@@ -331,6 +331,22 @@ impl WriteStore {
                 source,
             })?;
 
+        // Serialize `blocks` DAG mutations globally before locking any task
+        // rows so concurrent `create_task` / `add_dep` transactions under
+        // READ COMMITTED cannot introduce write-skew cycles.
+        if blocked_by
+            .iter()
+            .any(|dep| !dep.starts_with(EXTERNAL_DEP_PREFIX))
+        {
+            let dag_lock = advisory_lock_id("dep_dag", DEP_BLOCKS);
+            tx.execute("SELECT pg_advisory_xact_lock($1)", &[&dag_lock])
+                .await
+                .map_err(|source| StoreError::Query {
+                    context: "acquire blocks DAG advisory lock for create_task",
+                    source,
+                })?;
+        }
+
         if let Some(ref pid) = parent_id {
             let parent_row = tx
                 .query_opt("SELECT repo FROM qm.tasks WHERE id = $1", &[pid])
@@ -1149,6 +1165,20 @@ impl WriteStore {
                 context: "begin add_dep transaction",
                 source,
             })?;
+
+        // Serialize local `blocks` DAG cycle checks globally BEFORE taking any
+        // per-task row lock so concurrent READ COMMITTED transactions cannot
+        // introduce write-skew cycles (A -> B racing with B -> A) and lock
+        // ordering remains deadlock-free (dep_dag -> qm.tasks).
+        if !is_external && dep_type == DEP_BLOCKS {
+            let dag_lock = advisory_lock_id("dep_dag", DEP_BLOCKS);
+            tx.execute("SELECT pg_advisory_xact_lock($1)", &[&dag_lock])
+                .await
+                .map_err(|source| StoreError::Query {
+                    context: "acquire blocks DAG advisory lock for add_dep",
+                    source,
+                })?;
+        }
 
         let task_row = tx
             .query_opt(
@@ -2203,33 +2233,50 @@ pub(crate) async fn append_event_tx(
     payload: &Value,
     at: SystemTime,
 ) -> Result<String, StoreError> {
+    let (event_id, _seq) =
+        append_event_with_seq_tx(tx, kind, entity_type, entity_id, actor, payload, at).await?;
+    Ok(event_id)
+}
+
+pub(crate) async fn append_event_with_seq_tx(
+    tx: &Transaction<'_>,
+    kind: &str,
+    entity_type: &str,
+    entity_id: &str,
+    actor: &str,
+    payload: &Value,
+    at: SystemTime,
+) -> Result<(String, i64), StoreError> {
     let event_id = mint_protocol_id("evt")?;
     let payload_text = serde_json::to_string(payload)
         .map_err(|err| DomainError::InvalidInput(format!("serialize event payload: {err}")))?;
     let created_at = truncate_to_micros(at);
 
-    tx.execute(
-        "INSERT INTO qm.events \
-             (event_id, schema_v, kind, entity_type, entity_id, actor, payload, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7::text::jsonb, $8)",
-        &[
-            &event_id,
-            &ENVELOPE_VERSION,
-            &kind,
-            &entity_type,
-            &entity_id,
-            &actor,
-            &payload_text,
-            &created_at,
-        ],
-    )
-    .await
-    .map_err(|source| StoreError::Query {
-        context: "append qm.events",
-        source,
-    })?;
+    let row = tx
+        .query_one(
+            "INSERT INTO qm.events \
+                 (event_id, schema_v, kind, entity_type, entity_id, actor, payload, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7::text::jsonb, $8) \
+             RETURNING seq",
+            &[
+                &event_id,
+                &ENVELOPE_VERSION,
+                &kind,
+                &entity_type,
+                &entity_id,
+                &actor,
+                &payload_text,
+                &created_at,
+            ],
+        )
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "append qm.events",
+            source,
+        })?;
+    let seq: i64 = row.get(0);
 
-    Ok(event_id)
+    Ok((event_id, seq))
 }
 
 async fn record_lease_idempotency_key(

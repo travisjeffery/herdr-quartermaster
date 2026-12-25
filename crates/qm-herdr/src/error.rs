@@ -24,6 +24,10 @@ pub enum HerdrError {
         command: String,
         stderr: String,
     },
+    GitTimeout {
+        command: String,
+        timeout: Duration,
+    },
     InvalidInput(String),
     AgyTrust {
         path: PathBuf,
@@ -79,6 +83,11 @@ impl fmt::Display for HerdrError {
                     write!(f, "{command} failed: {}", stderr.trim())
                 }
             }
+            Self::GitTimeout { command, timeout } => write!(
+                f,
+                "git command `{command}` timed out after {}ms",
+                timeout.as_millis()
+            ),
             Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
             Self::AgyTrust { path, message } => write!(
                 f,

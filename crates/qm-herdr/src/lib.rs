@@ -35,9 +35,13 @@ pub use trust::{
     AGY_TRUSTED_WORKSPACES_KEY, QM_AGY_SETTINGS_PATH_ENV,
 };
 pub use worktree::{
-    canonical_or_clean_path, delete_merged_branch, git_common_dir, inspect_branch_for_deletion,
-    inspect_git_checkout, inspect_worktree_for_cleanup, list_git_worktrees,
-    parse_worktree_porcelain, prepare_task_worktree, prune_worktrees, remove_clean_merged_worktree,
-    worktree_target_path, BranchDeleteOutcome, BranchMergeStatus, GitCheckoutInfo, GitWorktree,
-    WorktreeDirtySummary, WorktreeInspection, WorktreePrep,
+    canonical_or_clean_path, delete_merged_branch, delete_merged_branch_async, git_common_dir,
+    git_common_dir_async, inspect_branch_for_deletion, inspect_branch_for_deletion_async,
+    inspect_git_checkout, inspect_git_checkout_async, inspect_worktree_for_cleanup,
+    inspect_worktree_for_cleanup_async, list_git_worktrees, list_git_worktrees_async,
+    parse_worktree_porcelain, prepare_task_worktree, prepare_task_worktree_async, prune_worktrees,
+    prune_worktrees_async, remove_clean_merged_worktree, remove_clean_merged_worktree_async,
+    run_git_async, run_git_with_timeout, worktree_target_path, BranchDeleteOutcome,
+    BranchMergeStatus, GitCheckoutInfo, GitWorktree, WorktreeDirtySummary, WorktreeInspection,
+    WorktreePrep, DEFAULT_GIT_TIMEOUT,
 };

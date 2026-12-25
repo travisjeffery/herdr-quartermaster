@@ -12,9 +12,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use qm_herdr::{
-    ensure_agy_trusted_workspace_for_agent, prepare_task_worktree, start_and_deliver_prompt,
-    HerdrBackend, HerdrError, OpenPaneRequest, ReadinessPolicy, StartAgentRequest, WorktreePrep,
-    DEFAULT_AGENT_START_TIMEOUT_MS,
+    ensure_agy_trusted_workspace_for_agent, prepare_task_worktree, prepare_task_worktree_async,
+    start_and_deliver_prompt, BoxFuture, HerdrBackend, HerdrError, OpenPaneRequest,
+    ReadinessPolicy, StartAgentRequest, WorktreePrep, DEFAULT_AGENT_START_TIMEOUT_MS,
 };
 use qm_store::{
     agent_name_for_task, build_pane_metadata, clean_labels, expand_home, is_valid_schedule_name,
@@ -90,6 +90,28 @@ pub trait ScheduleWorktreePreparer: Send + Sync {
         task_id: &str,
         task_title: &str,
     ) -> Result<WorktreePrep, HerdrError>;
+
+    /// Async-safe entry point (default delegates to [`Self::prepare`];
+    /// [`GitScheduleWorktrees`] overrides this with `spawn_blocking`).
+    fn prepare_async<'a>(
+        &'a self,
+        repo_path: &'a Path,
+        worktree_root: &'a Path,
+        branch_prefix: &'a str,
+        base_branch: &'a str,
+        task_id: &'a str,
+        task_title: &'a str,
+    ) -> BoxFuture<'a, Result<WorktreePrep, HerdrError>> {
+        let res = self.prepare(
+            repo_path,
+            worktree_root,
+            branch_prefix,
+            base_branch,
+            task_id,
+            task_title,
+        );
+        Box::pin(async move { res })
+    }
 }
 
 /// Default git-backed worktree preparer delegating to `qm-herdr`.
@@ -114,6 +136,34 @@ impl ScheduleWorktreePreparer for GitScheduleWorktrees {
             task_id,
             task_title,
         )
+    }
+
+    fn prepare_async<'a>(
+        &'a self,
+        repo_path: &'a Path,
+        worktree_root: &'a Path,
+        branch_prefix: &'a str,
+        base_branch: &'a str,
+        task_id: &'a str,
+        task_title: &'a str,
+    ) -> BoxFuture<'a, Result<WorktreePrep, HerdrError>> {
+        let repo_path = repo_path.to_path_buf();
+        let worktree_root = worktree_root.to_path_buf();
+        let branch_prefix = branch_prefix.to_string();
+        let base_branch = base_branch.to_string();
+        let task_id = task_id.to_string();
+        let task_title = task_title.to_string();
+        Box::pin(async move {
+            prepare_task_worktree_async(
+                repo_path,
+                worktree_root,
+                branch_prefix,
+                base_branch,
+                task_id,
+                task_title,
+            )
+            .await
+        })
     }
 }
 
@@ -787,14 +837,16 @@ async fn launch_scheduled_task(
             ))
             .into());
         }
-        let wt = worktrees.prepare(
-            &repo_path,
-            worktree_root,
-            cfg.branch_prefix(),
-            cfg.base_branch(),
-            task_id,
-            task_title,
-        )?;
+        let wt = worktrees
+            .prepare_async(
+                &repo_path,
+                worktree_root,
+                cfg.branch_prefix(),
+                cfg.base_branch(),
+                task_id,
+                task_title,
+            )
+            .await?;
         (wt.path.to_string_lossy().to_string(), wt.branch, None)
     } else {
         let dir = state_dir.join("roles").join(agent_name);

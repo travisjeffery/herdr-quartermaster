@@ -3,9 +3,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use qm_herdr::{
-    canonical_or_clean_path, delete_merged_branch, inspect_branch_for_deletion,
-    inspect_worktree_for_cleanup, prune_worktrees, remove_clean_merged_worktree, AgentInfo,
-    BranchDeleteOutcome, BranchMergeStatus, HerdrBackend, HerdrError, WorktreeInspection,
+    canonical_or_clean_path, delete_merged_branch_async, inspect_branch_for_deletion_async,
+    inspect_worktree_for_cleanup_async, prune_worktrees_async, remove_clean_merged_worktree_async,
+    AgentInfo, BranchDeleteOutcome, BranchMergeStatus, HerdrBackend, HerdrError,
+    WorktreeInspection,
 };
 use qm_store::{
     evaluate_cleanup_worker_teardown, format_grace_duration, is_live_worker_status,
@@ -321,7 +322,8 @@ pub async fn execute_cleanup_task(
         herdr_eval.any_live_worker,
         herdr_eval.any_liveness_check_failed,
         dry_run,
-    );
+    )
+    .await;
 
     let mut report = TaskCleanupReport {
         task_id: resolved_id.clone(),
@@ -456,11 +458,62 @@ pub async fn execute_cleanup_sweep(
         None => cfg.cleanup_idle_grace()?,
     };
 
+    // Guard live sweeps with a dedicated session-level Postgres advisory lock
+    // so concurrent hourly timer and manual sweeps never race Herdr/git teardown.
+    let sweep_lock = if !dry_run {
+        if let CleanupStore::Write(writer) = &store {
+            match writer.try_acquire_cleanup_sweep_lock().await? {
+                Some(lock) => Some(lock),
+                None => {
+                    return Ok(CleanupSweepReport {
+                        dry_run: false,
+                        skipped_locked: true,
+                        scanned_closed_tasks: 0,
+                        candidates: 0,
+                        cleaned: 0,
+                        preserved: 0,
+                        skipped_live_worker: 0,
+                        failed: 0,
+                        already_clean: 0,
+                        tasks: Vec::new(),
+                    });
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let result =
+        execute_cleanup_sweep_body(store, cfg, herdr, repo, limit, actor, dry_run, idle_grace)
+            .await;
+
+    if let Some(lock) = sweep_lock {
+        lock.release().await;
+    }
+
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_cleanup_sweep_body(
+    store: CleanupStore<'_>,
+    cfg: &QmConfig,
+    herdr: &dyn HerdrBackend,
+    repo: Option<&str>,
+    limit: Option<i64>,
+    actor: &str,
+    dry_run: bool,
+    idle_grace: Duration,
+) -> Result<CleanupSweepReport, CliError> {
     let closed_tasks = store.list_closed_dispatched_tasks(repo, limit).await?;
     let active_dispatches = store.list_active_dispatches().await?;
 
     let mut sweep = CleanupSweepReport {
         dry_run,
+        skipped_locked: false,
         scanned_closed_tasks: closed_tasks.len(),
         candidates: 0,
         cleaned: 0,
@@ -1229,7 +1282,7 @@ fn build_workspace_groups(dispatches: &[DispatchRecord]) -> Vec<WorkspaceTargetG
 // Git worktree & branch evaluation (dirty/unmerged rail)
 // ---------------------------------------------------------------------------
 
-fn evaluate_worktree_and_branch_cleanup(
+async fn evaluate_worktree_and_branch_cleanup(
     dispatches: &[DispatchRecord],
     other_active: &[&ActiveDispatch],
     repo_path_hint: Option<&Path>,
@@ -1344,7 +1397,13 @@ fn evaluate_worktree_and_branch_cleanup(
         );
     }
 
-    let inspection = match inspect_worktree_for_cleanup(&wt_path, repo_path_hint, base_branch) {
+    let inspection = match inspect_worktree_for_cleanup_async(
+        wt_path.clone(),
+        repo_path_hint.map(Path::to_path_buf),
+        base_branch.to_string(),
+    )
+    .await
+    {
         Ok(ins) => ins,
         Err(err) => {
             return (
@@ -1402,11 +1461,12 @@ fn evaluate_worktree_and_branch_cleanup(
                     &candidate_branches,
                     base_branch,
                     Some(&toplevel),
-                );
+                )
+                .await;
                 return (wt_out, br_out);
             }
 
-            match remove_clean_merged_worktree(&repo_root, &toplevel) {
+            match remove_clean_merged_worktree_async(repo_root.clone(), toplevel.clone()).await {
                 Ok(removed) => {
                     let wt_out = WorktreeCleanupOutcome {
                         action: if removed {
@@ -1427,7 +1487,8 @@ fn evaluate_worktree_and_branch_cleanup(
                         },
                     };
                     let br_out =
-                        delete_candidate_branches(&repo_root, &candidate_branches, base_branch);
+                        delete_candidate_branches(&repo_root, &candidate_branches, base_branch)
+                            .await;
                     (wt_out, br_out)
                 }
                 Err(err) => (
@@ -1510,7 +1571,7 @@ fn evaluate_worktree_and_branch_cleanup(
             let mut pruned = false;
             if prunable && !dry_run {
                 if let Some(ref rr) = repo_root {
-                    if prune_worktrees(rr).is_ok() {
+                    if prune_worktrees_async(rr.clone()).await.is_ok() {
                         pruned = true;
                     }
                 }
@@ -1535,9 +1596,9 @@ fn evaluate_worktree_and_branch_cleanup(
                 BranchCleanupOutcome::not_applicable("no task branch recorded")
             } else if let Some(ref rr) = repo_root {
                 if dry_run {
-                    evaluate_branches_dry_run(rr, &candidate_branches, base_branch, None)
+                    evaluate_branches_dry_run(rr, &candidate_branches, base_branch, None).await
                 } else {
-                    delete_candidate_branches(rr, &candidate_branches, base_branch)
+                    delete_candidate_branches(rr, &candidate_branches, base_branch).await
                 }
             } else {
                 BranchCleanupOutcome {
@@ -1554,7 +1615,7 @@ fn evaluate_worktree_and_branch_cleanup(
     }
 }
 
-fn evaluate_branches_dry_run(
+async fn evaluate_branches_dry_run(
     repo_root: &Path,
     branches: &[String],
     base_branch: &str,
@@ -1570,7 +1631,14 @@ fn evaluate_branches_dry_run(
     let mut had_failure = false;
 
     for branch in branches {
-        match inspect_branch_for_deletion(repo_root, branch, base_branch, ignoring_worktree) {
+        match inspect_branch_for_deletion_async(
+            repo_root.to_path_buf(),
+            branch.clone(),
+            base_branch.to_string(),
+            ignoring_worktree.map(Path::to_path_buf),
+        )
+        .await
+        {
             Ok(BranchMergeStatus::Merged { main_ref, .. }) => {
                 would_delete.push(branch.clone());
                 reasons.push(format!("{branch} merged into {main_ref}"));
@@ -1630,7 +1698,7 @@ fn evaluate_branches_dry_run(
     }
 }
 
-fn delete_candidate_branches(
+async fn delete_candidate_branches(
     repo_root: &Path,
     branches: &[String],
     base_branch: &str,
@@ -1645,7 +1713,13 @@ fn delete_candidate_branches(
     let mut had_failure = false;
 
     for branch in branches {
-        match delete_merged_branch(repo_root, branch, base_branch) {
+        match delete_merged_branch_async(
+            repo_root.to_path_buf(),
+            branch.clone(),
+            base_branch.to_string(),
+        )
+        .await
+        {
             Ok(BranchDeleteOutcome::Deleted { main_ref }) => {
                 deleted.push(branch.clone());
                 reasons.push(format!("deleted {branch} (merged into {main_ref})"));
@@ -2045,7 +2119,8 @@ mod tests {
             heval.any_live_worker,
             heval.any_liveness_check_failed,
             false,
-        );
+        )
+        .await;
         assert_eq!(wt_out.action, WorktreeCleanupAction::SkippedLiveWorker);
         assert_eq!(br_out.action, BranchCleanupAction::SkippedLiveWorker);
         assert!(
@@ -2210,7 +2285,8 @@ mod tests {
             false,
             false,
             false,
-        );
+        )
+        .await;
         assert_eq!(wt_out.action, WorktreeCleanupAction::Preserved);
         assert_eq!(wt_out.preserve_reason, Some(WorktreePreserveReason::Dirty));
         assert_eq!(br_out.action, BranchCleanupAction::Preserved);
@@ -2237,7 +2313,8 @@ mod tests {
             false,
             false,
             false,
-        );
+        )
+        .await;
         assert_eq!(wt_out2.action, WorktreeCleanupAction::Preserved);
         assert_eq!(
             wt_out2.preserve_reason,
@@ -2273,7 +2350,8 @@ mod tests {
             false,
             false,
             true,
-        );
+        )
+        .await;
         assert_eq!(dry_wt.action, WorktreeCleanupAction::WouldRemove);
         assert_eq!(dry_br.action, BranchCleanupAction::WouldDelete);
         assert!(clean_wt.path.exists(), "dry-run must not remove worktree");
@@ -2286,7 +2364,8 @@ mod tests {
             false,
             false,
             false,
-        );
+        )
+        .await;
         assert_eq!(rem_wt.action, WorktreeCleanupAction::Removed);
         assert_eq!(del_br.action, BranchCleanupAction::Deleted);
         assert_eq!(del_br.deleted_branches, vec![clean_wt.branch.clone()]);
@@ -2300,7 +2379,8 @@ mod tests {
             false,
             false,
             false,
-        );
+        )
+        .await;
         assert_eq!(again_wt.action, WorktreeCleanupAction::AlreadyGone);
         assert_eq!(again_br.action, BranchCleanupAction::AlreadyGone);
 
@@ -2349,7 +2429,8 @@ mod tests {
             heval.any_live_worker,
             heval.any_liveness_check_failed,
             false,
-        );
+        )
+        .await;
         assert_eq!(wt_out.action, WorktreeCleanupAction::SkippedHerdrUnverified);
         assert_eq!(br_out.action, BranchCleanupAction::SkippedHerdrUnverified);
         assert!(clean_wt.path.exists());
@@ -2456,7 +2537,8 @@ mod tests {
             after.any_live_worker,
             after.any_liveness_check_failed,
             false,
-        );
+        )
+        .await;
         assert_eq!(wt_clean.action, WorktreeCleanupAction::Removed);
         assert_eq!(br_clean.action, BranchCleanupAction::Deleted);
         assert!(!clean_wt.path.exists());
@@ -2521,7 +2603,8 @@ mod tests {
             after_dirty.any_live_worker,
             after_dirty.any_liveness_check_failed,
             false,
-        );
+        )
+        .await;
         assert_eq!(wt_dirty.action, WorktreeCleanupAction::Preserved);
         assert_eq!(
             wt_dirty.preserve_reason,

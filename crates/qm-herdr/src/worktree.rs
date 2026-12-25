@@ -1,6 +1,15 @@
 use std::fs;
+use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
 
 use qm_core::{
     branch_for_task, clean_posix_path, is_branch_for_task, sanitize_worktree_branch,
@@ -8,6 +17,10 @@ use qm_core::{
 };
 
 use crate::error::HerdrError;
+
+/// Default per-subprocess timeout applied to every `git` command invoked by
+/// worktree/branch inspection, preparation, and cleanup.
+pub const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// One entry parsed from `git worktree list --porcelain`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -693,13 +706,11 @@ pub fn delete_merged_branch(
         }),
         BranchMergeStatus::Merged { oid, main_ref } => {
             // Try plain `git branch -d` first (never `-D`).
-            let d_out = git_command(repo_root)
-                .args(["branch", "-d", branch])
-                .output()
-                .map_err(|source| HerdrError::Io {
-                    context: format!("run git branch -d {branch} in {}", repo_root.display()),
-                    source,
-                })?;
+            let d_out = run_git_output_with_timeout(
+                repo_root,
+                &["branch", "-d", branch],
+                DEFAULT_GIT_TIMEOUT,
+            )?;
             if d_out.status.success() {
                 return Ok(BranchDeleteOutcome::Deleted { main_ref });
             }
@@ -872,16 +883,11 @@ fn is_commit_ancestor_of(
     ancestor: &str,
     descendant: &str,
 ) -> Result<bool, HerdrError> {
-    let out = git_command(repo_root)
-        .args(["merge-base", "--is-ancestor", ancestor, descendant])
-        .output()
-        .map_err(|source| HerdrError::Io {
-            context: format!(
-                "run git merge-base --is-ancestor {ancestor} {descendant} in {}",
-                repo_root.display()
-            ),
-            source,
-        })?;
+    let out = run_git_output_with_timeout(
+        repo_root,
+        &["merge-base", "--is-ancestor", ancestor, descendant],
+        DEFAULT_GIT_TIMEOUT,
+    )?;
     match out.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
@@ -914,25 +920,21 @@ fn canonical_or_clean(path: &Path) -> String {
 
 fn local_branch_exists(repo_path: &Path, branch: &str) -> Result<bool, HerdrError> {
     let full_ref = format!("refs/heads/{branch}");
-    let out = git_command(repo_path)
-        .args(["show-ref", "--verify", "--quiet", &full_ref])
-        .output()
-        .map_err(|source| HerdrError::Io {
-            context: format!("run git show-ref in {}", repo_path.display()),
-            source,
-        })?;
+    let out = run_git_output_with_timeout(
+        repo_path,
+        &["show-ref", "--verify", "--quiet", &full_ref],
+        DEFAULT_GIT_TIMEOUT,
+    )?;
     Ok(out.status.success())
 }
 
 fn ref_resolves_to_commit(repo_path: &Path, git_ref: &str) -> Result<bool, HerdrError> {
     let spec = format!("{git_ref}^{{commit}}");
-    let out = git_command(repo_path)
-        .args(["rev-parse", "--verify", "--quiet", &spec])
-        .output()
-        .map_err(|source| HerdrError::Io {
-            context: format!("run git rev-parse in {}", repo_path.display()),
-            source,
-        })?;
+    let out = run_git_output_with_timeout(
+        repo_path,
+        &["rev-parse", "--verify", "--quiet", &spec],
+        DEFAULT_GIT_TIMEOUT,
+    )?;
     Ok(out.status.success())
 }
 
@@ -970,14 +972,123 @@ fn git_command(repo_path: &Path) -> Command {
     cmd
 }
 
-fn run_git(repo_path: &Path, args: &[&str]) -> Result<String, HerdrError> {
-    let output = git_command(repo_path)
-        .args(args)
-        .output()
-        .map_err(|source| HerdrError::Io {
-            context: format!("run git {} in {}", args.join(" "), repo_path.display()),
-            source,
-        })?;
+/// Spawns `cmd` with piped stdout/stderr and enforces an explicit wall-clock
+/// `timeout`. If the child does not exit before the deadline, it is killed and
+/// reaped immediately and [`HerdrError::GitTimeout`] is returned.
+pub(crate) fn run_command_with_timeout(
+    cmd: &mut Command,
+    command_label: String,
+    timeout: Duration,
+) -> Result<Output, HerdrError> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Place the child in its own process group so a timeout kills the entire
+    // subprocess tree (including any git hooks or shell helpers holding stdout/
+    // stderr pipe FDs open).
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd.spawn().map_err(|source| HerdrError::Io {
+        context: format!("spawn {command_label}"),
+        source,
+    })?;
+    let child_pid = child.id();
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let kill_tree = |child: &mut std::process::Child| {
+        #[cfg(unix)]
+        if let Ok(pgid) = i32::try_from(child_pid) {
+            if pgid > 0 {
+                // SAFETY: sending SIGKILL to the newly created process group
+                // (-pgid) created via `process_group(0)` only targets this
+                // child and its descendants.
+                unsafe {
+                    kill(-pgid, 9);
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+
+    let deadline = Instant::now() + timeout;
+    let mut sleep_ms = 1u64;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    kill_tree(&mut child);
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
+                    return Err(HerdrError::GitTimeout {
+                        command: command_label,
+                        timeout,
+                    });
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(Duration::from_millis(sleep_ms).min(remaining));
+                sleep_ms = (sleep_ms * 2).min(10);
+            }
+            Err(source) => {
+                kill_tree(&mut child);
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return Err(HerdrError::Io {
+                    context: format!("wait for {command_label}"),
+                    source,
+                });
+            }
+        }
+    };
+
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn run_git_output_with_timeout(
+    repo_path: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Output, HerdrError> {
+    let mut cmd = git_command(repo_path);
+    cmd.args(args);
+    let label = format!("git -C {} {}", repo_path.display(), args.join(" "));
+    run_command_with_timeout(&mut cmd, label, timeout)
+}
+
+/// Runs `git -C <repo_path> <args...>` with an explicit timeout, returning
+/// stdout on success or [`HerdrError::GitTimeout`] / [`HerdrError::Git`].
+pub fn run_git_with_timeout(
+    repo_path: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String, HerdrError> {
+    let output = run_git_output_with_timeout(repo_path, args, timeout)?;
     if !output.status.success() {
         return Err(HerdrError::Git {
             command: format!("git -C {} {}", repo_path.display(), args.join(" ")),
@@ -985,6 +1096,164 @@ fn run_git(repo_path: &Path, args: &[&str]) -> Result<String, HerdrError> {
         });
     }
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+fn run_git(repo_path: &Path, args: &[&str]) -> Result<String, HerdrError> {
+    run_git_with_timeout(repo_path, args, DEFAULT_GIT_TIMEOUT)
+}
+
+// ---------------------------------------------------------------------------
+// Async-safe wrappers (`tokio::task::spawn_blocking`) so Tokio worker threads
+// are never blocked by git subprocesses during cleanup, dispatch, or reconcile.
+// ---------------------------------------------------------------------------
+
+/// Runs `git -C <repo_path> <args...>` off the Tokio worker pool with an
+/// explicit timeout.
+pub async fn run_git_async(
+    repo_path: PathBuf,
+    args: Vec<String>,
+    timeout: Duration,
+) -> Result<String, HerdrError> {
+    tokio::task::spawn_blocking(move || {
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_git_with_timeout(&repo_path, &arg_refs, timeout)
+    })
+    .await
+    .map_err(|err| HerdrError::Protocol(format!("git blocking task panicked/cancelled: {err}")))?
+}
+
+/// Async-safe wrapper for [`inspect_git_checkout`].
+pub async fn inspect_git_checkout_async(path: PathBuf) -> Option<GitCheckoutInfo> {
+    tokio::task::spawn_blocking(move || inspect_git_checkout(&path))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Async-safe wrapper for [`git_common_dir`].
+pub async fn git_common_dir_async(repo_path: PathBuf) -> Option<PathBuf> {
+    tokio::task::spawn_blocking(move || git_common_dir(&repo_path))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Async-safe wrapper for [`list_git_worktrees`].
+pub async fn list_git_worktrees_async(repo_path: PathBuf) -> Result<Vec<GitWorktree>, HerdrError> {
+    tokio::task::spawn_blocking(move || list_git_worktrees(&repo_path))
+        .await
+        .map_err(|err| {
+            HerdrError::Protocol(format!(
+                "list_git_worktrees blocking task panicked/cancelled: {err}"
+            ))
+        })?
+}
+
+/// Async-safe wrapper for [`prepare_task_worktree`].
+pub async fn prepare_task_worktree_async(
+    repo_path: PathBuf,
+    worktree_root: PathBuf,
+    branch_prefix: String,
+    base_branch: String,
+    task_id: String,
+    task_title: String,
+) -> Result<WorktreePrep, HerdrError> {
+    tokio::task::spawn_blocking(move || {
+        prepare_task_worktree(
+            &repo_path,
+            &worktree_root,
+            &branch_prefix,
+            &base_branch,
+            &task_id,
+            &task_title,
+        )
+    })
+    .await
+    .map_err(|err| {
+        HerdrError::Protocol(format!(
+            "prepare_task_worktree blocking task panicked/cancelled: {err}"
+        ))
+    })?
+}
+
+/// Async-safe wrapper for [`inspect_worktree_for_cleanup`].
+pub async fn inspect_worktree_for_cleanup_async(
+    worktree_path: PathBuf,
+    repo_path_hint: Option<PathBuf>,
+    base_branch: String,
+) -> Result<WorktreeInspection, HerdrError> {
+    tokio::task::spawn_blocking(move || {
+        inspect_worktree_for_cleanup(&worktree_path, repo_path_hint.as_deref(), &base_branch)
+    })
+    .await
+    .map_err(|err| {
+        HerdrError::Protocol(format!(
+            "inspect_worktree_for_cleanup blocking task panicked/cancelled: {err}"
+        ))
+    })?
+}
+
+/// Async-safe wrapper for [`remove_clean_merged_worktree`].
+pub async fn remove_clean_merged_worktree_async(
+    repo_root: PathBuf,
+    worktree_path: PathBuf,
+) -> Result<bool, HerdrError> {
+    tokio::task::spawn_blocking(move || remove_clean_merged_worktree(&repo_root, &worktree_path))
+        .await
+        .map_err(|err| {
+            HerdrError::Protocol(format!(
+                "remove_clean_merged_worktree blocking task panicked/cancelled: {err}"
+            ))
+        })?
+}
+
+/// Async-safe wrapper for [`prune_worktrees`].
+pub async fn prune_worktrees_async(repo_root: PathBuf) -> Result<(), HerdrError> {
+    tokio::task::spawn_blocking(move || prune_worktrees(&repo_root))
+        .await
+        .map_err(|err| {
+            HerdrError::Protocol(format!(
+                "prune_worktrees blocking task panicked/cancelled: {err}"
+            ))
+        })?
+}
+
+/// Async-safe wrapper for [`inspect_branch_for_deletion`].
+pub async fn inspect_branch_for_deletion_async(
+    repo_root: PathBuf,
+    branch: String,
+    base_branch: String,
+    ignoring_worktree: Option<PathBuf>,
+) -> Result<BranchMergeStatus, HerdrError> {
+    tokio::task::spawn_blocking(move || {
+        inspect_branch_for_deletion(
+            &repo_root,
+            &branch,
+            &base_branch,
+            ignoring_worktree.as_deref(),
+        )
+    })
+    .await
+    .map_err(|err| {
+        HerdrError::Protocol(format!(
+            "inspect_branch_for_deletion blocking task panicked/cancelled: {err}"
+        ))
+    })?
+}
+
+/// Async-safe wrapper for [`delete_merged_branch`].
+pub async fn delete_merged_branch_async(
+    repo_root: PathBuf,
+    branch: String,
+    base_branch: String,
+) -> Result<BranchDeleteOutcome, HerdrError> {
+    tokio::task::spawn_blocking(move || delete_merged_branch(&repo_root, &branch, &base_branch))
+        .await
+        .map_err(|err| {
+            HerdrError::Protocol(format!(
+                "delete_merged_branch blocking task panicked/cancelled: {err}"
+            ))
+        })?
 }
 
 #[cfg(test)]
@@ -1028,5 +1297,70 @@ prunable gitdir file points to non-existent location
             path,
             PathBuf::from("/data/worktrees/herdr-quartermaster/tj-t-abc123-dispatch")
         );
+    }
+
+    #[test]
+    fn run_command_with_timeout_kills_hung_subprocess_and_returns_timeout() {
+        let start = Instant::now();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30"]);
+        let err = run_command_with_timeout(
+            &mut cmd,
+            "sh -c sleep 30".to_string(),
+            Duration::from_millis(100),
+        )
+        .expect_err("hung subprocess must time out");
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(err, HerdrError::GitTimeout { timeout, .. } if timeout == Duration::from_millis(100)),
+            "expected GitTimeout, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "timed-out child must be killed promptly, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_git_async_times_out_without_blocking_tokio_runtime() {
+        let tmp = std::env::temp_dir().join(format!("qm-herdr-git-timeout-{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+
+        // Concurrent Tokio timer task verifies worker threads stay responsive
+        // while the hung git subprocess runs on the blocking pool.
+        let tick_handle = tokio::spawn(async {
+            let mut ticks = 0usize;
+            for _ in 0..5 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                ticks += 1;
+            }
+            ticks
+        });
+
+        let start = Instant::now();
+        let err = run_git_async(
+            tmp.clone(),
+            vec![
+                "-c".to_string(),
+                "alias.hang=!sleep 30".to_string(),
+                "hang".to_string(),
+            ],
+            Duration::from_millis(150),
+        )
+        .await
+        .expect_err("hung git command must time out");
+        let elapsed = start.elapsed();
+
+        let ticks = tick_handle.await.expect("tick task completed");
+        assert_eq!(ticks, 5);
+        assert!(
+            matches!(err, HerdrError::GitTimeout { .. }),
+            "expected GitTimeout, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "git timeout should fire promptly, took {elapsed:?}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

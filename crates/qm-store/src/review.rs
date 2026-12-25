@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::{Duration, SystemTime};
 
 use qm_core::{
@@ -8,23 +9,22 @@ use qm_core::{
     validate_within_bounds, AwaitingAttestationTask, CloseOutcome, CloseResult, DomainError,
     EvaluateCloseInput, EvaluationRecord, PendingAttestation, RequestReviewInput,
     RequestReviewOutcome, RequestReviewResult, ReviewAskInput, ReviewAskResult, ReviewFinding,
-    ReviewLoop, ReviewLoopSummary, ReviewRound, ReviewVerdictInput, ReviewVerdictResult,
+    ReviewLoop, ReviewLoopSummary, ReviewRound, ReviewVerdictInput, ReviewVerdictResult, TaskNote,
     DEFAULT_REVIEWER_ROLE, ESCALATION_AWAITING_ATTESTATION, EVENT_MESSAGE_SENT,
-    EVENT_REVIEW_ESCALATED, EVENT_REVIEW_REQUESTED, EVENT_REVIEW_VERDICT, EVENT_TASK_CLOSED,
-    EVENT_TASK_DISPATCHED, EVENT_VERIFY_FAILED, EVENT_VERIFY_UNVERIFIABLE, EVENT_VERIFY_WEAK,
-    MESSAGE_MAX_BODY_CHARS, MESSAGE_MAX_DEFAULT_CHARS, MSG_KIND_REVIEW_QUESTION, MSG_KIND_TELL,
-    MSG_STATE_OPEN, QUESTION_MIN_WITHIN_SECS, REVIEW_ESCALATED_NOTE_PREFIX,
-    REVIEW_QUESTION_DEFAULT_ACTION, REVIEW_QUESTION_DEFAULT_WITHIN_SECS,
-    REVIEW_QUESTION_MAX_WITHIN_SECS, REVIEW_STATE_CAN_MERGE, REVIEW_STATE_CHANGES_REQUESTED,
-    REVIEW_STATE_ESCALATED, REVIEW_STATE_PENDING, REVIEW_VERDICT_CANNOT_MERGE,
-    REVIEW_VERDICT_CAN_MERGE, ROUTE_RESULT_ATTESTED_CLOSED, ROUTE_RESULT_AWAITING_ATTESTATION,
-    ROUTE_RESULT_CHANGES_REQUESTED, ROUTE_RESULT_ESCALATED_MAX_ROUNDS,
-    ROUTE_RESULT_STANDING_FAILURE, ROUTE_RESULT_VERIFIED_CLOSED, ROUTE_RESULT_WEAK_CRITERIA,
+    EVENT_REVIEW_ESCALATED, EVENT_REVIEW_REQUESTED, EVENT_REVIEW_VERDICT, MESSAGE_MAX_BODY_CHARS,
+    MESSAGE_MAX_DEFAULT_CHARS, MSG_KIND_REVIEW_QUESTION, MSG_KIND_TELL, MSG_STATE_OPEN,
+    QUESTION_MIN_WITHIN_SECS, REVIEW_ESCALATED_NOTE_PREFIX, REVIEW_QUESTION_DEFAULT_ACTION,
+    REVIEW_QUESTION_DEFAULT_WITHIN_SECS, REVIEW_QUESTION_MAX_WITHIN_SECS, REVIEW_STATE_CAN_MERGE,
+    REVIEW_STATE_CHANGES_REQUESTED, REVIEW_STATE_ESCALATED, REVIEW_STATE_PENDING,
+    REVIEW_VERDICT_CANNOT_MERGE, REVIEW_VERDICT_CAN_MERGE, ROUTE_RESULT_ATTESTED_CLOSED,
+    ROUTE_RESULT_AWAITING_ATTESTATION, ROUTE_RESULT_CHANGES_REQUESTED,
+    ROUTE_RESULT_ESCALATED_MAX_ROUNDS, ROUTE_RESULT_STANDING_FAILURE, ROUTE_RESULT_VERIFIED_CLOSED,
+    ROUTE_RESULT_WEAK_CRITERIA,
 };
 use serde_json::json;
 use tokio_postgres::{IsolationLevel, Row, Transaction};
 
-use crate::close::{evaluate_close_in_tx, load_task_notes_asc_tx};
+use crate::close::evaluate_close_in_tx;
 use crate::dispatch::load_latest_dispatch_by_mode_tx;
 use crate::error::StoreError;
 use crate::messages::{
@@ -33,13 +33,6 @@ use crate::messages::{
 };
 use crate::store::Store;
 use crate::write::{append_event_tx, WriteStore};
-
-const VERIFICATION_EVENT_KINDS: &[&str] = &[
-    EVENT_VERIFY_FAILED,
-    EVENT_VERIFY_UNVERIFIABLE,
-    EVENT_VERIFY_WEAK,
-    EVENT_TASK_CLOSED,
-];
 
 impl Store {
     /// Reads the complete review loop and round history (including any Part 3
@@ -734,8 +727,9 @@ pub(crate) async fn check_self_review_tx(
     Ok(())
 }
 
-/// Returns the actor recorded on the latest `DispatchMode::Work` dispatch event
-/// for `task_id`, ignoring `DispatchMode::Verify` (reviewer) dispatches.
+/// Returns the actor recorded on the latest `DispatchMode::Work` dispatch
+/// projection row for `task_id`, ignoring `DispatchMode::Verify` (reviewer)
+/// and `failed` dispatches.
 pub(crate) async fn load_latest_work_dispatch_actor_tx(
     tx: &Transaction<'_>,
     task_id: &str,
@@ -743,14 +737,13 @@ pub(crate) async fn load_latest_work_dispatch_actor_tx(
     let row = tx
         .query_opt(
             "SELECT actor \
-             FROM qm.events \
-             WHERE entity_type = 'task' \
-               AND entity_id = $1 \
-               AND kind = $2 \
-               AND COALESCE(payload->>'mode', 'work') <> 'verify' \
-             ORDER BY seq DESC \
+             FROM qm.task_dispatches \
+             WHERE task_id = $1 \
+               AND state <> 'failed' \
+               AND mode = 'work' \
+             ORDER BY event_seq DESC \
              LIMIT 1",
-            &[&task_id, &EVENT_TASK_DISPATCHED],
+            &[&task_id],
         )
         .await
         .map_err(|source| StoreError::Query {
@@ -1179,6 +1172,10 @@ pub(crate) async fn mark_review_loop_attested_closed_tx(
 
 /// Loads all non-closed tasks with an active, non-stale `PendingAttestation`
 /// so `catchup` surfaces them prominently for the operator.
+///
+/// Uses the partial index on `qm.task_verification_state (awaiting_attestation)`
+/// and batch-loads notes in a single `ANY($1)` query (eliminating both the
+/// `LATERAL` `qm.events` scan and N+1 note reloads).
 pub(crate) async fn load_awaiting_attestation_tasks_tx(
     tx: &Transaction<'_>,
 ) -> Result<Vec<AwaitingAttestationTask>, StoreError> {
@@ -1186,28 +1183,51 @@ pub(crate) async fn load_awaiting_attestation_tasks_tx(
         .query(
             "SELECT t.id, t.title, t.description, t.acceptance_criteria, \
                     t.status, t.priority, t.repo, t.claimed_by, \
-                    e.event_id, e.payload::text, e.created_at \
-             FROM qm.tasks t \
-             JOIN LATERAL ( \
-                 SELECT event_id, kind, payload, created_at, seq \
-                 FROM qm.events \
-                 WHERE entity_type = 'task' \
-                   AND entity_id = t.id \
-                   AND kind = ANY($1) \
-                 ORDER BY seq DESC \
-                 LIMIT 1 \
-             ) e ON TRUE \
-             WHERE t.status <> 'closed' \
-               AND e.kind = $2 \
-               AND COALESCE((e.payload->>'awaiting_attestation')::boolean, FALSE) = TRUE \
-             ORDER BY t.priority ASC, e.created_at ASC, t.id ASC",
-            &[&VERIFICATION_EVENT_KINDS, &EVENT_VERIFY_UNVERIFIABLE],
+                    v.latest_event_id, v.latest_record_json::text, v.latest_created_at \
+             FROM qm.task_verification_state v \
+             JOIN qm.tasks t ON t.id = v.task_id \
+             WHERE v.awaiting_attestation = TRUE \
+               AND t.status <> 'closed' \
+             ORDER BY t.priority ASC, v.latest_created_at ASC, t.id ASC",
+            &[],
         )
         .await
         .map_err(|source| StoreError::Query {
-            context: "query tasks awaiting operator attestation for catchup",
+            context: "query tasks awaiting operator attestation from projection",
             source,
         })?;
+
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let candidate_ids: Vec<String> = rows.iter().map(|r| r.get::<_, String>(0)).collect();
+    let note_rows = tx
+        .query(
+            "SELECT task_id, id, seq, actor, body, created_at \
+             FROM qm.task_notes \
+             WHERE task_id = ANY($1) \
+             ORDER BY task_id ASC, seq ASC, id ASC",
+            &[&candidate_ids],
+        )
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "batch load task notes for awaiting attestation candidates",
+            source,
+        })?;
+
+    let mut notes_by_task: HashMap<String, Vec<TaskNote>> = HashMap::new();
+    for nr in note_rows {
+        let tid: String = nr.get(0);
+        let created_at: SystemTime = nr.get(5);
+        notes_by_task.entry(tid).or_default().push(TaskNote {
+            id: nr.get(1),
+            seq: nr.get(2),
+            actor: nr.get(3),
+            body: nr.get(4),
+            created_at: format_system_time_rfc3339(created_at),
+        });
+    }
 
     let mut out = Vec::new();
     for row in rows {
@@ -1220,9 +1240,12 @@ pub(crate) async fn load_awaiting_attestation_tasks_tx(
         let repo: Option<String> = row.get(6);
         let claimed_by: String = row.get(7);
         let event_id: String = row.get(8);
-        let raw_payload: String = row.get(9);
+        let raw_payload: Option<String> = row.get(9);
         let created_at: SystemTime = row.get(10);
 
+        let Some(raw_payload) = raw_payload else {
+            continue;
+        };
         let Ok(record) = serde_json::from_str::<EvaluationRecord>(&raw_payload) else {
             continue;
         };
@@ -1231,7 +1254,7 @@ pub(crate) async fn load_awaiting_attestation_tasks_tx(
         }
         // Re-verify context_digest matches current task state (same rule as Phase 3).
         let criteria = enumerate_criteria(&acceptance_criteria);
-        let notes = load_task_notes_asc_tx(tx, &task_id).await?;
+        let notes = notes_by_task.remove(&task_id).unwrap_or_default();
         let pointers = extract_evidence_pointers(&notes);
         let current_ctx = evaluation_context_digest(&title, &description, &criteria, &pointers)?;
         if record.context_digest != current_ctx {

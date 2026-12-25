@@ -10,7 +10,7 @@ use qm_core::{
     ConfiguredSchedule, CreateTaskInput, DomainError, ScheduleEntry, ScheduleRun,
     StuckScheduledTask, TaskDetail, DEFAULT_TASK_ISSUE_TYPE, DEFAULT_TASK_PRIORITY,
     ESCALATION_AWAITING_ATTESTATION, EVENT_SCHEDULE_STUCK, EVENT_SCHEDULE_STUCK_CLEARED,
-    EVENT_TASK_DISPATCH_FAILED, REVIEW_STATE_ESCALATED, TASK_ID_ATTEMPTS, TASK_KIND_DEFAULT,
+    REVIEW_STATE_ESCALATED, TASK_ID_ATTEMPTS, TASK_KIND_DEFAULT,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -18,8 +18,9 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, Config as PgConfig, IsolationLevel, NoTls, Transaction};
 
 use crate::error::StoreError;
+use crate::projections::{clear_schedule_alert_tx, upsert_schedule_alert_tx};
 use crate::store::{fetch_task_detail, Store};
-use crate::write::{append_event_tx, WriteStore};
+use crate::write::{append_event_tx, append_event_with_seq_tx, WriteStore};
 
 pub const SCHEDULE_LABEL_PREFIX: &str = "schedule:";
 pub const EVENT_SCHEDULE_EVALUATED: &str = "schedule.evaluated";
@@ -483,10 +484,9 @@ impl WriteStore {
             .query(
                 "SELECT t.id, t.title, t.status, t.updated_at, lbl.label, \
                         EXISTS ( \
-                            SELECT 1 FROM qm.events e \
-                            WHERE e.entity_type = 'task' \
-                              AND e.entity_id = t.id \
-                              AND e.kind = $2 \
+                            SELECT 1 FROM qm.task_dispatches d \
+                            WHERE d.task_id = t.id \
+                              AND d.state = 'failed' \
                         ) AS has_dispatch_failure \
                  FROM qm.tasks t \
                  JOIN LATERAL ( \
@@ -499,7 +499,7 @@ impl WriteStore {
                  ) lbl ON TRUE \
                  WHERE t.status <> 'closed' \
                  ORDER BY lbl.label ASC, t.id ASC",
-                &[&label_pattern, &EVENT_TASK_DISPATCH_FAILED],
+                &[&label_pattern],
             )
             .await
             .map_err(|source| StoreError::Query {
@@ -593,46 +593,27 @@ impl WriteStore {
 
         let prev = tx
             .query_opt(
-                "SELECT kind, payload::text \
-                 FROM qm.events \
-                 WHERE entity_type = 'task' \
-                   AND entity_id = $1 \
-                   AND kind IN ($2, $3) \
-                 ORDER BY seq DESC \
-                 LIMIT 1",
-                &[
-                    &task_id,
-                    &EVENT_SCHEDULE_STUCK,
-                    &EVENT_SCHEDULE_STUCK_CLEARED,
-                ],
+                "SELECT active, schedule_name, reason_code \
+                 FROM qm.task_schedule_alerts \
+                 WHERE task_id = $1",
+                &[&task_id],
             )
             .await
             .map_err(|source| StoreError::Query {
-                context: "check previous schedule.stuck event",
+                context: "check previous schedule alert projection",
                 source,
             })?;
 
         if let Some(row) = prev {
-            let prev_kind: String = row.get(0);
-            let prev_payload: String = row.get(1);
-            if prev_kind == EVENT_SCHEDULE_STUCK {
-                if let Ok(parsed) = serde_json::from_str::<Value>(&prev_payload) {
-                    let same_reason = parsed
-                        .get("reason_code")
-                        .and_then(Value::as_str)
-                        .is_some_and(|r| r == reason_code);
-                    let same_schedule = parsed
-                        .get("schedule_name")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| s == schedule_name);
-                    if same_reason && same_schedule {
-                        tx.commit().await.map_err(|source| StoreError::Query {
-                            context: "commit deduplicated stuck check",
-                            source,
-                        })?;
-                        return Ok(false);
-                    }
-                }
+            let active: bool = row.get(0);
+            let prev_schedule: String = row.get(1);
+            let prev_reason: String = row.get(2);
+            if active && prev_reason == reason_code && prev_schedule == schedule_name {
+                tx.commit().await.map_err(|source| StoreError::Query {
+                    context: "commit deduplicated stuck check",
+                    source,
+                })?;
+                return Ok(false);
             }
         }
 
@@ -678,10 +659,11 @@ impl WriteStore {
         )
         .await?;
 
+        let normalized_summary = summary.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut payload = json!({
             "schedule_name": schedule_name,
             "reason_code": reason_code,
-            "summary": summary.split_whitespace().collect::<Vec<_>>().join(" "),
+            "summary": normalized_summary,
             "status": status,
         });
         if let Some(ref pane_state) = input.pane_state {
@@ -695,13 +677,25 @@ impl WriteStore {
             }
         }
 
-        append_event_tx(
+        let (event_id, event_seq) = append_event_with_seq_tx(
             &tx,
             EVENT_SCHEDULE_STUCK,
             "task",
             task_id,
             actor,
             &payload,
+            now,
+        )
+        .await?;
+
+        upsert_schedule_alert_tx(
+            &tx,
+            task_id,
+            schedule_name,
+            reason_code,
+            &normalized_summary,
+            &event_id,
+            event_seq,
             now,
         )
         .await?;
@@ -745,22 +739,14 @@ impl WriteStore {
 
         let prev = tx
             .query_opt(
-                "SELECT kind \
-                 FROM qm.events \
-                 WHERE entity_type = 'task' \
-                   AND entity_id = $1 \
-                   AND kind IN ($2, $3) \
-                 ORDER BY seq DESC \
-                 LIMIT 1",
-                &[
-                    &task_id,
-                    &EVENT_SCHEDULE_STUCK,
-                    &EVENT_SCHEDULE_STUCK_CLEARED,
-                ],
+                "SELECT active \
+                 FROM qm.task_schedule_alerts \
+                 WHERE task_id = $1",
+                &[&task_id],
             )
             .await
             .map_err(|source| StoreError::Query {
-                context: "check previous schedule.stuck event for clear",
+                context: "check previous schedule alert projection for clear",
                 source,
             })?;
 
@@ -768,13 +754,13 @@ impl WriteStore {
             tx.commit().await.ok();
             return Ok(false);
         };
-        let prev_kind: String = row.get(0);
-        if prev_kind != EVENT_SCHEDULE_STUCK {
+        let active: bool = row.get(0);
+        if !active {
             tx.commit().await.ok();
             return Ok(false);
         }
 
-        append_event_tx(
+        let (event_id, event_seq) = append_event_with_seq_tx(
             &tx,
             EVENT_SCHEDULE_STUCK_CLEARED,
             "task",
@@ -784,6 +770,8 @@ impl WriteStore {
             now,
         )
         .await?;
+
+        clear_schedule_alert_tx(&tx, task_id, &event_id, event_seq, now).await?;
 
         tx.commit().await.map_err(|source| StoreError::Query {
             context: "commit clear_schedule_stuck_if_active transaction",
@@ -945,9 +933,9 @@ pub fn discover_configured_schedules(dir: &Path) -> Result<Vec<ConfiguredSchedul
     Ok(out)
 }
 
-/// Loads non-closed scheduled tasks that are currently stuck (either via a
-/// recorded `schedule.stuck` event or live `open`/`blocked`/`escalated` state),
-/// sorted by `(schedule_name, task_id)`. Shared by `Store::catchup` and
+/// Loads non-closed scheduled tasks that are currently stuck (either via an
+/// active row in `qm.task_schedule_alerts` or live `open`/`blocked`/`escalated`
+/// state), sorted by `(schedule_name, task_id)`. Shared by `Store::catchup` and
 /// `Store::list_schedules`.
 pub(crate) async fn load_stuck_scheduled_tasks_tx(
     tx: &Transaction<'_>,
@@ -956,13 +944,13 @@ pub(crate) async fn load_stuck_scheduled_tasks_tx(
     let rows = tx
         .query(
             "SELECT t.id, t.title, t.status, t.updated_at, lbl.label, \
-                    ev.event_id, ev.kind, ev.payload::text, ev.created_at, \
+                    sa.active, sa.schedule_name, sa.reason_code, sa.summary, \
+                    sa.event_id, sa.detected_at, \
                     rl.state, rl.escalated_why, \
                     EXISTS ( \
-                        SELECT 1 FROM qm.events df \
-                        WHERE df.entity_type = 'task' \
-                          AND df.entity_id = t.id \
-                          AND df.kind = $4 \
+                        SELECT 1 FROM qm.task_dispatches df \
+                        WHERE df.task_id = t.id \
+                          AND df.state = 'failed' \
                     ) AS has_dispatch_failure \
              FROM qm.tasks t \
              JOIN LATERAL ( \
@@ -973,28 +961,15 @@ pub(crate) async fn load_stuck_scheduled_tasks_tx(
                  ORDER BY l.label ASC \
                  LIMIT 1 \
              ) lbl ON TRUE \
-             LEFT JOIN LATERAL ( \
-                 SELECT event_id, kind, payload, created_at \
-                 FROM qm.events e \
-                 WHERE e.entity_type = 'task' \
-                   AND e.entity_id = t.id \
-                   AND e.kind IN ($2, $3) \
-                 ORDER BY e.seq DESC \
-                 LIMIT 1 \
-             ) ev ON TRUE \
+             LEFT JOIN qm.task_schedule_alerts sa ON sa.task_id = t.id \
              LEFT JOIN qm.review_loops rl ON rl.task_id = t.id \
              WHERE t.status <> 'closed' \
              ORDER BY lbl.label ASC, t.id ASC",
-            &[
-                &label_pattern,
-                &EVENT_SCHEDULE_STUCK,
-                &EVENT_SCHEDULE_STUCK_CLEARED,
-                &EVENT_TASK_DISPATCH_FAILED,
-            ],
+            &[&label_pattern],
         )
         .await
         .map_err(|source| StoreError::Query {
-            context: "load stuck scheduled tasks",
+            context: "load stuck scheduled tasks from projection",
             source,
         })?;
 
@@ -1011,37 +986,29 @@ pub(crate) async fn load_stuck_scheduled_tasks_tx(
         if default_schedule_name.is_empty() {
             continue;
         }
-        let ev_id: Option<String> = row.get(5);
-        let ev_kind: Option<String> = row.get(6);
-        let ev_payload: Option<String> = row.get(7);
-        let ev_created_at: Option<SystemTime> = row.get(8);
-        let rl_state: Option<String> = row.get(9);
-        let rl_escalated_why: Option<String> = row.get(10);
-        let has_dispatch_failure: bool = row.get(11);
+        let alert_active: Option<bool> = row.get(5);
+        let alert_schedule: Option<String> = row.get(6);
+        let alert_reason: Option<String> = row.get(7);
+        let alert_summary: Option<String> = row.get(8);
+        let alert_event_id: Option<String> = row.get(9);
+        let alert_detected_at: Option<SystemTime> = row.get(10);
+        let rl_state: Option<String> = row.get(11);
+        let rl_escalated_why: Option<String> = row.get(12);
+        let has_dispatch_failure: bool = row.get(13);
 
-        if ev_kind.as_deref() == Some(EVENT_SCHEDULE_STUCK) {
-            let parsed: Value = ev_payload
+        if alert_active == Some(true) {
+            let schedule_name = alert_schedule
                 .as_deref()
-                .and_then(|raw| serde_json::from_str(raw).ok())
-                .unwrap_or(Value::Null);
-            let schedule_name = parsed
-                .get("schedule_name")
-                .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(default_schedule_name)
                 .to_string();
-            let reason_code = parsed
-                .get("reason_code")
-                .and_then(Value::as_str)
+            let reason_code = alert_reason
+                .as_deref()
                 .filter(|s| !s.is_empty())
                 .unwrap_or("stuck")
                 .to_string();
-            let summary = parsed
-                .get("summary")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let detected_at = format_system_time_rfc3339(ev_created_at.unwrap_or(updated_at));
+            let summary = alert_summary.unwrap_or_default();
+            let detected_at = format_system_time_rfc3339(alert_detected_at.unwrap_or(updated_at));
             out.push(StuckScheduledTask {
                 task_id,
                 schedule_name,
@@ -1050,7 +1017,7 @@ pub(crate) async fn load_stuck_scheduled_tasks_tx(
                 reason_code,
                 summary,
                 detected_at,
-                event_id: ev_id.unwrap_or_default(),
+                event_id: alert_event_id.unwrap_or_default(),
             });
             continue;
         }

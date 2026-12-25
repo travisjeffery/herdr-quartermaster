@@ -132,6 +132,15 @@ enum Command {
         #[arg(long)]
         limit: Option<i64>,
     },
+    /// List open tasks ready to pick up (unclaimed, unheld, unblocked, excluding helpers)
+    Ready {
+        /// Filter by repository key
+        #[arg(long)]
+        repo: Option<String>,
+        /// Maximum number of ready tasks to return
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
+    },
     /// Show detailed information for one task
     Task {
         /// Task identifier
@@ -1002,6 +1011,22 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             let tasks = store.list_tasks(&filter).await?;
             if as_json {
                 print_json(&tasks)?;
+            } else {
+                print!("{}", render_tasks(&tasks));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Command::Ready { repo, limit } => {
+            let store = Store::connect_env().await?;
+            let tasks = match repo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(r) => store.list_ready_tasks_filtered(Some(r), limit).await?,
+                None => store.list_ready_tasks(limit).await?,
+            };
+            if as_json {
+                print_json(&tasks)?;
+            } else if tasks.is_empty() {
+                println!("No ready tasks.");
             } else {
                 print!("{}", render_tasks(&tasks));
             }

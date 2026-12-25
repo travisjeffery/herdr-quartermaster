@@ -12,7 +12,7 @@ use crate::prime::{ActiveDispatch, DispatchRecord};
 use crate::review::{AwaitingAttestationTask, ReviewLoopSummary};
 
 /// Current Rust-owned schema version (`qm.schema_migrations`).
-pub const CURRENT_SCHEMA_VERSION: i32 = 2;
+pub const CURRENT_SCHEMA_VERSION: i32 = 3;
 
 /// Clean task lifecycle statuses (pause/deferral/hold live on the task's hold fields).
 pub const VALID_TASK_STATUSES: &[&str] = &["open", "in_progress", "blocked", "needs_me", "closed"];
@@ -507,4 +507,32 @@ pub struct ImportReport {
     pub review_loops: u64,
     pub review_rounds: u64,
     pub schedule_runs: u64,
+}
+
+/// Per-table parity summary returned by `store verify-projections`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectionTableCheck {
+    pub table: String,
+    pub ok: bool,
+    pub expected_rows: usize,
+    pub actual_rows: usize,
+    pub mismatch_count: usize,
+}
+
+/// One field/row discrepancy found while verifying materialized projections
+/// against replay of `qm.events` / `qm.messages`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectionMismatch {
+    pub table: String,
+    pub key: String,
+    pub detail: String,
+}
+
+/// Full parity verification report returned by `Store::verify_projections`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectionVerificationReport {
+    pub ok: bool,
+    pub tables: Vec<ProjectionTableCheck>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mismatches: Vec<ProjectionMismatch>,
 }

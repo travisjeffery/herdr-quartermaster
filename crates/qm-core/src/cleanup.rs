@@ -775,6 +775,8 @@ impl TaskCleanupReport {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CleanupSweepReport {
     pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub skipped_locked: bool,
     pub scanned_closed_tasks: usize,
     pub candidates: usize,
     pub cleaned: usize,

@@ -109,7 +109,7 @@ async fn setup_phase5_db(test_name: &str) -> Option<Phase5Harness> {
     let cfg = ConnectConfig::new(host, PHASE5_TEST_DB, user);
     let writer = WriteStore::connect_unchecked(cfg.clone()).await.unwrap();
     let status = writer.migrate().await.unwrap();
-    assert_eq!(status.versions, vec![1, 2]);
+    assert_eq!(status.versions, vec![1, 2, 3]);
     assert_eq!(status.max_version, CURRENT_SCHEMA_VERSION);
 
     let store = Store::connect(cfg.clone()).await.unwrap();
@@ -181,7 +181,7 @@ async fn migration_0001_upgrades_cleanly_to_0002_with_checksums() {
         err,
         StoreError::UnsupportedSchema {
             found: 1,
-            expected: 2,
+            expected: CURRENT_SCHEMA_VERSION,
             ..
         }
     ));
@@ -191,12 +191,12 @@ async fn migration_0001_upgrades_cleanly_to_0002_with_checksums() {
     let v1_counts = unchecked.table_counts().await.unwrap();
     assert_eq!(v1_counts.messages, 0);
 
-    // Running migrate validates 0001 checksum and applies 0002 idempotently.
+    // Running migrate validates 0001 checksum and applies 0002 + 0003 idempotently.
     let upgraded = h.writer.migrate().await.unwrap();
-    assert_eq!(upgraded.versions, vec![1, 2]);
-    assert_eq!(upgraded.max_version, 2);
+    assert_eq!(upgraded.versions, vec![1, 2, 3]);
+    assert_eq!(upgraded.max_version, CURRENT_SCHEMA_VERSION);
     let again = h.writer.migrate().await.unwrap();
-    assert_eq!(again.versions, vec![1, 2]);
+    assert_eq!(again.versions, vec![1, 2, 3]);
 
     // Store::connect now succeeds and counts messages cleanly.
     let ro = Store::connect(h.cfg.clone()).await.unwrap();

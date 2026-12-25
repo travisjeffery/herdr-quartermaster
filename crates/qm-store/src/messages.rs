@@ -17,17 +17,16 @@ use qm_core::{
     HANDOFF_DEFAULT_WITHIN_SECS, HANDOFF_MAX_WITHIN_SECS, LEASE_STATE_HELD,
     MESSAGE_MAX_ANSWER_CHARS, MESSAGE_MAX_BODY_CHARS, MESSAGE_MAX_DEFAULT_CHARS,
     MSG_KIND_BROADCAST, MSG_KIND_FILE_CLAIM, MSG_KIND_HANDOFF, MSG_KIND_INTERFACE_PROPOSAL,
-    MSG_KIND_QUESTION, MSG_KIND_REVIEW_QUESTION, MSG_KIND_TELL,
-    MSG_META_ANSWER_HOOK_DELIVERED_BY_TASK, MSG_META_ANSWER_URGENT,
-    MSG_META_HOOK_DELIVERED_BY_TASK, MSG_META_URGENT, MSG_STATE_ACKNOWLEDGED, MSG_STATE_ANSWERED,
-    MSG_STATE_DEFAULTED, MSG_STATE_EXPIRED, MSG_STATE_GRANTED, MSG_STATE_OPEN, MSG_STATE_PICKED_UP,
-    MSG_STATE_WITHDRAWN, QUESTION_DEFAULT_WITHIN_SECS, QUESTION_MAX_WITHIN_SECS,
-    QUESTION_MIN_WITHIN_SECS,
+    MSG_KIND_QUESTION, MSG_KIND_REVIEW_QUESTION, MSG_KIND_TELL, MSG_META_ANSWER_URGENT,
+    MSG_META_URGENT, MSG_STATE_ACKNOWLEDGED, MSG_STATE_ANSWERED, MSG_STATE_DEFAULTED,
+    MSG_STATE_EXPIRED, MSG_STATE_GRANTED, MSG_STATE_OPEN, MSG_STATE_PICKED_UP, MSG_STATE_WITHDRAWN,
+    QUESTION_DEFAULT_WITHIN_SECS, QUESTION_MAX_WITHIN_SECS, QUESTION_MIN_WITHIN_SECS,
 };
 use serde_json::{json, Value};
 use tokio_postgres::{IsolationLevel, Row, Transaction};
 
 use crate::error::StoreError;
+use crate::projections::{DELIVERY_CHANNEL_HOOK_ANSWER, DELIVERY_CHANNEL_HOOK_INBOUND};
 use crate::store::Store;
 use crate::write::{append_event_tx, WriteStore};
 
@@ -1370,7 +1369,6 @@ impl WriteStore {
         let task_id = require_task_id(task_id, "task id")?;
         let caller_actor = actor.map(str::trim).unwrap_or("").to_string();
         let now = truncate_to_micros(now.unwrap_or_else(SystemTime::now));
-        let now_str = format_system_time_rfc3339(now);
 
         let mut client = self.get_conn().await?;
         let tx = client
@@ -1378,6 +1376,16 @@ impl WriteStore {
             .await
             .map_err(|source| StoreError::Query {
                 context: "begin drain_hook_messages transaction",
+                source,
+            })?;
+
+        // Serialize concurrent hook drains for the SAME task without locking
+        // shared plan broadcast rows in `qm.messages` across sibling tasks.
+        let deliver_lock = advisory_lock_id("msg_hook_deliver", &task_id);
+        tx.execute("SELECT pg_advisory_xact_lock($1)", &[&deliver_lock])
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "acquire per-task msg_hook_deliver advisory lock",
                 source,
             })?;
 
@@ -1407,7 +1415,7 @@ impl WriteStore {
 
         struct DrainCandidate {
             item: SteerItem,
-            meta_key: &'static str,
+            channel: &'static str,
             delivery_key: String,
         }
 
@@ -1426,18 +1434,22 @@ impl WriteStore {
                  OR (m.kind = 'broadcast' AND m.state = 'open' AND m.to_task_id = ANY($2)) \
                  OR (m.kind = 'handoff' AND m.state IN ('open','expired') AND m.to_task_id = ANY($2)) \
              ) \
-             AND NOT (COALESCE(m.metadata -> $3::text, '{{}}'::jsonb) ? $1) \
-             ORDER BY m.created_at ASC, m.id ASC \
-             FOR UPDATE OF m"
+             AND NOT EXISTS ( \
+                 SELECT 1 FROM qm.message_deliveries md \
+                 WHERE md.message_id = m.id \
+                   AND md.recipient_key = $1 \
+                   AND md.channel = $3 \
+             ) \
+             ORDER BY m.created_at ASC, m.id ASC"
         );
         let inbound_rows = tx
             .query(
                 &inbound_sql,
-                &[&task_id, &ancestor_ids, &MSG_META_HOOK_DELIVERED_BY_TASK],
+                &[&task_id, &ancestor_ids, &DELIVERY_CHANNEL_HOOK_INBOUND],
             )
             .await
             .map_err(|source| StoreError::Query {
-                context: "lock inbound undelivered hook messages",
+                context: "query inbound undelivered hook messages",
                 source,
             })?;
 
@@ -1458,7 +1470,7 @@ impl WriteStore {
             {
                 continue;
             }
-            if !seen_keys.insert((msg.id.clone(), MSG_META_HOOK_DELIVERED_BY_TASK)) {
+            if !seen_keys.insert((msg.id.clone(), DELIVERY_CHANNEL_HOOK_INBOUND)) {
                 continue;
             }
             candidates.push(DrainCandidate {
@@ -1474,7 +1486,7 @@ impl WriteStore {
                     deadline_at: msg.deadline_at.clone(),
                     created_at: msg.created_at.clone(),
                 },
-                meta_key: MSG_META_HOOK_DELIVERED_BY_TASK,
+                channel: DELIVERY_CHANNEL_HOOK_INBOUND,
                 delivery_key: task_id.clone(),
             });
         }
@@ -1494,13 +1506,22 @@ impl WriteStore {
                AND (m.state = 'answered' OR m.late_answered_at IS NOT NULL) \
                AND ( \
                    (m.from_task_id = $1 \
-                    AND NOT (COALESCE(m.metadata -> $3::text, '{{}}'::jsonb) ? $1)) \
+                    AND NOT EXISTS ( \
+                        SELECT 1 FROM qm.message_deliveries md \
+                        WHERE md.message_id = m.id \
+                          AND md.recipient_key = $1 \
+                          AND md.channel = $3 \
+                    )) \
                    OR (m.to_task_id = $1 AND m.kind = 'review_question' \
                        AND $2::text <> '' AND m.from_actor = $2::text \
-                       AND NOT (COALESCE(m.metadata -> $3::text, '{{}}'::jsonb) ? $4::text)) \
+                       AND NOT EXISTS ( \
+                           SELECT 1 FROM qm.message_deliveries md \
+                           WHERE md.message_id = m.id \
+                             AND md.recipient_key = $4::text \
+                             AND md.channel = $3 \
+                       )) \
                ) \
-             ORDER BY COALESCE(m.late_answered_at, m.answered_at, m.updated_at) ASC, m.id ASC \
-             FOR UPDATE OF m"
+             ORDER BY COALESCE(m.late_answered_at, m.answered_at, m.updated_at) ASC, m.id ASC"
         );
         let answer_rows = tx
             .query(
@@ -1508,13 +1529,13 @@ impl WriteStore {
                 &[
                     &task_id,
                     &caller_actor,
-                    &MSG_META_ANSWER_HOOK_DELIVERED_BY_TASK,
+                    &DELIVERY_CHANNEL_HOOK_ANSWER,
                     &review_delivery_key,
                 ],
             )
             .await
             .map_err(|source| StoreError::Query {
-                context: "lock undelivered hook message answers",
+                context: "query undelivered hook message answers",
                 source,
             })?;
 
@@ -1529,7 +1550,7 @@ impl WriteStore {
             } else {
                 task_id.clone()
             };
-            if !seen_keys.insert((msg.id.clone(), MSG_META_ANSWER_HOOK_DELIVERED_BY_TASK)) {
+            if !seen_keys.insert((msg.id.clone(), DELIVERY_CHANNEL_HOOK_ANSWER)) {
                 continue;
             }
             let (answer_text, answerer) = if !msg.answer_body.is_empty() {
@@ -1580,7 +1601,7 @@ impl WriteStore {
                         .or(msg.answered_at)
                         .unwrap_or(msg.updated_at),
                 },
-                meta_key: MSG_META_ANSWER_HOOK_DELIVERED_BY_TASK,
+                channel: DELIVERY_CHANNEL_HOOK_ANSWER,
                 delivery_key,
             });
         }
@@ -1608,29 +1629,20 @@ impl WriteStore {
         let mut urgent_count = 0usize;
         for cand in &to_deliver {
             tx.execute(
-                "UPDATE qm.messages \
-                 SET metadata = jsonb_set( \
-                     jsonb_set( \
-                         metadata, \
-                         ARRAY[$2::text], \
-                         COALESCE(metadata -> $2::text, '{}'::jsonb), \
-                         true \
-                     ), \
-                     ARRAY[$2::text, $3::text], \
-                     to_jsonb($4::text), \
-                     true \
-                 ) \
-                 WHERE id = $1",
+                "INSERT INTO qm.message_deliveries ( \
+                     message_id, recipient_key, channel, delivered_at \
+                 ) VALUES ($1, $2, $3, $4) \
+                 ON CONFLICT (message_id, recipient_key, channel) DO NOTHING",
                 &[
                     &cand.item.message_id,
-                    &cand.meta_key,
                     &cand.delivery_key,
-                    &now_str,
+                    &cand.channel,
+                    &now,
                 ],
             )
             .await
             .map_err(|source| StoreError::Query {
-                context: "mark message hook-delivered in metadata",
+                context: "record message delivery in qm.message_deliveries",
                 source,
             })?;
             delivered_ids.push(cand.item.message_id.clone());
