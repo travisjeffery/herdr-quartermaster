@@ -4685,14 +4685,13 @@ async fn cleanup_end_to_end_via_cli_covers_post_close_rails_retry_idempotency_an
                 "missing latest_cleanup preserved dirty projection: {dirty_detail}"
             ));
         }
-        if dirty_detail["notes"]
-            .as_array()
-            .is_some_and(|notes| notes.iter().any(|n| {
+        if dirty_detail["notes"].as_array().is_some_and(|notes| {
+            notes.iter().any(|n| {
                 n["body"]
                     .as_str()
                     .is_some_and(|b| b.starts_with("CLEANUP:"))
-            }))
-        {
+            })
+        }) {
             return Err(format!(
                 "operational CLEANUP record leaked into task notes: {dirty_detail}"
             ));
@@ -5544,7 +5543,10 @@ async fn cleanup_sweep_retries_deferred_suppresses_duplicates_and_surfaces_in_ca
             return Err(format!("branch {def_branch} was not deleted by sweep"));
         }
         if count_cleanup_events(&t_def)? != 2 || count_cleanup_notes(&t_def)? != 0 {
-            return Err("expected exactly 2 cleanup events and 0 CLEANUP: notes (deferred + cleaned)".to_string());
+            return Err(
+                "expected exactly 2 cleanup events and 0 CLEANUP: notes (deferred + cleaned)"
+                    .to_string(),
+            );
         }
 
         // 6. Catchup no longer lists t_def under pending cleanups, and a follow-up sweep is a
@@ -5635,7 +5637,9 @@ async fn cleanup_sweep_retries_deferred_suppresses_duplicates_and_surfaces_in_ca
             }
         }
         if count_cleanup_events(&t_dirty)? != 1 || count_cleanup_notes(&t_dirty)? != 0 {
-            return Err("repeated sweeps duplicated preserved cleanup events or wrote notes".to_string());
+            return Err(
+                "repeated sweeps duplicated preserved cleanup events or wrote notes".to_string(),
+            );
         }
         let cu_dirty: Value = serde_json::from_slice(&run_cli(&["catchup", "--json"]).stdout)
             .map_err(|e| e.to_string())?;
@@ -5686,7 +5690,9 @@ async fn cleanup_sweep_retries_deferred_suppresses_duplicates_and_surfaces_in_ca
             return Err("sweep with failing task should exit non-zero".to_string());
         }
         if count_cleanup_events(&t_fail)? != 1 || count_cleanup_notes(&t_fail)? != 0 {
-            return Err("identical failure reason duplicated cleanup events or wrote notes".to_string());
+            return Err(
+                "identical failure reason duplicated cleanup events or wrote notes".to_string(),
+            );
         }
         let cu_fail: Value = serde_json::from_slice(&run_cli(&["catchup", "--json"]).stdout)
             .map_err(|e| e.to_string())?;
@@ -5706,11 +5712,16 @@ async fn cleanup_sweep_retries_deferred_suppresses_duplicates_and_surfaces_in_ca
         }
         let _ = run_cli(&["cleanup", "--sweep", "--json"]);
         if count_cleanup_events(&t_fail)? != 2 || count_cleanup_notes(&t_fail)? != 0 {
-            return Err("changed failure reason should be recorded exactly once with zero notes".to_string());
+            return Err(
+                "changed failure reason should be recorded exactly once with zero notes"
+                    .to_string(),
+            );
         }
         let _ = run_cli(&["cleanup", "--sweep", "--json"]);
         if count_cleanup_events(&t_fail)? != 2 || count_cleanup_notes(&t_fail)? != 0 {
-            return Err("repeated new failure reason should be suppressed with zero notes".to_string());
+            return Err(
+                "repeated new failure reason should be suppressed with zero notes".to_string(),
+            );
         }
 
         Ok(())
@@ -8107,9 +8118,8 @@ timeout_seconds = 30
                                     .iter()
                                     .map(|ws| {
                                         let ws_id = ws["workspace_id"].as_str().unwrap_or("w1");
-                                        let cwd = ws["worktree"]["checkout_path"]
-                                            .as_str()
-                                            .unwrap_or("");
+                                        let cwd =
+                                            ws["worktree"]["checkout_path"].as_str().unwrap_or("");
                                         json!({
                                             "pane_id": format!("{ws_id}:p1"),
                                             "workspace_id": ws_id,
@@ -8163,10 +8173,8 @@ timeout_seconds = 30
                                 })
                             }
                             "workspace.close" => {
-                                let ws_id = params["workspace_id"]
-                                    .as_str()
-                                    .unwrap_or("")
-                                    .to_string();
+                                let ws_id =
+                                    params["workspace_id"].as_str().unwrap_or("").to_string();
                                 g.closed_workspaces.push(ws_id.clone());
                                 g.workspaces.retain(|w| w["workspace_id"] != ws_id);
                                 json!({ "id": id, "result": { "ok": true } })
@@ -8289,10 +8297,7 @@ timeout_seconds = 30
             .stdout,
         )
         .map_err(|e| e.to_string())?;
-        let task_id = created["id"]
-            .as_str()
-            .ok_or("missing task id")?
-            .to_string();
+        let task_id = created["id"].as_str().ok_or("missing task id")?.to_string();
 
         for i in 1..=4 {
             let body = format!("Engineering note #{i}: {}", "x".repeat(450));
@@ -8353,7 +8358,12 @@ timeout_seconds = 30
             ));
         }
         let note1: Value = serde_json::from_slice(&note1_out.stdout).map_err(|e| e.to_string())?;
-        if note1["seq"] != 1 || !note1["body"].as_str().unwrap_or("").contains("Engineering note #1") {
+        if note1["seq"] != 1
+            || !note1["body"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Engineering note #1")
+        {
             return Err(format!("unexpected note --seq 1 output: {note1}"));
         }
 
@@ -8433,7 +8443,9 @@ timeout_seconds = 30
         // Zero reviewer panes launched on gate failure!
         let rev_agent_name = format!("rev-{task_id}-r1");
         if state.lock().unwrap().agents.contains_key(&rev_agent_name) {
-            return Err("reviewer pane must NOT be launched when pre-review gate fails".to_string());
+            return Err(
+                "reviewer pane must NOT be launched when pre-review gate fails".to_string(),
+            );
         }
 
         // 5. Worker adds READY_MARKER.txt, commits sha2, and re-submits.

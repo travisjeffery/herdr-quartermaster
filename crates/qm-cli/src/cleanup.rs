@@ -331,9 +331,10 @@ pub async fn execute_cleanup_task(
             if repo_root.is_dir() {
                 let rr = repo_root.clone();
                 let tid = resolved_id.clone();
-                if let Ok(Ok(rev_wts)) =
-                    tokio::task::spawn_blocking(move || qm_herdr::list_task_review_worktrees(&rr, &tid))
-                        .await
+                if let Ok(Ok(rev_wts)) = tokio::task::spawn_blocking(move || {
+                    qm_herdr::list_task_review_worktrees(&rr, &tid)
+                })
+                .await
                 {
                     for rev_wt in rev_wts {
                         let _ = qm_herdr::remove_readonly_review_worktree_async(

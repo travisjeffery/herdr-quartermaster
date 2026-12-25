@@ -375,7 +375,9 @@ impl WriteStore {
         let task_id = require_task_id(&input.task_id, "task id")?;
         let command = input.command.trim();
         if command.is_empty() {
-            return Err(DomainError::InvalidInput("artifact command is required".to_string()).into());
+            return Err(
+                DomainError::InvalidInput("artifact command is required".to_string()).into(),
+            );
         }
         let head_sha = if input.head_sha.trim().is_empty() {
             String::new()
@@ -433,14 +435,7 @@ impl WriteStore {
         });
 
         let _ = append_event_with_id_tx(
-            &tx,
-            &event_id,
-            event_kind,
-            "task",
-            &task_id,
-            actor,
-            &payload,
-            now,
+            &tx, &event_id, event_kind, "task", &task_id, actor, &payload, now,
         )
         .await?;
 

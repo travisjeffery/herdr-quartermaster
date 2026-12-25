@@ -90,9 +90,7 @@ async fn dst_retry_budget_with_sim_clock_and_jitter_is_zero_wall_clock_and_deter
         // Inject transient agent_pane_busy -> agent_not_ready -> readiness not ready -> prompt not ready.
         herdr.inject_start_fault(InjectedHerdrFault::AgentPaneBusy);
         herdr.inject_start_fault(InjectedHerdrFault::AgentNotReady);
-        herdr.inject_readiness_fault(InjectedHerdrFault::ReadinessNotReady(
-            "booting".to_string(),
-        ));
+        herdr.inject_readiness_fault(InjectedHerdrFault::ReadinessNotReady("booting".to_string()));
         herdr.inject_prompt_fault(InjectedHerdrFault::PromptNotReady);
 
         let start_req = StartAgentRequest {
@@ -111,7 +109,12 @@ async fn dst_retry_budget_with_sim_clock_and_jitter_is_zero_wall_clock_and_deter
         )
         .await
         .expect("retries should succeed under simulated clock");
-        (outcome, clock.total_slept(), clock.sleep_calls(), clock.now())
+        (
+            outcome,
+            clock.total_slept(),
+            clock.sleep_calls(),
+            clock.now(),
+        )
     };
 
     let (o1, slept1, calls1, end1) = run_once(0x5eed_cafe_1234).await;
@@ -199,7 +202,10 @@ async fn dst_seed_replay_produces_bit_identical_event_log() {
 #[tokio::test]
 async fn dst_cleanup_never_removes_dirty_or_unmerged_worker_worktree() {
     let mut world = SimWorld::new(777);
-    world.step(SimAction::CreateTask { claimed: false }).await.unwrap();
+    world
+        .step(SimAction::CreateTask { claimed: false })
+        .await
+        .unwrap();
     world
         .step(SimAction::DispatchWork {
             task_idx: 0,
@@ -215,9 +221,18 @@ async fn dst_cleanup_never_removes_dirty_or_unmerged_worker_worktree() {
         })
         .await
         .unwrap();
-    world.step(SimAction::OperatorClose { task_idx: 0 }).await.unwrap();
-    world.step(SimAction::CrashWorkerPane { task_idx: 0 }).await.unwrap();
-    world.step(SimAction::Cleanup { task_idx: 0 }).await.unwrap();
+    world
+        .step(SimAction::OperatorClose { task_idx: 0 })
+        .await
+        .unwrap();
+    world
+        .step(SimAction::CrashWorkerPane { task_idx: 0 })
+        .await
+        .unwrap();
+    world
+        .step(SimAction::Cleanup { task_idx: 0 })
+        .await
+        .unwrap();
 
     let tid = &world.task_ids[0];
     let wt_path = world.worker_worktrees.get(tid).unwrap();

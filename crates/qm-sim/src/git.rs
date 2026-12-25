@@ -163,7 +163,9 @@ impl FaultInjectingGit {
             .get_mut(path)
             .ok_or_else(|| format!("worktree {path} not found"))?;
         if wt.is_readonly_review {
-            return Err(format!("permission denied: {path} is a read-only review worktree"));
+            return Err(format!(
+                "permission denied: {path} is a read-only review worktree"
+            ));
         }
         wt.dirty = true;
         Ok(())
@@ -280,10 +282,7 @@ impl GateRunner for FaultInjectingGit {
     ) -> BoxFuture<'a, Result<GateCommandOutput, OrchestratorError>> {
         Box::pin(async move {
             let mut g = self.inner.lock().unwrap();
-            let (exit_code, msg) = g
-                .gate_outcomes
-                .pop_front()
-                .unwrap_or((0, "ok".to_string()));
+            let (exit_code, msg) = g.gate_outcomes.pop_front().unwrap_or((0, "ok".to_string()));
             let (stdout, stderr) = if exit_code == 0 {
                 (msg.into_bytes(), Vec::new())
             } else {

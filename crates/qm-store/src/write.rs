@@ -2459,9 +2459,17 @@ pub(crate) async fn append_event_with_seq_tx(
     at: SystemTime,
 ) -> Result<(String, i64), StoreError> {
     let event_id = mint_protocol_id("evt")?;
-    let seq =
-        append_event_with_id_tx(tx, &event_id, kind, entity_type, entity_id, actor, payload, at)
-            .await?;
+    let seq = append_event_with_id_tx(
+        tx,
+        &event_id,
+        kind,
+        entity_type,
+        entity_id,
+        actor,
+        payload,
+        at,
+    )
+    .await?;
     Ok((event_id, seq))
 }
 

@@ -352,9 +352,9 @@ impl SimWorld {
                         .get(&tid)
                         .map(|lp| lp.current_round + 1)
                         .unwrap_or(1);
-                    if let Ok(ro_wt) =
-                        self.git
-                            .prepare_readonly_review_worktree("demo", &tid, round_hint, &sha)
+                    if let Ok(ro_wt) = self
+                        .git
+                        .prepare_readonly_review_worktree("demo", &tid, round_hint, &sha)
                     {
                         // Assert read-only review worktree cannot be mutated!
                         if self.git.try_mutate_worktree(&ro_wt.path).is_ok() {

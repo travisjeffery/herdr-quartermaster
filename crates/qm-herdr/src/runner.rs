@@ -994,7 +994,8 @@ impl HerdrBackend for SocketHerdrBackend {
         req: &'a StartAgentRequest,
     ) -> BoxFuture<'a, Result<StartedAgent, HerdrError>> {
         Box::pin(async move {
-            let mut budget = RetryBudget::new(self.readiness_policy, Arc::new(TokioClock::default()));
+            let mut budget =
+                RetryBudget::new(self.readiness_policy, Arc::new(TokioClock::default()));
 
             match start_agent_until_ready(self, req, &mut budget).await {
                 Ok(Some(started)) => Ok(started),
@@ -1026,7 +1027,8 @@ impl HerdrBackend for SocketHerdrBackend {
         text: &'a str,
     ) -> BoxFuture<'a, Result<(), HerdrError>> {
         Box::pin(async move {
-            let mut budget = RetryBudget::new(self.readiness_policy, Arc::new(TokioClock::default()));
+            let mut budget =
+                RetryBudget::new(self.readiness_policy, Arc::new(TokioClock::default()));
 
             wait_until_agent_ready(self, target, "", &mut budget)
                 .await

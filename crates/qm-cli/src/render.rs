@@ -1624,7 +1624,11 @@ pub fn render_prime_with_budget(data: &PrimeData, budget_chars: usize) -> String
         claim_line.push(')');
         let _ = writeln!(header, "Claim:     {claim_line}");
     } else {
-        let _ = writeln!(header, "Claim:     unclaimed (fencing {})", data.claim.fencing);
+        let _ = writeln!(
+            header,
+            "Claim:     unclaimed (fencing {})",
+            data.claim.fencing
+        );
     }
 
     // Hold state
@@ -2004,7 +2008,11 @@ fn render_operational_status_section(out: &mut String, data: &PrimeData) {
         );
     }
     if !data.recent_gate_artifacts.is_empty() {
-        let passed = data.recent_gate_artifacts.iter().filter(|a| a.passed).count();
+        let passed = data
+            .recent_gate_artifacts
+            .iter()
+            .filter(|a| a.passed)
+            .count();
         let total = data.recent_gate_artifacts.len();
         let latest = &data.recent_gate_artifacts[0];
         let _ = writeln!(

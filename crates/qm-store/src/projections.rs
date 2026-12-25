@@ -1486,12 +1486,22 @@ async fn verify_projections_on_client(
             let event_seq: i64 = r.get(5);
             actual_subs.insert(
                 sub_id,
-                (task_id, submitted_by, format!("{head_sha}:{event_id}"), event_seq),
+                (
+                    task_id,
+                    submitted_by,
+                    format!("{head_sha}:{event_id}"),
+                    event_seq,
+                ),
             );
         }
 
         let before = mismatches.len();
-        diff_maps("qm.task_submissions", &expected_subs, &actual_subs, &mut mismatches);
+        diff_maps(
+            "qm.task_submissions",
+            &expected_subs,
+            &actual_subs,
+            &mut mismatches,
+        );
         let diff_count = mismatches.len() - before;
         tables.push(ProjectionTableCheck {
             table: "qm.task_submissions".to_string(),

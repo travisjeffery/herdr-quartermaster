@@ -867,7 +867,8 @@ async fn resolve_isolated_reviewer_workdir(
 
     for candidate in candidate_repos {
         if let Some(info) = inspect_git_checkout_async(candidate.clone()).await {
-            let wt_root = resolve_worktree_root(cfg).unwrap_or_else(|_| state_dir.join("worktrees"));
+            let wt_root =
+                resolve_worktree_root(cfg).unwrap_or_else(|_| state_dir.join("worktrees"));
             if let Ok(ro_path) = prepare_readonly_review_worktree_async(
                 info.toplevel.clone(),
                 wt_root,

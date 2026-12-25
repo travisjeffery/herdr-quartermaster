@@ -65,14 +65,16 @@ impl GateRunner for CommandGateRunner {
         let dir = workdir.to_path_buf();
         let command_str = cmd.to_string();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || run_shell_command_timed(&dir, &command_str, timeout))
-                .await
-                .map_err(|err| {
-                    OrchestratorError::Herdr(qm_herdr::HerdrError::Io {
-                        context: "join gate command task".to_string(),
-                        source: std::io::Error::other(err.to_string()),
-                    })
-                })?
+            tokio::task::spawn_blocking(move || {
+                run_shell_command_timed(&dir, &command_str, timeout)
+            })
+            .await
+            .map_err(|err| {
+                OrchestratorError::Herdr(qm_herdr::HerdrError::Io {
+                    context: "join gate command task".to_string(),
+                    source: std::io::Error::other(err.to_string()),
+                })
+            })?
         })
     }
 }
@@ -240,7 +242,10 @@ pub async fn run_pre_review_gates(
                     detail,
                     ..
                 } => (false, format!("worker worktree is dirty: {detail}")),
-                _ => (true, "worker worktree has no uncommitted changes".to_string()),
+                _ => (
+                    true,
+                    "worker worktree has no uncommitted changes".to_string(),
+                ),
             };
             let stdout_bytes = if passed { detail.as_bytes() } else { b"" };
             let stderr_bytes = if passed { b"" } else { detail.as_bytes() };
@@ -271,7 +276,9 @@ pub async fn run_pre_review_gates(
                 .await?;
             if !passed {
                 report.passed = false;
-                report.failed_gates.push(format!("clean-worktree: {detail}"));
+                report
+                    .failed_gates
+                    .push(format!("clean-worktree: {detail}"));
             }
             report.artifacts.push(artifact);
         }
@@ -281,7 +288,9 @@ pub async fn run_pre_review_gates(
     if req.gates.git_diff_check {
         let cmd = format!("git show --check --format= {}", req.head_sha);
         let timeout = Duration::from_secs(req.gates.default_timeout_secs());
-        let out = runner.run_command(req.review_workdir, &cmd, timeout).await?;
+        let out = runner
+            .run_command(req.review_workdir, &cmd, timeout)
+            .await?;
         let passed = !out.timed_out && out.exit_code == 0;
         let combined = combine_output(&out.stdout, &out.stderr);
         let artifact = writer

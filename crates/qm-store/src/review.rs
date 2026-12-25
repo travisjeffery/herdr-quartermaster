@@ -750,7 +750,10 @@ impl WriteStore {
             })?;
 
         let exists = tx
-            .query_opt("SELECT status FROM qm.tasks WHERE id = $1 FOR UPDATE", &[&task_id])
+            .query_opt(
+                "SELECT status FROM qm.tasks WHERE id = $1 FOR UPDATE",
+                &[&task_id],
+            )
             .await
             .map_err(|source| StoreError::Query {
                 context: "lock task for gate bounce",

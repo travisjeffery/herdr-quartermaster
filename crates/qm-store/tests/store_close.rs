@@ -1223,7 +1223,9 @@ async fn weak_criteria_spends_no_failure_and_allows_strengthened_close() {
                 .map_err(|e| e.to_string())?;
             check(
                 !notes.iter().any(|n| n.body.starts_with("VERIFY:")),
-                format!("operational VERIFY records must stay decoupled from qm.task_notes: {notes:?}"),
+                format!(
+                    "operational VERIFY records must stay decoupled from qm.task_notes: {notes:?}"
+                ),
             )?;
             let weak_ev = events
                 .iter()
@@ -1232,7 +1234,9 @@ async fn weak_criteria_spends_no_failure_and_allows_strengthened_close() {
             check(
                 weak_ev.payload["weak"]["suggest"]
                     .as_array()
-                    .is_some_and(|arr| arr.iter().any(|s| s == "Cache hit integration test passes")),
+                    .is_some_and(|arr| {
+                        arr.iter().any(|s| s == "Cache hit integration test passes")
+                    }),
                 format!("missing weak suggestion in verify_weak event: {weak_ev:?}"),
             )?;
 

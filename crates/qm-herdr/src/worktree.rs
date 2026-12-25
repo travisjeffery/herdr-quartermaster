@@ -311,8 +311,7 @@ pub fn prepare_readonly_review_worktree(
             repo_path.display()
         )));
     }
-    let sha = require_head_sha(head_sha)
-        .map_err(|e| HerdrError::InvalidInput(e.to_string()))?;
+    let sha = require_head_sha(head_sha).map_err(|e| HerdrError::InvalidInput(e.to_string()))?;
 
     // Verify `head_sha` exists as a commit object in `repo_path`.
     let spec = format!("{sha}^{{commit}}");
@@ -331,7 +330,10 @@ pub fn prepare_readonly_review_worktree(
     }
 
     let target_str = target.to_string_lossy().to_string();
-    run_git(repo_path, &["worktree", "add", "--detach", &target_str, &sha])?;
+    run_git(
+        repo_path,
+        &["worktree", "add", "--detach", &target_str, &sha],
+    )?;
 
     // Recursively strip write bits so the reviewer cannot mutate the checkout.
     make_tree_readonly(&target)?;
@@ -366,7 +368,10 @@ pub fn remove_readonly_review_worktree(
         // cleanly and prune metadata.
         if worktree_path.exists() {
             fs::remove_dir_all(worktree_path).map_err(|source| HerdrError::Io {
-                context: format!("remove orphaned review worktree {}", worktree_path.display()),
+                context: format!(
+                    "remove orphaned review worktree {}",
+                    worktree_path.display()
+                ),
                 source,
             })?;
         }
@@ -447,15 +452,18 @@ pub fn inspect_git_worktree_state(path: &Path, base_branch: &str) -> Option<GitW
     let base_ref = main_refs.into_iter().next();
     let (ahead, behind) = if let Some(ref base) = base_ref {
         let range = format!("{base}...HEAD");
-        run_git(&info.toplevel, &["rev-list", "--left-right", "--count", &range])
-            .ok()
-            .and_then(|raw| {
-                let mut parts = raw.split_whitespace();
-                let left = parts.next()?.parse::<usize>().ok()?;
-                let right = parts.next()?.parse::<usize>().ok()?;
-                Some((right, left))
-            })
-            .unwrap_or((0, 0))
+        run_git(
+            &info.toplevel,
+            &["rev-list", "--left-right", "--count", &range],
+        )
+        .ok()
+        .and_then(|raw| {
+            let mut parts = raw.split_whitespace();
+            let left = parts.next()?.parse::<usize>().ok()?;
+            let right = parts.next()?.parse::<usize>().ok()?;
+            Some((right, left))
+        })
+        .unwrap_or((0, 0))
     } else {
         (0, 0)
     };
@@ -496,19 +504,16 @@ pub fn inspect_git_worktree_state(path: &Path, base_branch: &str) -> Option<GitW
         }
     }
 
-    let recent_commits = run_git(
-        &info.toplevel,
-        &["log", "-n", "3", "--pretty=format:%h %s"],
-    )
-    .ok()
-    .map(|raw| {
-        raw.lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .collect()
-    })
-    .unwrap_or_default();
+    let recent_commits = run_git(&info.toplevel, &["log", "-n", "3", "--pretty=format:%h %s"])
+        .ok()
+        .map(|raw| {
+            raw.lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
 
     Some(GitWorktreeState {
         worktree_path: info.toplevel.to_string_lossy().to_string(),
@@ -569,12 +574,12 @@ fn make_tree_readonly(root: &Path) -> Result<(), HerdrError> {
                     stack.push(p);
                 } else {
                     let mode = meta.permissions().mode() & !0o222;
-                    fs::set_permissions(&p, fs::Permissions::from_mode(mode)).map_err(|source| {
-                        HerdrError::Io {
+                    fs::set_permissions(&p, fs::Permissions::from_mode(mode)).map_err(
+                        |source| HerdrError::Io {
                             context: format!("chmod readonly {}", p.display()),
                             source,
-                        }
-                    })?;
+                        },
+                    )?;
                 }
             }
         }
@@ -1818,7 +1823,11 @@ prunable gitdir file points to non-existent location
                 .unwrap()
                 .permissions()
                 .mode();
-            assert_eq!(file_mode & 0o222, 0, "reviewer files must have no write bits");
+            assert_eq!(
+                file_mode & 0o222,
+                0,
+                "reviewer files must have no write bits"
+            );
             let dir_mode = fs::metadata(&rev_path).unwrap().permissions().mode();
             assert_eq!(dir_mode & 0o222, 0, "reviewer dir must have no write bits");
             if std::env::var("USER").as_deref() != Ok("root") {

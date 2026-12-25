@@ -2426,7 +2426,10 @@ mod tests {
         assert_eq!(detail_a.claim.claimed_by, "claude");
         assert_eq!(detail_a.claim.fencing, 1);
         assert!(
-            !detail_a.notes.iter().any(|n| n.body.starts_with("DISPATCH:")),
+            !detail_a
+                .notes
+                .iter()
+                .any(|n| n.body.starts_with("DISPATCH:")),
             "operational dispatch records must stay decoupled from qm.task_notes"
         );
         assert_eq!(

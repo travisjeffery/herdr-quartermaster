@@ -234,11 +234,14 @@ impl HerdrBackend for FaultInjectingHerdr {
                 }
             }
 
-            let pane = g.panes.get_mut(&req.pane_id).ok_or_else(|| HerdrError::Rpc {
-                method: "agent.start".to_string(),
-                code: "pane_not_found".to_string(),
-                message: format!("pane {} not found", req.pane_id),
-            })?;
+            let pane = g
+                .panes
+                .get_mut(&req.pane_id)
+                .ok_or_else(|| HerdrError::Rpc {
+                    method: "agent.start".to_string(),
+                    code: "pane_not_found".to_string(),
+                    message: format!("pane {} not found", req.pane_id),
+                })?;
             pane.agent_name = Some(req.agent_name.clone());
             pane.agent_kind = Some(req.kind.clone());
             pane.agent_status = Some("working".to_string());
@@ -322,7 +325,9 @@ impl HerdrBackend for FaultInjectingHerdr {
             let pane = g
                 .panes
                 .values_mut()
-                .find(|p| !p.closed && (p.agent_name.as_deref() == Some(target) || p.pane_id == target))
+                .find(|p| {
+                    !p.closed && (p.agent_name.as_deref() == Some(target) || p.pane_id == target)
+                })
                 .ok_or_else(|| HerdrError::Rpc {
                     method: "agent.prompt".to_string(),
                     code: "agent_not_found".to_string(),
@@ -490,10 +495,7 @@ impl HerdrBackend for FaultInjectingHerdr {
         })
     }
 
-    fn is_pane_scrolled<'a>(
-        &'a self,
-        pane_id: &'a str,
-    ) -> BoxFuture<'a, Result<bool, HerdrError>> {
+    fn is_pane_scrolled<'a>(&'a self, pane_id: &'a str) -> BoxFuture<'a, Result<bool, HerdrError>> {
         Box::pin(async move {
             let g = self.inner.lock().unwrap();
             Ok(g.panes.get(pane_id).is_some_and(|p| p.scrolled))

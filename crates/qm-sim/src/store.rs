@@ -11,10 +11,11 @@ use qm_core::{
     authorize_review_action_with_session, authorize_submit_with_session, criteria_digest,
     enumerate_criteria, evaluation_context_digest, extract_evidence_pointers,
     format_system_time_rfc3339, hash_session_token, is_legacy_operational_note, require_head_sha,
-    sha256_hex, transition_task, CleanupOverallOutcome, CloseVerdict, Clock, DepType, DispatchMode,
+    sha256_hex, transition_task, CleanupOverallOutcome, Clock, CloseVerdict, DepType, DispatchMode,
     DispatchSession, EscalationReason, EvidenceArtifact, EvidenceArtifactKind, IdSource, Lease,
-    LeaseState, Message, MessageKind, MessageState, ReviewLoopStatus, ReviewVerdict, SessionRole, TaskAggregate, TaskCommand, TaskNote, TaskStatus, TaskSubmission,
-    VerdictKind, EVENT_REVIEW_GATE_FAILED, EVENT_REVIEW_GATE_PASSED, EVENT_REVIEW_REQUESTED,
+    LeaseState, Message, MessageKind, MessageState, ReviewLoopStatus, ReviewVerdict, SessionRole,
+    TaskAggregate, TaskCommand, TaskNote, TaskStatus, TaskSubmission, VerdictKind,
+    EVENT_REVIEW_GATE_FAILED, EVENT_REVIEW_GATE_PASSED, EVENT_REVIEW_REQUESTED,
     EVENT_REVIEW_VERDICT, EVENT_TASK_CLEANUP, EVENT_TASK_CLOSED, EVENT_TASK_DISPATCHED,
     EVENT_TASK_SUBMITTED, EVENT_VERIFY_FAILED, EVENT_VERIFY_UNVERIFIABLE,
 };
@@ -138,9 +139,7 @@ impl SimStore {
         payload: Value,
         now: SystemTime,
     ) -> Result<(String, i64), String> {
-        let event_id = ids
-            .next_protocol_id("evt")
-            .map_err(|e| e.to_string())?;
+        let event_id = ids.next_protocol_id("evt").map_err(|e| e.to_string())?;
         self.next_event_seq += 1;
         let seq = self.next_event_seq;
         self.events.push(SimEvent {
@@ -181,7 +180,10 @@ impl SimStore {
             state: disp.state.clone(),
         };
         if !sess.is_live() {
-            return Err(format!("session token is not active (state={})", sess.state));
+            return Err(format!(
+                "session token is not active (state={})",
+                sess.state
+            ));
         }
         Ok(Some(sess))
     }
@@ -197,8 +199,8 @@ impl SimStore {
     ) -> Result<String, String> {
         let now = clock.now_micros();
         let task_id = ids.next_task_id().map_err(|e| e.to_string())?;
-        let tr = TaskAggregate::create(task_id.clone(), claimed_by, now)
-            .map_err(|e| e.to_string())?;
+        let tr =
+            TaskAggregate::create(task_id.clone(), claimed_by, now).map_err(|e| e.to_string())?;
         self.tasks.insert(
             task_id.clone(),
             SimTask {
@@ -368,7 +370,15 @@ impl SimStore {
         .map_err(|e| e.to_string())?;
         task.agg = tr.next;
         task.updated_at = now;
-        self.append_event(ids, "task.unclaimed", "task", task_id, actor, json!({}), now)?;
+        self.append_event(
+            ids,
+            "task.unclaimed",
+            "task",
+            task_id,
+            actor,
+            json!({}),
+            now,
+        )?;
         Ok(())
     }
 
@@ -398,7 +408,15 @@ impl SimStore {
         .map_err(|e| e.to_string())?;
         task.agg = tr.next;
         task.updated_at = now;
-        self.append_event(ids, "task.held", "task", task_id, actor, json!({"reason": reason}), now)?;
+        self.append_event(
+            ids,
+            "task.held",
+            "task",
+            task_id,
+            actor,
+            json!({"reason": reason}),
+            now,
+        )?;
         Ok(())
     }
 
@@ -739,9 +757,8 @@ impl SimStore {
         let t = &self.tasks[task_id];
         let criteria = enumerate_criteria(&t.acceptance_criteria);
         let ptrs = extract_evidence_pointers(&notes);
-        let ctx_digest =
-            evaluation_context_digest(&t.title, &t.description, &criteria, &ptrs)
-                .map_err(|e| e.to_string())?;
+        let ctx_digest = evaluation_context_digest(&t.title, &t.description, &criteria, &ptrs)
+            .map_err(|e| e.to_string())?;
 
         match outcome {
             "pass" => {
@@ -1175,12 +1192,18 @@ impl SimStore {
                 }
                 for l in self.leases.values() {
                     if l.holder_task_id == *id && l.state == LeaseState::Held {
-                        return Err(format!("closed task {id} still holds active lease {}", l.lease_id));
+                        return Err(format!(
+                            "closed task {id} still holds active lease {}",
+                            l.lease_id
+                        ));
                     }
                 }
                 for d in self.dispatches.values() {
                     if d.task_id == *id && d.state == "active" {
-                        return Err(format!("closed task {id} still has active dispatch {}", d.event_id));
+                        return Err(format!(
+                            "closed task {id} still has active dispatch {}",
+                            d.event_id
+                        ));
                     }
                 }
             }

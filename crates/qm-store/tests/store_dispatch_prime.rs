@@ -570,10 +570,7 @@ async fn dispatch_store_refusals_claim_fencing_and_recording() {
 
     let detail = store.task_detail(&target.id, 10).await.unwrap();
     assert_eq!(detail.latest_dispatch.as_ref().unwrap().pane_id, "w42:p1");
-    assert_eq!(
-        detail.latest_dispatch.as_ref().unwrap().workspace_id,
-        "w42"
-    );
+    assert_eq!(detail.latest_dispatch.as_ref().unwrap().workspace_id, "w42");
     assert!(
         !detail.notes.iter().any(|n| n.body.starts_with("DISPATCH:")),
         "operational dispatch records must stay decoupled from qm.task_notes"

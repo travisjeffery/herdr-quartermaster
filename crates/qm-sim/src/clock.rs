@@ -29,7 +29,10 @@ pub struct SimClock {
 
 impl SimClock {
     pub fn new(seed: u64) -> Self {
-        Self::at(UNIX_EPOCH + Duration::from_secs(DEFAULT_SIM_EPOCH_SECS), seed)
+        Self::at(
+            UNIX_EPOCH + Duration::from_secs(DEFAULT_SIM_EPOCH_SECS),
+            seed,
+        )
     }
 
     pub fn at(start: SystemTime, seed: u64) -> Self {

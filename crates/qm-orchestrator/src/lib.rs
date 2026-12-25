@@ -15,7 +15,9 @@ pub use dispatch::{
     DispatchSpec, GitWorktreePreparer, OrchestratorError, PreparedWorkdir, WorkdirSpec,
     WorktreePreparer,
 };
-pub use gates::{run_pre_review_gates, CommandGateRunner, GateCommandOutput, GateRunner, PreReviewGateRequest};
+pub use gates::{
+    run_pre_review_gates, CommandGateRunner, GateCommandOutput, GateRunner, PreReviewGateRequest,
+};
 pub use inbox_dirty::{
     clear_inbox_dirty, inbox_dirty_file_path, mark_inbox_dirty, mark_inbox_dirty_default,
     read_inbox_dirty_snapshot, sync_inbox_dirty_after_drain, InboxDirtySnapshot,
