@@ -738,10 +738,11 @@ pub async fn import_from_legacy(
                  task_id, reviewer_task_id, reviewer_role, reviewer_spawned, \
                  spawned_reviewers, pending_resolve_tasks, max_rounds, state, \
                  current_round, last_head_sha, passed_head_sha, notified_head_sha, \
-                 skipped_head_sha, skipped_gate, escalated_at, escalated_why, updated_at \
+                 skipped_head_sha, skipped_gate, escalated_at, escalated_why, \
+                 escalation_reason, updated_at \
              ) VALUES ( \
                  $1, $2, $3, $4, $5, $6, $7, $8, \
-                 $9, $10, $11, $12, $13, $14, $15, $16, $17 \
+                 $9, $10, $11, $12, $13, $14, $15, $16, $17, $18 \
              )",
         )
         .await
@@ -767,6 +768,12 @@ pub async fn import_from_legacy(
         let escalated_at: Option<SystemTime> = row.get(14);
         let escalated_why: String = row.get(15);
         let updated_at: SystemTime = row.get(16);
+        let parsed_state = qm_core::ReviewLoopStatus::parse(&state)
+            .unwrap_or(qm_core::ReviewLoopStatus::Uninitialized);
+        let escalation_reason =
+            qm_core::EscalationReason::infer_from_legacy_why(parsed_state, &escalated_why)
+                .map(qm_core::EscalationReason::as_str)
+                .unwrap_or("");
 
         dst_tx
             .execute(
@@ -788,6 +795,7 @@ pub async fn import_from_legacy(
                     &skipped_gate,
                     &escalated_at,
                     &escalated_why,
+                    &escalation_reason,
                     &updated_at,
                 ],
             )

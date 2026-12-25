@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 use crate::close::{CloseResult, EvaluationInput, PendingAttestation, WeakCriteriaInput};
 use crate::error::DomainError;
 use crate::messages::Message;
+use crate::state::{
+    EscalationReason, ReviewLoopState, ReviewLoopStatus, ReviewVerdict, TaskStatus,
+};
 
 /// Review loop states stored in `qm.review_loops.state`.
 pub const REVIEW_STATE_PENDING: &str = "pending";
@@ -155,8 +158,8 @@ pub struct ReviewRound {
     pub requested_at: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub requested_by: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub verdict: String,
+    #[serde(default, skip_serializing_if = "ReviewVerdict::is_empty")]
+    pub verdict: ReviewVerdict,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub summary: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -190,7 +193,7 @@ pub struct ReviewLoop {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_resolve_tasks: Vec<String>,
     pub max_rounds: i32,
-    pub state: String,
+    pub state: ReviewLoopStatus,
     pub current_round: i32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub last_head_sha: String,
@@ -204,6 +207,8 @@ pub struct ReviewLoop {
     pub skipped_gate: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub escalated_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation_reason: Option<EscalationReason>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub escalated_why: String,
     pub updated_at: String,
@@ -211,9 +216,19 @@ pub struct ReviewLoop {
 }
 
 impl ReviewLoop {
+    /// Returns the algebraic [`ReviewLoopState`] for exhaustive pattern matching.
+    pub fn typed_state(&self) -> ReviewLoopState {
+        ReviewLoopState::from_parts(
+            self.state,
+            self.current_round,
+            self.escalation_reason,
+            &self.escalated_why,
+        )
+    }
+
     /// Returns the currently pending round when the loop is awaiting a verdict.
     pub fn pending_round(&self) -> Option<&ReviewRound> {
-        if self.state != REVIEW_STATE_PENDING {
+        if self.state != ReviewLoopStatus::Pending {
             return None;
         }
         self.rounds
@@ -228,14 +243,16 @@ impl ReviewLoop {
 pub struct ReviewLoopSummary {
     pub task_id: String,
     pub task_title: String,
-    pub task_status: String,
-    pub state: String,
+    pub task_status: TaskStatus,
+    pub state: ReviewLoopStatus,
     pub current_round: i32,
     pub max_rounds: i32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub last_head_sha: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reviewer_role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation_reason: Option<EscalationReason>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub escalated_why: String,
     pub awaiting_attestation: bool,
@@ -248,7 +265,7 @@ pub struct ReviewLoopSummary {
 pub struct AwaitingAttestationTask {
     pub task_id: String,
     pub title: String,
-    pub status: String,
+    pub status: TaskStatus,
     pub priority: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,

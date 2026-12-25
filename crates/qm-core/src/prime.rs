@@ -9,8 +9,9 @@ use crate::close::{
     EvidencePointers, PendingAttestation, TaskEvaluationEntry, QM_WORKER_TASK_ENV,
 };
 use crate::messages::PrimeSiblingInbox;
-use crate::models::{CloseVerdict, TaskClaim, TaskHold, TaskNote, DEP_BLOCKS};
+use crate::models::{CloseVerdict, TaskClaim, TaskHold, TaskNote};
 use crate::review::ReviewLoop;
+use crate::state::{DepType, TaskKind, TaskStatus};
 
 /// Canonical `qm.events` kind recorded whenever a task is dispatched into Herdr.
 pub const EVENT_TASK_DISPATCHED: &str = "task.dispatched";
@@ -167,7 +168,7 @@ pub struct DispatchFailureRecord {
     pub event_id: String,
     pub note_id: i64,
     pub note_seq: i32,
-    pub status: String,
+    pub status: TaskStatus,
     pub failed_at: String,
 }
 
@@ -263,7 +264,7 @@ pub struct AttachDispatchResult {
 pub struct ActiveDispatch {
     pub task_id: String,
     pub title: String,
-    pub status: String,
+    pub status: TaskStatus,
     pub priority: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
@@ -276,7 +277,7 @@ pub struct ActiveDispatch {
 pub struct TaskRelationSummary {
     pub id: String,
     pub title: String,
-    pub status: String,
+    pub status: TaskStatus,
     pub priority: i32,
 }
 
@@ -286,9 +287,9 @@ pub struct PrimeDependency {
     pub id: i64,
     pub depends_on: String,
     pub is_external: bool,
-    pub dep_type: String,
+    pub dep_type: DepType,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub depends_on_status: Option<String>,
+    pub depends_on_status: Option<TaskStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub depends_on_title: Option<String>,
     pub unresolved_blocker: bool,
@@ -341,10 +342,10 @@ impl WorkerIdentity {
 pub struct PrimeData {
     pub id: String,
     pub title: String,
-    pub status: String,
+    pub status: TaskStatus,
     pub priority: i32,
     pub issue_type: String,
-    pub task_kind: String,
+    pub task_kind: TaskKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
     pub description: String,
@@ -396,7 +397,7 @@ impl PrimeData {
             task_id: self.id.clone(),
             title: self.title.clone(),
             description: self.description.clone(),
-            status: self.status.clone(),
+            status: self.status,
             repo: self.repo.clone(),
             criteria: self.criteria.clone(),
             criteria_digest: self.criteria_digest.clone(),
@@ -418,7 +419,7 @@ pub struct VerifyPrimeData {
     pub task_id: String,
     pub title: String,
     pub description: String,
-    pub status: String,
+    pub status: TaskStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
     pub criteria: CriteriaSet,
@@ -453,7 +454,7 @@ pub fn sort_prime_dependencies(deps: &mut [PrimeDependency]) {
 }
 
 fn dep_sort_rank(dep: &PrimeDependency) -> u8 {
-    if dep.dep_type == DEP_BLOCKS {
+    if dep.dep_type == DepType::Blocks {
         if dep.unresolved_blocker {
             0
         } else {
@@ -608,7 +609,6 @@ fn _cmp_assert(_: Ordering) {}
 mod tests {
     use super::*;
     use crate::close::extract_evidence_pointers;
-    use crate::models::{DEP_DISCOVERED_FROM, DEP_RELATED};
 
     #[test]
     fn sorts_dependencies_with_unresolved_blockers_first() {
@@ -617,8 +617,8 @@ mod tests {
                 id: 1,
                 depends_on: "t-rel001".to_string(),
                 is_external: false,
-                dep_type: DEP_RELATED.to_string(),
-                depends_on_status: Some("open".to_string()),
+                dep_type: DepType::Related,
+                depends_on_status: Some(TaskStatus::Open),
                 depends_on_title: None,
                 unresolved_blocker: false,
                 created_at: "2026-12-22T00:00:00Z".to_string(),
@@ -627,8 +627,8 @@ mod tests {
                 id: 2,
                 depends_on: "t-blk002".to_string(),
                 is_external: false,
-                dep_type: DEP_BLOCKS.to_string(),
-                depends_on_status: Some("closed".to_string()),
+                dep_type: DepType::Blocks,
+                depends_on_status: Some(TaskStatus::Closed),
                 depends_on_title: None,
                 unresolved_blocker: false,
                 created_at: "2026-12-22T00:00:00Z".to_string(),
@@ -637,8 +637,8 @@ mod tests {
                 id: 3,
                 depends_on: "t-blk001".to_string(),
                 is_external: false,
-                dep_type: DEP_BLOCKS.to_string(),
-                depends_on_status: Some("in_progress".to_string()),
+                dep_type: DepType::Blocks,
+                depends_on_status: Some(TaskStatus::InProgress),
                 depends_on_title: None,
                 unresolved_blocker: true,
                 created_at: "2026-12-22T00:00:00Z".to_string(),
@@ -647,8 +647,8 @@ mod tests {
                 id: 4,
                 depends_on: "t-disc01".to_string(),
                 is_external: false,
-                dep_type: DEP_DISCOVERED_FROM.to_string(),
-                depends_on_status: Some("open".to_string()),
+                dep_type: DepType::DiscoveredFrom,
+                depends_on_status: Some(TaskStatus::Open),
                 depends_on_title: None,
                 unresolved_blocker: false,
                 created_at: "2026-12-22T00:00:00Z".to_string(),

@@ -17,6 +17,7 @@ pub mod pane_metadata;
 pub mod prime;
 pub mod review;
 pub mod schedules;
+pub mod state;
 pub mod time;
 
 pub use cleanup::{
@@ -143,6 +144,13 @@ pub use schedules::{
     has_current_round_ready_for_verification_note, ScheduledPaneState, StuckScheduledTask,
     EVENT_SCHEDULE_STUCK, EVENT_SCHEDULE_STUCK_CLEARED, READY_FOR_VERIFICATION_PREFIX,
     STUCK_ACTIVE_NOTE_PREFIX,
+};
+pub use state::{
+    transition_task, ClaimState, DecisionState, DepType, DomainEvent, EscalationReason,
+    HerdrAgentState, HoldState, LeaseOutcome, LeaseState, MessageKind, MessagePayload,
+    MessageState, QuestionOutcome, ReviewLoopState, ReviewLoopStatus, ReviewRouteResult,
+    ReviewVerdict, StoreSideEffect, TaskAggregate, TaskCommand, TaskKind, TaskStatus,
+    TaskTransition, TransitionError, VerdictKind, ROUTE_RESULT_OPERATOR_CLOSED,
 };
 pub use time::{
     format_system_time_rfc3339, parse_duration_seconds, parse_rfc3339_utc,

@@ -4,26 +4,31 @@ use qm_core::{
     advisory_lock_id, criteria_digest, enumerate_criteria, evaluate_criteria,
     evaluation_context_digest, extract_evidence_pointers, format_attested_note, format_failed_note,
     format_system_time_rfc3339, format_unverifiable_note, format_verified_note, format_weak_note,
-    is_valid_verdict_id, mint_protocol_id, require_task_id, truncate_to_micros,
+    is_valid_verdict_id, mint_protocol_id, require_task_id, transition_task, truncate_to_micros,
     validate_attest_caller_context, validate_attestation, validate_weak_criteria, AttestCloseInput,
     CloseOutcome, CloseResult, CloseVerdict, DomainError, EvaluateCloseInput, EvaluationOutcome,
-    EvaluationRecord, OperatorCloseInput, PendingAttestation, TaskEvaluationEntry, TaskNote,
-    TaskVerificationState, WeakCriteriaCloseInput, EVENT_TASK_CLOSED, EVENT_VERIFY_FAILED,
-    EVENT_VERIFY_UNVERIFIABLE, EVENT_VERIFY_WEAK, VERDICT_KIND_ATTESTED, VERDICT_KIND_OPERATOR,
-    VERDICT_KIND_VERIFIED,
+    EvaluationRecord, OperatorCloseInput, PendingAttestation, StoreSideEffect, TaskAggregate,
+    TaskCommand, TaskEvaluationEntry, TaskNote, TaskStatus, TaskVerificationState, VerdictKind,
+    WeakCriteriaCloseInput, EVENT_TASK_CLOSED, EVENT_VERIFY_FAILED, EVENT_VERIFY_UNVERIFIABLE,
+    EVENT_VERIFY_WEAK, VERDICT_KIND_ATTESTED, VERDICT_KIND_OPERATOR, VERDICT_KIND_VERIFIED,
 };
 use serde_json::{json, Value};
 use tokio_postgres::{IsolationLevel, Row, Transaction};
 
 use crate::error::StoreError;
+use crate::messages::settle_messages_on_task_close_tx;
 use crate::projections::{
     mark_task_dispatches_closed_tx, upsert_verification_state_tx, UpsertVerificationProjection,
 };
 use crate::review::{
     check_self_review_tx, mark_review_loop_attested_closed_tx, sync_pending_review_round_tx,
+    sync_review_loop_on_operator_close_tx,
 };
 use crate::store::Store;
-use crate::write::{append_event_tx, append_event_with_seq_tx, WriteStore};
+use crate::write::{
+    append_event_tx, append_event_with_seq_tx, load_task_aggregate_for_update_tx,
+    persist_task_aggregate_tx, release_task_leases_on_close_tx, WriteStore,
+};
 
 const VERIFICATION_EVENT_KINDS: &[&str] = &[
     EVENT_VERIFY_FAILED,
@@ -144,7 +149,7 @@ impl WriteStore {
         lock_task_notes_tx(&tx, &task_id).await?;
         let task = lock_task_for_close_tx(&tx, &task_id).await?;
 
-        if task.status == "closed" {
+        if task.agg.status == TaskStatus::Closed {
             tx.rollback().await.ok();
             return Err(StoreError::InvalidTransition(format!(
                 "task {task_id} is already closed"
@@ -212,7 +217,7 @@ impl WriteStore {
             task_id,
             closed: false,
             outcome: CloseOutcome::Weak,
-            status: task.status,
+            status: task.agg.status,
             verdict: None,
             evaluation: Some(record),
             pending_attestation: None,
@@ -254,17 +259,17 @@ impl WriteStore {
         lock_task_notes_tx(&tx, &task_id).await?;
         let task = lock_task_for_close_tx(&tx, &task_id).await?;
 
-        if task.status == "closed" {
+        if task.agg.status == TaskStatus::Closed {
             tx.rollback().await.ok();
             return Err(StoreError::InvalidTransition(format!(
                 "task {task_id} is already closed"
             )));
         }
-        if task.status != "open" && task.status != "in_progress" {
+        if !matches!(task.agg.status, TaskStatus::Open | TaskStatus::InProgress) {
             tx.rollback().await.ok();
             return Err(StoreError::InvalidTransition(format!(
                 "task {task_id} is {}; attested close requires status open or in_progress",
-                task.status
+                task.agg.status
             )));
         }
 
@@ -386,8 +391,17 @@ impl WriteStore {
             now,
         )
         .await?;
-        close_task_row_tx(&tx, &task_id, &verdict.id, &reason, now).await?;
-        mark_review_loop_attested_closed_tx(&tx, &task_id, now).await?;
+        let close_tr = transition_task(
+            &task.agg,
+            TaskCommand::Close {
+                verdict_kind: VerdictKind::Attested,
+                verdict_id: verdict.id.clone(),
+                actor: actor.clone(),
+                reason: reason.clone(),
+            },
+            now,
+        )?;
+        persist_task_aggregate_tx(&tx, &close_tr.next, now, true).await?;
 
         let note_body = format_attested_note(
             &actor,
@@ -415,7 +429,8 @@ impl WriteStore {
             now,
         )
         .await?;
-        mark_task_dispatches_closed_tx(&tx, &task_id, now).await?;
+        execute_close_side_effects_tx(&tx, &task_id, &actor, &reason, &close_tr.side_effects, now)
+            .await?;
         upsert_verification_state_tx(
             &tx,
             UpsertVerificationProjection {
@@ -441,7 +456,7 @@ impl WriteStore {
             task_id,
             closed: true,
             outcome: CloseOutcome::Attested,
-            status: "closed".to_string(),
+            status: TaskStatus::Closed,
             verdict: Some(verdict),
             evaluation: None,
             pending_attestation: None,
@@ -451,7 +466,10 @@ impl WriteStore {
     }
 
     /// Closes a task directly as an operator (`kind = "operator"`). Requires no
-    /// evaluation or attestation, but enforces non-empty `actor` and `reason`.
+    /// evaluation or attestation, but enforces non-empty `actor` and `reason`
+    /// and executes the full cross-entity close invariants (advisory lock order,
+    /// clearing claims & holds, closing open review loops, settling open
+    /// messages, releasing active leases, and detaching live dispatches).
     pub async fn close_by_operator(
         &self,
         input: &OperatorCloseInput,
@@ -482,8 +500,10 @@ impl WriteStore {
                 source,
             })?;
 
+        // Match add_note / evaluate_close / attest_close lock ordering.
+        lock_task_notes_tx(&tx, &task_id).await?;
         let task = lock_task_for_close_tx(&tx, &task_id).await?;
-        if task.status == "closed" {
+        if task.agg.status == TaskStatus::Closed {
             tx.rollback().await.ok();
             return Err(StoreError::InvalidTransition(format!(
                 "task {task_id} is already closed"
@@ -503,7 +523,17 @@ impl WriteStore {
             now,
         )
         .await?;
-        close_task_row_tx(&tx, &task_id, &verdict.id, &reason, now).await?;
+        let close_tr = transition_task(
+            &task.agg,
+            TaskCommand::Close {
+                verdict_kind: VerdictKind::Operator,
+                verdict_id: verdict.id.clone(),
+                actor: actor.clone(),
+                reason: reason.clone(),
+            },
+            now,
+        )?;
+        persist_task_aggregate_tx(&tx, &close_tr.next, now, true).await?;
 
         let (event_id, event_seq) = append_event_with_seq_tx(
             &tx,
@@ -519,7 +549,8 @@ impl WriteStore {
             now,
         )
         .await?;
-        mark_task_dispatches_closed_tx(&tx, &task_id, now).await?;
+        execute_close_side_effects_tx(&tx, &task_id, &actor, &reason, &close_tr.side_effects, now)
+            .await?;
         upsert_verification_state_tx(
             &tx,
             UpsertVerificationProjection {
@@ -545,7 +576,7 @@ impl WriteStore {
             task_id,
             closed: true,
             outcome: CloseOutcome::Operator,
-            status: "closed".to_string(),
+            status: TaskStatus::Closed,
             verdict: Some(verdict),
             evaluation: None,
             pending_attestation: None,
@@ -670,7 +701,8 @@ pub(crate) async fn fetch_verification_state(
     let title: String = task_row.get(0);
     let description: String = task_row.get(1);
     let acceptance_criteria: String = task_row.get(2);
-    let status: String = task_row.get(3);
+    let status_raw: String = task_row.get(3);
+    let status = TaskStatus::parse(&status_raw)?;
     let close_verdict_id: Option<String> = task_row.get(4);
 
     let criteria = enumerate_criteria(&acceptance_criteria);
@@ -902,14 +934,14 @@ pub(crate) async fn evaluate_close_in_tx(
     let now = truncate_to_micros(input.now.unwrap_or_else(SystemTime::now));
 
     let task = lock_task_for_close_tx(tx, &task_id).await?;
-    if task.status == "closed" {
+    if task.agg.status == TaskStatus::Closed {
         return Err(StoreError::InvalidTransition(format!(
             "task {task_id} is already closed"
         )));
     }
 
     // Refuse self-review: reviewer/evaluator actor must not match worker claim or work dispatch actor.
-    check_self_review_tx(tx, &task_id, &actor, &task.claimed_by).await?;
+    check_self_review_tx(tx, &task_id, &actor, task.agg.claim.holder()).await?;
 
     let criteria_set = enumerate_criteria(&task.acceptance_criteria);
     let validated = evaluate_criteria(&criteria_set, &input.evaluation)?;
@@ -939,7 +971,17 @@ pub(crate) async fn evaluate_close_in_tx(
                 now,
             )
             .await?;
-            close_task_row_tx(tx, &task_id, &verdict.id, &reason, now).await?;
+            let close_tr = transition_task(
+                &task.agg,
+                TaskCommand::Close {
+                    verdict_kind: VerdictKind::Verified,
+                    verdict_id: verdict.id.clone(),
+                    actor: actor.clone(),
+                    reason: reason.clone(),
+                },
+                now,
+            )?;
+            persist_task_aggregate_tx(tx, &close_tr.next, now, true).await?;
 
             let note_body = format_verified_note(&actor, &validated.passed, &reason);
             let note = append_note_tx(tx, &task_id, &actor, &note_body, now).await?;
@@ -961,7 +1003,15 @@ pub(crate) async fn evaluate_close_in_tx(
                 now,
             )
             .await?;
-            mark_task_dispatches_closed_tx(tx, &task_id, now).await?;
+            execute_close_side_effects_tx(
+                tx,
+                &task_id,
+                &actor,
+                &reason,
+                &close_tr.side_effects,
+                now,
+            )
+            .await?;
             upsert_verification_state_tx(
                 tx,
                 UpsertVerificationProjection {
@@ -982,7 +1032,7 @@ pub(crate) async fn evaluate_close_in_tx(
                 task_id: task_id.clone(),
                 closed: true,
                 outcome: CloseOutcome::Verified,
-                status: "closed".to_string(),
+                status: TaskStatus::Closed,
                 verdict: Some(verdict),
                 evaluation: None,
                 pending_attestation: None,
@@ -1039,7 +1089,7 @@ pub(crate) async fn evaluate_close_in_tx(
                 task_id: task_id.clone(),
                 closed: false,
                 outcome: CloseOutcome::Failed,
-                status: task.status,
+                status: task.agg.status,
                 verdict: None,
                 evaluation: Some(record),
                 pending_attestation: None,
@@ -1100,7 +1150,7 @@ pub(crate) async fn evaluate_close_in_tx(
                 task_id: task_id.clone(),
                 closed: false,
                 outcome: CloseOutcome::Weak,
-                status: task.status,
+                status: task.agg.status,
                 verdict: None,
                 evaluation: Some(record),
                 pending_attestation: None,
@@ -1182,7 +1232,7 @@ pub(crate) async fn evaluate_close_in_tx(
                 task_id: task_id.clone(),
                 closed: false,
                 outcome: CloseOutcome::Unverifiable,
-                status: task.status,
+                status: task.agg.status,
                 verdict: None,
                 evaluation: Some(record),
                 pending_attestation: pending,
@@ -1203,14 +1253,46 @@ struct LockedTaskForClose {
     title: String,
     description: String,
     acceptance_criteria: String,
-    status: String,
-    claimed_by: String,
+    agg: TaskAggregate,
 }
 
 struct RawVerificationEvent {
     event_id: String,
     kind: String,
     payload: Value,
+}
+
+async fn execute_close_side_effects_tx(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    actor: &str,
+    reason: &str,
+    side_effects: &[StoreSideEffect],
+    now: SystemTime,
+) -> Result<(), StoreError> {
+    for effect in side_effects {
+        match effect {
+            StoreSideEffect::MarkDispatchesClosed => {
+                mark_task_dispatches_closed_tx(tx, task_id, now).await?;
+            }
+            StoreSideEffect::SyncReviewLoopOnClose { verdict_kind } => match verdict_kind {
+                VerdictKind::Attested => {
+                    mark_review_loop_attested_closed_tx(tx, task_id, now).await?;
+                }
+                VerdictKind::Operator => {
+                    sync_review_loop_on_operator_close_tx(tx, task_id, actor, reason, now).await?;
+                }
+                VerdictKind::Verified | VerdictKind::LegacyImport => {}
+            },
+            StoreSideEffect::SettleMessagesOnClose => {
+                settle_messages_on_task_close_tx(tx, task_id, actor, now).await?;
+            }
+            StoreSideEffect::ReleaseTaskLeasesOnClose => {
+                release_task_leases_on_close_tx(tx, task_id, actor, now).await?;
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn lock_task_notes_tx(tx: &Transaction<'_>, task_id: &str) -> Result<(), StoreError> {
@@ -1228,26 +1310,23 @@ async fn lock_task_for_close_tx(
     tx: &Transaction<'_>,
     task_id: &str,
 ) -> Result<LockedTaskForClose, StoreError> {
+    let agg = load_task_aggregate_for_update_tx(tx, task_id).await?;
     let row = tx
-        .query_opt(
-            "SELECT title, description, acceptance_criteria, status, claimed_by \
-             FROM qm.tasks WHERE id = $1 FOR UPDATE",
+        .query_one(
+            "SELECT title, description, acceptance_criteria \
+             FROM qm.tasks WHERE id = $1",
             &[&task_id],
         )
         .await
         .map_err(|source| StoreError::Query {
-            context: "lock task for close",
+            context: "read locked task metadata for close",
             source,
         })?;
-    let Some(row) = row else {
-        return Err(StoreError::TaskNotFound(task_id.to_string()));
-    };
     Ok(LockedTaskForClose {
         title: row.get(0),
         description: row.get(1),
         acceptance_criteria: row.get(2),
-        status: row.get(3),
-        claimed_by: row.get(4),
+        agg,
     })
 }
 
@@ -1431,31 +1510,6 @@ async fn insert_close_verdict_tx(
     scan_close_verdict(&row)
 }
 
-async fn close_task_row_tx(
-    tx: &Transaction<'_>,
-    task_id: &str,
-    verdict_id: &str,
-    reason: &str,
-    closed_at: SystemTime,
-) -> Result<(), StoreError> {
-    tx.execute(
-        "UPDATE qm.tasks \
-         SET status = 'closed', \
-             closed_at = $2, \
-             close_verdict_id = $3, \
-             close_reason = $4, \
-             updated_at = $2 \
-         WHERE id = $1",
-        &[&task_id, &closed_at, &verdict_id, &reason],
-    )
-    .await
-    .map_err(|source| StoreError::Query {
-        context: "close qm.tasks row",
-        source,
-    })?;
-    Ok(())
-}
-
 async fn touch_task_updated_tx(
     tx: &Transaction<'_>,
     task_id: &str,
@@ -1539,6 +1593,8 @@ fn serialize_eval_record(record: &EvaluationRecord) -> Result<Value, StoreError>
 }
 
 fn scan_close_verdict(row: &Row) -> Result<CloseVerdict, StoreError> {
+    let kind_raw: String = row.get(2);
+    let kind = VerdictKind::parse(&kind_raw)?;
     let raw_evidence: String = row.get(5);
     let evidence: Value = serde_json::from_str(&raw_evidence).map_err(|err| {
         DomainError::InvalidInput(format!("corrupt close verdict evidence json: {err}"))
@@ -1547,7 +1603,7 @@ fn scan_close_verdict(row: &Row) -> Result<CloseVerdict, StoreError> {
     Ok(CloseVerdict {
         id: row.get(0),
         task_id: row.get(1),
-        kind: row.get(2),
+        kind,
         actor: row.get(3),
         reason: row.get(4),
         evidence,

@@ -1271,7 +1271,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             refresh_task_panes_best_effort(&writer, herdr_socket.as_deref(), &updated.id).await;
             let out = TaskStatusOutput {
                 id: updated.id,
-                status: updated.status,
+                status: updated.status.to_string(),
                 claimed_by: updated.claim.claimed_by,
                 claim_fencing: updated.claim.fencing,
                 updated_at: updated.updated_at,
@@ -1304,7 +1304,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 .await?;
             let out = TaskClaimOutput {
                 id: updated.id,
-                status: updated.status,
+                status: updated.status.to_string(),
                 claimed_by: updated.claim.claimed_by,
                 fencing: updated.claim.fencing,
                 expires_at: updated.claim.expires_at,
@@ -1330,7 +1330,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 .await?;
             let out = TaskClaimOutput {
                 id: updated.id,
-                status: updated.status,
+                status: updated.status.to_string(),
                 claimed_by: updated.claim.claimed_by,
                 fencing: updated.claim.fencing,
                 expires_at: updated.claim.expires_at,

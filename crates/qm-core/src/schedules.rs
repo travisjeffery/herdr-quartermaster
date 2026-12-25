@@ -2,7 +2,7 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
-use crate::cleanup::{is_idle_or_done_worker_status, is_live_worker_status, CLEANUP_NOTE_PREFIX};
+use crate::cleanup::CLEANUP_NOTE_PREFIX;
 use crate::close::VERIFY_NOTE_PREFIX;
 use crate::models::TaskNote;
 use crate::prime::{DISPATCH_FAILED_NOTE_PREFIX, DISPATCH_NOTE_PREFIX};
@@ -10,6 +10,7 @@ use crate::review::{
     REVIEW_ESCALATED_NOTE_PREFIX, REVIEW_QUESTION_NOTE_PREFIX, REVIEW_REQUEST_NOTE_PREFIX,
     REVIEW_VERDICT_NOTE_PREFIX,
 };
+use crate::state::{HerdrAgentState, TaskStatus};
 use crate::time::parse_rfc3339_utc;
 
 /// Prefix written by scheduled workers when their run is complete and ready
@@ -29,15 +30,18 @@ pub const EVENT_SCHEDULE_STUCK: &str = "schedule.stuck";
 /// recovers (e.g. an independent review is successfully dispatched).
 pub const EVENT_SCHEDULE_STUCK_CLEARED: &str = "schedule.stuck_cleared";
 
-/// Normalized Herdr pane state for scheduled-task reconciliation, built on top
-/// of the shared [`is_live_worker_status`] and [`is_idle_or_done_worker_status`]
-/// predicates from [`crate::cleanup`].
+/// Normalized Herdr pane state for scheduled-task reconciliation, derived
+/// directly from [`HerdrAgentState`].
+///
+/// Unclassified (`unknown`/empty) panes map to [`Self::Unknown`] rather than
+/// [`Self::Working`] so stuck alerts are never cleared on unknown pane states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScheduledPaneState {
     Exited,
     IdleOrDone,
     Blocked,
     Working,
+    Unknown,
 }
 
 impl ScheduledPaneState {
@@ -47,26 +51,21 @@ impl ScheduledPaneState {
             Self::IdleOrDone => "idle",
             Self::Blocked => "blocked",
             Self::Working => "working",
+            Self::Unknown => "unknown",
         }
     }
 }
 
 /// Classifies an optional Herdr agent status string into a
-/// [`ScheduledPaneState`], reusing the shared cleanup/review predicates.
+/// [`ScheduledPaneState`] via the unified [`HerdrAgentState`] parser.
 pub fn classify_worker_pane_status(status: Option<&str>) -> ScheduledPaneState {
-    let Some(raw) = status else {
-        return ScheduledPaneState::Exited;
-    };
-    if !is_live_worker_status(raw) {
-        return ScheduledPaneState::Exited;
+    match HerdrAgentState::from_status(status) {
+        HerdrAgentState::Exited => ScheduledPaneState::Exited,
+        HerdrAgentState::Idle | HerdrAgentState::Done => ScheduledPaneState::IdleOrDone,
+        HerdrAgentState::Blocked => ScheduledPaneState::Blocked,
+        HerdrAgentState::Starting | HerdrAgentState::Working => ScheduledPaneState::Working,
+        HerdrAgentState::Unknown => ScheduledPaneState::Unknown,
     }
-    if is_idle_or_done_worker_status(raw) {
-        return ScheduledPaneState::IdleOrDone;
-    }
-    if raw.trim().eq_ignore_ascii_case("blocked") {
-        return ScheduledPaneState::Blocked;
-    }
-    ScheduledPaneState::Working
 }
 
 /// Non-closed scheduled task currently stuck or awaiting operator attention,
@@ -76,7 +75,7 @@ pub struct StuckScheduledTask {
     pub task_id: String,
     pub schedule_name: String,
     pub title: String,
-    pub status: String,
+    pub status: TaskStatus,
     pub reason_code: String,
     pub summary: String,
     pub detected_at: String,
@@ -236,7 +235,11 @@ mod tests {
         );
         assert_eq!(
             classify_worker_pane_status(Some("unknown")),
-            ScheduledPaneState::Working
+            ScheduledPaneState::Unknown
+        );
+        assert_eq!(
+            classify_worker_pane_status(Some("")),
+            ScheduledPaneState::Unknown
         );
     }
 

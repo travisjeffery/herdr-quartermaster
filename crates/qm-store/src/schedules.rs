@@ -7,10 +7,10 @@ use std::time::SystemTime;
 use qm_core::{
     advisory_lock_id, clean_labels, format_stuck_active_note, format_system_time_rfc3339,
     generate_task_id, is_valid_schedule_name, is_valid_task_kind, truncate_to_micros,
-    ConfiguredSchedule, CreateTaskInput, DomainError, ScheduleEntry, ScheduleRun,
-    StuckScheduledTask, TaskDetail, DEFAULT_TASK_ISSUE_TYPE, DEFAULT_TASK_PRIORITY,
-    ESCALATION_AWAITING_ATTESTATION, EVENT_SCHEDULE_STUCK, EVENT_SCHEDULE_STUCK_CLEARED,
-    REVIEW_STATE_ESCALATED, TASK_ID_ATTEMPTS, TASK_KIND_DEFAULT,
+    ConfiguredSchedule, CreateTaskInput, DomainError, EscalationReason, ReviewLoopStatus,
+    ScheduleEntry, ScheduleRun, StuckScheduledTask, TaskDetail, TaskStatus,
+    DEFAULT_TASK_ISSUE_TYPE, DEFAULT_TASK_PRIORITY, EVENT_SCHEDULE_STUCK,
+    EVENT_SCHEDULE_STUCK_CLEARED, TASK_ID_ATTEMPTS, TASK_KIND_DEFAULT,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -946,7 +946,7 @@ pub(crate) async fn load_stuck_scheduled_tasks_tx(
             "SELECT t.id, t.title, t.status, t.updated_at, lbl.label, \
                     sa.active, sa.schedule_name, sa.reason_code, sa.summary, \
                     sa.event_id, sa.detected_at, \
-                    rl.state, rl.escalated_why, \
+                    rl.state, rl.escalation_reason, \
                     EXISTS ( \
                         SELECT 1 FROM qm.task_dispatches df \
                         WHERE df.task_id = t.id \
@@ -977,7 +977,8 @@ pub(crate) async fn load_stuck_scheduled_tasks_tx(
     for row in rows {
         let task_id: String = row.get(0);
         let title: String = row.get(1);
-        let status: String = row.get(2);
+        let status_raw: String = row.get(2);
+        let status = TaskStatus::parse(&status_raw)?;
         let updated_at: SystemTime = row.get(3);
         let label: String = row.get(4);
         let Some(default_schedule_name) = label.strip_prefix(SCHEDULE_LABEL_PREFIX) else {
@@ -993,7 +994,7 @@ pub(crate) async fn load_stuck_scheduled_tasks_tx(
         let alert_event_id: Option<String> = row.get(9);
         let alert_detected_at: Option<SystemTime> = row.get(10);
         let rl_state: Option<String> = row.get(11);
-        let rl_escalated_why: Option<String> = row.get(12);
+        let rl_escalation_reason: Option<String> = row.get(12);
         let has_dispatch_failure: bool = row.get(13);
 
         if alert_active == Some(true) {
@@ -1024,7 +1025,14 @@ pub(crate) async fn load_stuck_scheduled_tasks_tx(
 
         // Surface live open/blocked/escalated scheduled tasks even before the
         // next reconciler tick records a schedule.stuck event.
-        let fallback = if status == "open" {
+        let rl_parsed_state = rl_state
+            .as_deref()
+            .and_then(|s| ReviewLoopStatus::parse(s).ok());
+        let rl_parsed_reason = rl_escalation_reason
+            .as_deref()
+            .and_then(|s| EscalationReason::parse_opt(s).ok())
+            .flatten();
+        let fallback = if status == TaskStatus::Open {
             if has_dispatch_failure {
                 Some((
                     "dispatch_failed_open",
@@ -1033,10 +1041,10 @@ pub(crate) async fn load_stuck_scheduled_tasks_tx(
             } else {
                 Some(("task_open", "scheduled task is open and unclaimed"))
             }
-        } else if status == "blocked" {
+        } else if status == TaskStatus::Blocked {
             Some(("task_blocked", "scheduled task is blocked"))
-        } else if rl_state.as_deref() == Some(REVIEW_STATE_ESCALATED) {
-            if rl_escalated_why.as_deref() == Some(ESCALATION_AWAITING_ATTESTATION) {
+        } else if rl_parsed_state == Some(ReviewLoopStatus::Escalated) {
+            if rl_parsed_reason == Some(EscalationReason::AwaitingAttestation) {
                 Some((
                     "awaiting_attestation",
                     "review routed to operator for attestation",

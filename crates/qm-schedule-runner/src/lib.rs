@@ -7,22 +7,24 @@
 //! `qm.events`, optionally dispatches a Herdr pane via Phase 4 machinery, and
 //! exits immediately. There is no resident daemon, ticker, or polling loop.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use qm_herdr::{
-    ensure_agy_trusted_workspace_for_agent, prepare_task_worktree, prepare_task_worktree_async,
-    start_and_deliver_prompt, BoxFuture, HerdrBackend, HerdrError, OpenPaneRequest,
-    ReadinessPolicy, StartAgentRequest, WorktreePrep, DEFAULT_AGENT_START_TIMEOUT_MS,
+use qm_herdr::{HerdrBackend, HerdrError, ReadinessPolicy};
+use qm_orchestrator::{
+    DispatchLaunchRequest, DispatchService, DispatchSpec, OrchestratorError, WorkdirSpec,
+};
+pub use qm_orchestrator::{
+    GitWorktreePreparer as GitScheduleWorktrees, WorktreePreparer as ScheduleWorktreePreparer,
 };
 use qm_store::{
-    agent_name_for_task, build_pane_metadata, clean_labels, expand_home, is_valid_schedule_name,
-    resolve_repo_path, resolve_role_instructions, short_title, split_schedule_acceptance,
-    validate_claim_ttl, ActiveScheduleTask, ClaimTaskInput, ConfigError, CreateTaskInput,
-    DispatchMode, DispatchRetrySummary, DomainError, PaneMetadataInput, PrimeData, QmConfig,
-    RecordDispatchInput, RecordScheduleRunInput, ScheduleConfig, ScheduleRun, ScheduleTaskCreation,
-    Store, StoreError, UnclaimTaskInput, WriteStore, DEFAULT_PRIME_NOTES_LIMIT,
+    agent_name_for_task, clean_labels, expand_home, is_valid_schedule_name, resolve_repo_path,
+    resolve_role_instructions, short_title, split_schedule_acceptance, validate_claim_ttl,
+    ActiveScheduleTask, ClaimTaskInput, ConfigError, CreateTaskInput, DispatchRetrySummary,
+    DomainError, PrimeData, QmConfig, RecordScheduleRunInput, ScheduleConfig, ScheduleRun,
+    ScheduleTaskCreation, Store, StoreError, WriteStore, DEFAULT_PRIME_NOTES_LIMIT,
     DEFAULT_TASK_PRIORITY, QM_WORKER_TASK_ENV, READY_FOR_VERIFICATION_PREFIX,
     SCHEDULE_LABEL_PREFIX, SCHEDULE_OUTCOME_CREATED, SCHEDULE_OUTCOME_DISABLED,
     SCHEDULE_OUTCOME_DISPATCHED, SCHEDULE_OUTCOME_ERROR, SCHEDULE_OUTCOME_SKIPPED_ACTIVE,
@@ -79,91 +81,12 @@ impl From<HerdrError> for RunnerError {
     }
 }
 
-/// Thin seam for preparing a git worktree for worktree-backed schedules.
-pub trait ScheduleWorktreePreparer: Send + Sync {
-    fn prepare(
-        &self,
-        repo_path: &Path,
-        worktree_root: &Path,
-        branch_prefix: &str,
-        base_branch: &str,
-        task_id: &str,
-        task_title: &str,
-    ) -> Result<WorktreePrep, HerdrError>;
-
-    /// Async-safe entry point (default delegates to [`Self::prepare`];
-    /// [`GitScheduleWorktrees`] overrides this with `spawn_blocking`).
-    fn prepare_async<'a>(
-        &'a self,
-        repo_path: &'a Path,
-        worktree_root: &'a Path,
-        branch_prefix: &'a str,
-        base_branch: &'a str,
-        task_id: &'a str,
-        task_title: &'a str,
-    ) -> BoxFuture<'a, Result<WorktreePrep, HerdrError>> {
-        let res = self.prepare(
-            repo_path,
-            worktree_root,
-            branch_prefix,
-            base_branch,
-            task_id,
-            task_title,
-        );
-        Box::pin(async move { res })
-    }
-}
-
-/// Default git-backed worktree preparer delegating to `qm-herdr`.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct GitScheduleWorktrees;
-
-impl ScheduleWorktreePreparer for GitScheduleWorktrees {
-    fn prepare(
-        &self,
-        repo_path: &Path,
-        worktree_root: &Path,
-        branch_prefix: &str,
-        base_branch: &str,
-        task_id: &str,
-        task_title: &str,
-    ) -> Result<WorktreePrep, HerdrError> {
-        prepare_task_worktree(
-            repo_path,
-            worktree_root,
-            branch_prefix,
-            base_branch,
-            task_id,
-            task_title,
-        )
-    }
-
-    fn prepare_async<'a>(
-        &'a self,
-        repo_path: &'a Path,
-        worktree_root: &'a Path,
-        branch_prefix: &'a str,
-        base_branch: &'a str,
-        task_id: &'a str,
-        task_title: &'a str,
-    ) -> BoxFuture<'a, Result<WorktreePrep, HerdrError>> {
-        let repo_path = repo_path.to_path_buf();
-        let worktree_root = worktree_root.to_path_buf();
-        let branch_prefix = branch_prefix.to_string();
-        let base_branch = base_branch.to_string();
-        let task_id = task_id.to_string();
-        let task_title = task_title.to_string();
-        Box::pin(async move {
-            prepare_task_worktree_async(
-                repo_path,
-                worktree_root,
-                branch_prefix,
-                base_branch,
-                task_id,
-                task_title,
-            )
-            .await
-        })
+impl From<OrchestratorError> for RunnerError {
+    fn from(err: OrchestratorError) -> Self {
+        match err {
+            OrchestratorError::Store(e) => Self::Store(e),
+            OrchestratorError::Herdr(e) => Self::Herdr(e),
+        }
     }
 }
 
@@ -669,7 +592,9 @@ pub async fn execute_schedule_run_with_policy(
         });
     }
 
-    // Dispatch into a Herdr pane using Phase 4 claim/worktree/Herdr semantics.
+    // Dispatch into a Herdr pane via the unified DispatchService pipeline
+    // (preserving Phase 4 claim/worktree/Herdr semantics, loud post-pane
+    // failure recording, hook-delivery clearing, and pane metadata updates).
     let worker_actor = sched.agent_kind.clone();
     let agent_name = agent_name_for_task(&task.id);
     let claim_res = writer
@@ -694,6 +619,7 @@ pub async fn execute_schedule_run_with_policy(
         &worker_actor,
         &agent_name,
         claim_res.fencing,
+        claim_res.acquired_new_claim,
         req.focus,
         req.notes_limit,
         readiness,
@@ -752,15 +678,6 @@ pub async fn execute_schedule_run_with_policy(
         }
         Err(ScheduleLaunchError { err, retries }) => {
             let err = *err;
-            if claim_res.acquired_new_claim {
-                let _ = writer
-                    .unclaim_task(&UnclaimTaskInput {
-                        task_id: task.id.clone(),
-                        actor: worker_actor,
-                        expected_fencing: Some(claim_res.fencing),
-                    })
-                    .await;
-            }
             let mut state_json = json!({
                 "error": err.to_string(),
             });
@@ -823,13 +740,37 @@ async fn launch_scheduled_task(
     worker_actor: &str,
     agent_name: &str,
     fencing: i64,
+    acquired_new_claim: bool,
     focus: bool,
     notes_limit: i64,
     readiness: ReadinessPolicy,
 ) -> Result<DispatchedSchedulePane, ScheduleLaunchError> {
-    let (workdir, branch, readonly_repo_ref) = if sched.uses_worktree {
-        let (_label, repo_path) = resolve_repo_path(cfg, sched.repo.as_deref())?;
+    let (workdir_spec, readonly_repo_ref) = if sched.uses_worktree {
+        let (_label, repo_path) = match resolve_repo_path(cfg, sched.repo.as_deref()) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                if acquired_new_claim {
+                    let _ = writer
+                        .unclaim_task(&qm_store::UnclaimTaskInput {
+                            task_id: task_id.to_string(),
+                            actor: worker_actor.to_string(),
+                            expected_fencing: Some(fencing),
+                        })
+                        .await;
+                }
+                return Err(err.into());
+            }
+        };
         if !repo_path.is_dir() {
+            if acquired_new_claim {
+                let _ = writer
+                    .unclaim_task(&qm_store::UnclaimTaskInput {
+                        task_id: task_id.to_string(),
+                        actor: worker_actor.to_string(),
+                        expected_fencing: Some(fencing),
+                    })
+                    .await;
+            }
             return Err(HerdrError::InvalidInput(format!(
                 "configured repository path for schedule {} does not exist: {}",
                 sched.name,
@@ -837,133 +778,94 @@ async fn launch_scheduled_task(
             ))
             .into());
         }
-        let wt = worktrees
-            .prepare_async(
-                &repo_path,
-                worktree_root,
-                cfg.branch_prefix(),
-                cfg.base_branch(),
-                task_id,
-                task_title,
-            )
-            .await?;
-        (wt.path.to_string_lossy().to_string(), wt.branch, None)
+        (
+            WorkdirSpec::GitWorktree {
+                repo_path,
+                worktree_root: worktree_root.to_path_buf(),
+            },
+            None,
+        )
     } else {
         let dir = state_dir.join("roles").join(agent_name);
-        fs::create_dir_all(&dir).map_err(|source| StoreError::Io {
-            path: dir.clone(),
-            source,
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-        }
         let repo_ref = sched
             .repo
             .as_deref()
             .and_then(|key| resolve_repo_path(cfg, Some(key)).ok())
             .map(|(_, p)| p.display().to_string());
-        (dir.to_string_lossy().to_string(), String::new(), repo_ref)
+        (WorkdirSpec::IsolatedRoleDir { dir }, repo_ref)
     };
 
-    // Seed `agy` folder trust for the exact working directory before opening
-    // the pane or starting the agent. Non-`agy` kinds are a no-op.
-    ensure_agy_trusted_workspace_for_agent(&sched.agent_kind, Path::new(&workdir), None)?;
-
-    // Render prime snapshot AS the worker (with QUARTERMASTER_TASK=<id> armed).
-    let prime_data = writer
-        .task_prime_data(task_id, notes_limit, Some(task_id))
-        .await?;
     let role_instructions = match sched.role.as_deref() {
-        Some(role) => resolve_role_instructions(cfg, role).map_err(StoreError::from)?,
+        Some(role) => match resolve_role_instructions(cfg, role).map_err(StoreError::from) {
+            Ok(instr) => instr,
+            Err(err) => {
+                if acquired_new_claim {
+                    let _ = writer
+                        .unclaim_task(&qm_store::UnclaimTaskInput {
+                            task_id: task_id.to_string(),
+                            actor: worker_actor.to_string(),
+                            expected_fencing: Some(fencing),
+                        })
+                        .await;
+                }
+                return Err(err.into());
+            }
+        },
         None => None,
     };
-    let brief_text = render_schedule_brief(
-        sched,
-        &prime_data,
-        &workdir,
-        &branch,
-        readonly_repo_ref.as_deref(),
-        role_instructions.as_deref(),
-        fencing,
-    );
 
-    let mut pane_env = cfg.agent_env(&sched.agent_kind);
-    pane_env.insert("QUARTERMASTER_ACTOR".to_string(), worker_actor.to_string());
-    if let Some(ref role) = sched.role {
-        pane_env.insert("QUARTERMASTER_ROLE".to_string(), role.clone());
-    }
-    // Unconditionally arm the Phase 3 worker attestation fence.
-    pane_env.insert(QM_WORKER_TASK_ENV.to_string(), task_id.to_string());
-
-    let opened = herdr
-        .open_or_reuse_pane(&OpenPaneRequest {
-            worktree_path: workdir.clone(),
-            agent_name: agent_name.to_string(),
-            tab_label: short_title(task_title, 34),
-            env: pane_env,
-            focus,
-        })
-        .await?;
-
-    let args = cfg.agent_args(&sched.agent_kind, sched.model.as_deref());
-    let start_req = StartAgentRequest {
-        agent_name: agent_name.to_string(),
-        kind: sched.agent_kind.clone(),
-        pane_id: opened.pane_id.clone(),
-        args,
-        timeout_ms: DEFAULT_AGENT_START_TIMEOUT_MS,
-    };
-    let launch_outcome = start_and_deliver_prompt(herdr, &start_req, &brief_text, readiness)
-        .await
-        .map_err(|launch_err| ScheduleLaunchError {
-            err: Box::new(launch_err.error.into()),
-            retries: launch_err.retries,
-        })?;
-
-    let _record = writer
-        .record_dispatch(&RecordDispatchInput {
-            task_id: task_id.to_string(),
-            actor: worker_actor.to_string(),
-            agent_name: agent_name.to_string(),
-            agent_kind: sched.agent_kind.clone(),
-            model: sched.model.clone(),
-            mode: DispatchMode::Work,
-            workspace_id: opened.workspace_id.clone(),
-            pane_id: opened.pane_id.clone(),
-            tab_id: opened.tab_id.clone(),
-            worktree_path: workdir.clone(),
-            branch: branch.clone(),
-            claim_fencing: fencing,
-            retries: launch_outcome.retries.clone(),
-            now: None,
-        })
-        .await?;
-
-    let pane_meta = build_pane_metadata(&PaneMetadataInput {
-        task_id: &prime_data.id,
-        title: &prime_data.title,
-        status: &prime_data.status,
-        repo: prime_data.repo.as_deref(),
-        mode: Some(DispatchMode::Work),
-        is_held: prime_data.hold_active,
-        review_round: None,
-        display_agent: Some(agent_name),
-    });
-    let _ = herdr
-        .report_pane_metadata(&opened.pane_id, &pane_meta)
-        .await;
-
-    Ok(DispatchedSchedulePane {
+    let dispatch_service = DispatchService::new(writer, cfg, herdr, worktrees);
+    let launch_req = DispatchLaunchRequest {
+        spec: DispatchSpec::ScheduledWork {
+            schedule_name: sched.name.clone(),
+            role: sched.role.clone(),
+        },
+        task_id: task_id.to_string(),
+        task_title: task_title.to_string(),
+        actor: worker_actor.to_string(),
         agent_name: agent_name.to_string(),
         agent_kind: sched.agent_kind.clone(),
         model: sched.model.clone(),
-        workspace_id: opened.workspace_id,
-        pane_id: opened.pane_id,
-        workdir,
-        branch,
-        retries: launch_outcome.retries,
+        claim_fencing: fencing,
+        focus,
+        notes_limit,
+        tab_label: short_title(task_title, 34),
+        workdir: workdir_spec,
+        extra_env: BTreeMap::new(),
+        readiness,
+        state_dir: Some(state_dir.to_path_buf()),
+        agy_settings_path: None,
+        unclaim_on_failure: acquired_new_claim,
+    };
+
+    let launched = dispatch_service
+        .launch(&launch_req, |prime_data, prepared| {
+            Ok(render_schedule_brief(
+                sched,
+                prime_data,
+                &prepared.path_str,
+                &prepared.branch,
+                readonly_repo_ref.as_deref(),
+                role_instructions.as_deref(),
+                fencing,
+            ))
+        })
+        .await
+        .map_err(|err| ScheduleLaunchError {
+            err: Box::new(RunnerError::from(*err.error)),
+            retries: err.retries,
+        })?;
+
+    let record = launched.record;
+    Ok(DispatchedSchedulePane {
+        agent_name: record.agent_name,
+        agent_kind: record.agent_kind,
+        model: record.model,
+        workspace_id: record.workspace_id,
+        pane_id: record.pane_id,
+        workdir: record.worktree_path,
+        branch: record.branch,
+        retries: record.retries,
     })
 }
 
@@ -1071,10 +973,10 @@ mod tests {
         let prime = PrimeData {
             id: "t-abc123".to_string(),
             title: "Daily sweep".to_string(),
-            status: "in_progress".to_string(),
+            status: qm_store::TaskStatus::InProgress,
             priority: 3,
             issue_type: "task".to_string(),
-            task_kind: "task".to_string(),
+            task_kind: qm_store::TaskKind::Task,
             repo: None,
             description: "Sweep stale items.".to_string(),
             design: String::new(),

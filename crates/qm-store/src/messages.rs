@@ -7,15 +7,15 @@ use qm_core::{
     project_effective_state, require_message_id, require_task_id, truncate_to_micros,
     validate_message_text, validate_within_bounds, ActiveFileClaim, AnswerMessageInput,
     AskQuestionInput, BroadcastInput, DomainError, FileClaimInput, FileClaimResult, HandoffInput,
-    InterfaceProposalInput, LeaseAcquireInput, LeaseReleaseInput, Message, PickupHandoffInput,
-    PrimeSiblingInbox, ReleaseFileClaimInput, SendTellInput, SettleMessagesReport,
-    SiblingActivityItem, SteerDrainResult, SteerItem, BROADCAST_DEFAULT_TTL_SECS,
-    BROADCAST_MAX_TTL_SECS, BROADCAST_MIN_TTL_SECS, DEFAULT_PRIME_SIBLING_LIMIT,
-    EVENT_MESSAGE_ACKNOWLEDGED, EVENT_MESSAGE_ANSWERED, EVENT_MESSAGE_DEFAULTED,
-    EVENT_MESSAGE_EXPIRED, EVENT_MESSAGE_HOOK_DELIVERED, EVENT_MESSAGE_PICKED_UP,
-    EVENT_MESSAGE_SENT, EVENT_MESSAGE_WITHDRAWN, FILE_CLAIM_DEFAULT_TTL_SECS,
-    HANDOFF_DEFAULT_WITHIN_SECS, HANDOFF_MAX_WITHIN_SECS, LEASE_STATE_HELD,
-    MESSAGE_MAX_ANSWER_CHARS, MESSAGE_MAX_BODY_CHARS, MESSAGE_MAX_DEFAULT_CHARS,
+    InterfaceProposalInput, LeaseAcquireInput, LeaseReleaseInput, Message, MessageKind,
+    MessageState, PickupHandoffInput, PrimeSiblingInbox, ReleaseFileClaimInput, SendTellInput,
+    SettleMessagesReport, SiblingActivityItem, SteerDrainResult, SteerItem,
+    BROADCAST_DEFAULT_TTL_SECS, BROADCAST_MAX_TTL_SECS, BROADCAST_MIN_TTL_SECS,
+    DEFAULT_PRIME_SIBLING_LIMIT, EVENT_MESSAGE_ACKNOWLEDGED, EVENT_MESSAGE_ANSWERED,
+    EVENT_MESSAGE_DEFAULTED, EVENT_MESSAGE_EXPIRED, EVENT_MESSAGE_HOOK_DELIVERED,
+    EVENT_MESSAGE_PICKED_UP, EVENT_MESSAGE_SENT, EVENT_MESSAGE_WITHDRAWN,
+    FILE_CLAIM_DEFAULT_TTL_SECS, HANDOFF_DEFAULT_WITHIN_SECS, HANDOFF_MAX_WITHIN_SECS,
+    LEASE_STATE_HELD, MESSAGE_MAX_ANSWER_CHARS, MESSAGE_MAX_BODY_CHARS, MESSAGE_MAX_DEFAULT_CHARS,
     MSG_KIND_BROADCAST, MSG_KIND_FILE_CLAIM, MSG_KIND_HANDOFF, MSG_KIND_INTERFACE_PROPOSAL,
     MSG_KIND_QUESTION, MSG_KIND_REVIEW_QUESTION, MSG_KIND_TELL, MSG_META_ANSWER_URGENT,
     MSG_META_URGENT, MSG_STATE_ACKNOWLEDGED, MSG_STATE_ANSWERED, MSG_STATE_DEFAULTED,
@@ -28,7 +28,7 @@ use tokio_postgres::{IsolationLevel, Row, Transaction};
 use crate::error::StoreError;
 use crate::projections::{DELIVERY_CHANNEL_HOOK_ANSWER, DELIVERY_CHANNEL_HOOK_INBOUND};
 use crate::store::Store;
-use crate::write::{append_event_tx, WriteStore};
+use crate::write::{acquire_lease_tx, append_event_tx, release_lease_tx, WriteStore};
 
 const SELECT_MESSAGE_COLS: &str = "\
     m.id, m.kind, m.state, m.from_task_id, m.from_actor, m.to_task_id, m.reply_to_id, \
@@ -878,7 +878,8 @@ impl WriteStore {
 
     /// Claims a file path for `task_id`, riding `qm.leases` on
     /// `file:<sha256_prefix>` for monotonic fencing and TTL expiry, and records
-    /// a `file_claim` message referencing the granted lease.
+    /// a `file_claim` message referencing the granted lease — atomically inside
+    /// a single Postgres transaction so lease and message can never split-brain.
     pub async fn claim_file(&self, input: &FileClaimInput) -> Result<FileClaimResult, StoreError> {
         let task_id = require_task_id(&input.task_id, "task id")?;
         let clean_path = normalize_file_claim_path(&input.path)?;
@@ -886,13 +887,23 @@ impl WriteStore {
         let actor = input.actor.trim().to_string();
         let ttl = input.ttl_seconds.unwrap_or(FILE_CLAIM_DEFAULT_TTL_SECS);
         let now = truncate_to_micros(input.now.unwrap_or_else(SystemTime::now));
-
-        // Verify the task exists before acquiring the store lease.
-        let _ = self.task_detail(&task_id, 0).await?;
-
         let (resource, purpose) = file_claim_lease_fields(&clean_path, &why);
-        let lease_res = self
-            .acquire_lease(&LeaseAcquireInput {
+
+        let mut client = self.get_conn().await?;
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "begin claim_file transaction",
+                source,
+            })?;
+
+        // Verify the task exists and acquire the lease + insert the file_claim
+        // message atomically inside ONE transaction.
+        let _ = verify_task_exists_tx(&tx, &task_id).await?;
+        let lease_res = acquire_lease_tx(
+            &tx,
+            &LeaseAcquireInput {
                 resource: resource.clone(),
                 task_id: task_id.clone(),
                 ttl_seconds: Some(ttl),
@@ -900,17 +911,9 @@ impl WriteStore {
                 key: None,
                 actor: actor.clone(),
                 now: Some(now),
-            })
-            .await?;
-
-        let mut client = self.get_conn().await?;
-        let tx = client
-            .transaction()
-            .await
-            .map_err(|source| StoreError::Query {
-                context: "begin claim_file message transaction",
-                source,
-            })?;
+            },
+        )
+        .await?;
 
         let msg_id = mint_protocol_id("msg")?;
         let body = format!("File claim on {clean_path}: {why}");
@@ -960,7 +963,7 @@ impl WriteStore {
         .await?;
 
         tx.commit().await.map_err(|source| StoreError::Query {
-            context: "commit claim_file message transaction",
+            context: "commit claim_file transaction",
             source,
         })?;
 
@@ -972,7 +975,8 @@ impl WriteStore {
     }
 
     /// Releases a file claim by file path or `msg-<12 hex>` ID, releasing the
-    /// underlying `qm.leases` row and marking the claim message `withdrawn`.
+    /// underlying `qm.leases` row and marking the claim message `withdrawn`
+    /// atomically inside a single Postgres transaction.
     pub async fn release_file_claim(
         &self,
         input: &ReleaseFileClaimInput,
@@ -988,9 +992,18 @@ impl WriteStore {
             .into());
         }
 
+        let mut client = self.get_conn().await?;
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "begin release_file_claim transaction",
+                source,
+            })?;
+
         let (msg_id, lease_id, path) = if is_valid_message_id(target) {
-            let msg = self.get_message(target).await?;
-            if msg.kind != MSG_KIND_FILE_CLAIM {
+            let msg = fetch_message_tx(&tx, target, now).await?;
+            if msg.kind != MessageKind::FileClaim {
                 return Err(StoreError::InvalidTransition(format!(
                     "message {} is {}, not a file_claim",
                     msg.id, msg.kind
@@ -1006,14 +1019,28 @@ impl WriteStore {
         } else {
             let clean_path = normalize_file_claim_path(target)?;
             let (resource, _) = file_claim_lease_fields(&clean_path, "");
-            let lease = self.show_lease(&resource).await?;
-            let client = self.get_conn().await?;
-            let row = client
+            let lease_row = tx
+                .query_opt(
+                    "SELECT lease_id FROM qm.leases WHERE resource = $1",
+                    &[&resource],
+                )
+                .await
+                .map_err(|source| StoreError::Query {
+                    context: "lookup lease for file claim release",
+                    source,
+                })?;
+            let Some(lease_row) = lease_row else {
+                return Err(StoreError::LeaseNotFound(format!(
+                    "{resource} has never been leased"
+                )));
+            };
+            let lease_id: String = lease_row.get(0);
+            let row = tx
                 .query_opt(
                     "SELECT id FROM qm.messages \
                      WHERE kind = $1 AND lease_id = $2 \
                      ORDER BY created_at DESC, id DESC LIMIT 1",
-                    &[&MSG_KIND_FILE_CLAIM, &lease.lease_id],
+                    &[&MSG_KIND_FILE_CLAIM, &lease_id],
                 )
                 .await
                 .map_err(|source| StoreError::Query {
@@ -1023,26 +1050,20 @@ impl WriteStore {
             let msg_id = row
                 .map(|r| r.get::<_, String>(0))
                 .ok_or_else(|| StoreError::NotFound(format!("file claim for {clean_path}")))?;
-            (msg_id, lease.lease_id, clean_path)
+            (msg_id, lease_id, clean_path)
         };
 
-        let lease_res = self
-            .release_lease(&LeaseReleaseInput {
+        let lease_res = release_lease_tx(
+            &tx,
+            &LeaseReleaseInput {
                 lease_id: lease_id.clone(),
                 task_id: task_id.clone(),
                 actor: actor.clone(),
                 now: Some(now),
-            })
-            .await?;
+            },
+        )
+        .await?;
 
-        let mut client = self.get_conn().await?;
-        let tx = client
-            .transaction()
-            .await
-            .map_err(|source| StoreError::Query {
-                context: "begin release_file_claim update transaction",
-                source,
-            })?;
         tx.execute(
             "UPDATE qm.messages \
              SET state = $2, settled_at = $3, updated_at = $3 \
@@ -1071,7 +1092,7 @@ impl WriteStore {
         .await?;
         let updated = fetch_message_tx(&tx, &msg_id, now).await?;
         tx.commit().await.map_err(|source| StoreError::Query {
-            context: "commit release_file_claim update transaction",
+            context: "commit release_file_claim transaction",
             source,
         })?;
 
@@ -1476,7 +1497,7 @@ impl WriteStore {
             candidates.push(DrainCandidate {
                 item: SteerItem {
                     message_id: msg.id.clone(),
-                    kind: msg.kind.clone(),
+                    kind: msg.kind,
                     is_answer: false,
                     urgent: msg.urgent,
                     from_label: message_sender_label(&msg),
@@ -1588,7 +1609,7 @@ impl WriteStore {
             candidates.push(DrainCandidate {
                 item: SteerItem {
                     message_id: msg.id.clone(),
-                    kind: msg.kind.clone(),
+                    kind: msg.kind,
                     is_answer: true,
                     urgent: answer_urgent,
                     from_label: answerer,
@@ -1903,6 +1924,63 @@ pub(crate) async fn settle_overdue_messages_tx(
             }
             _ => {}
         }
+    }
+
+    Ok(report)
+}
+
+/// Settles all open direct messages addressed to a newly closed task inside
+/// the closing transaction:
+/// - Defaults open `question` / `review_question` / `interface_proposal` rows
+///   (and expires any overdue broadcasts/handoffs) via `settle_overdue_messages_tx`.
+/// - Withdraws any remaining open `tell` messages addressed to `task_id` with
+///   `reason = "recipient_closed"`.
+pub(crate) async fn settle_messages_on_task_close_tx(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    actor: &str,
+    now: SystemTime,
+) -> Result<SettleMessagesReport, StoreError> {
+    let report = settle_overdue_messages_tx(tx, Some(&[task_id]), now).await?;
+
+    let tell_rows = tx
+        .query(
+            "UPDATE qm.messages \
+             SET state = $3, settled_at = $4, updated_at = $4 \
+             WHERE to_task_id = $1 AND kind = $2 AND state = $5 \
+             RETURNING id, from_task_id",
+            &[
+                &task_id,
+                &MSG_KIND_TELL,
+                &MSG_STATE_WITHDRAWN,
+                &now,
+                &MSG_STATE_OPEN,
+            ],
+        )
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "withdraw open tell messages on task close",
+            source,
+        })?;
+
+    for row in tell_rows {
+        let msg_id: String = row.get(0);
+        let from_task_id: Option<String> = row.get(1);
+        append_event_tx(
+            tx,
+            EVENT_MESSAGE_WITHDRAWN,
+            "message",
+            &msg_id,
+            actor,
+            &json!({
+                "kind": MSG_KIND_TELL,
+                "from_task_id": from_task_id,
+                "to_task_id": task_id,
+                "reason": "recipient_closed",
+            }),
+            now,
+        )
+        .await?;
     }
 
     Ok(report)
@@ -2548,8 +2626,10 @@ async fn fetch_messages(
 }
 
 pub(crate) fn scan_message(row: &Row, now: SystemTime) -> Result<Message, StoreError> {
-    let kind: String = row.get(1);
-    let stored_state: String = row.get(2);
+    let kind_raw: String = row.get(1);
+    let stored_state_raw: String = row.get(2);
+    let kind = MessageKind::parse(&kind_raw)?;
+    let stored_state = MessageState::parse(&stored_state_raw)?;
     let answered_at: Option<SystemTime> = row.get(11);
     let late_answered_at: Option<SystemTime> = row.get(14);
     let deadline_at: Option<SystemTime> = row.get(15);
@@ -2568,7 +2648,7 @@ pub(crate) fn scan_message(row: &Row, now: SystemTime) -> Result<Message, StoreE
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let (effective_state, lazily_settled) =
-        project_effective_state(&kind, &stored_state, deadline_at, to_task_closed, now);
+        project_effective_state(kind, stored_state, deadline_at, to_task_closed, now);
 
     Ok(Message {
         id: row.get(0),

@@ -6,6 +6,7 @@ use serde_json::Value;
 use crate::error::DomainError;
 use crate::ids::{clean_posix_path, file_claim_resource, is_valid_message_id};
 use crate::models::{LeaseResult, LEASE_PURPOSE_MAX_CHARS};
+use crate::state::{MessageKind, MessagePayload, MessageState, QuestionOutcome};
 
 /// Message kinds stored in `qm.messages` (migration 0002).
 pub const MSG_KIND_TELL: &str = "tell";
@@ -193,26 +194,33 @@ pub fn file_claim_lease_fields(clean_path: &str, why: &str) -> (String, String) 
 /// so read-only commands (`prime`, `catchup`, `msg show`, `msg list`) report
 /// passed deadlines as settled immediately.
 pub fn project_effective_state(
-    kind: &str,
-    stored_state: &str,
+    kind: MessageKind,
+    stored_state: MessageState,
     deadline_at: Option<SystemTime>,
     to_task_closed: bool,
     now: SystemTime,
-) -> (String, bool) {
-    if stored_state == MSG_STATE_OPEN {
+) -> (MessageState, bool) {
+    if stored_state == MessageState::Open {
         match kind {
-            MSG_KIND_QUESTION | MSG_KIND_REVIEW_QUESTION | MSG_KIND_INTERFACE_PROPOSAL => {
+            MessageKind::Question
+            | MessageKind::ReviewQuestion
+            | MessageKind::InterfaceProposal => {
                 if to_task_closed || deadline_at.is_some_and(|d| d <= now) {
-                    return (MSG_STATE_DEFAULTED.to_string(), true);
+                    return (MessageState::Defaulted, true);
                 }
             }
-            MSG_KIND_BROADCAST | MSG_KIND_HANDOFF if deadline_at.is_some_and(|d| d <= now) => {
-                return (MSG_STATE_EXPIRED.to_string(), true);
+            MessageKind::Broadcast | MessageKind::Handoff
+                if deadline_at.is_some_and(|d| d <= now) =>
+            {
+                return (MessageState::Expired, true);
             }
-            _ => {}
+            MessageKind::Tell
+            | MessageKind::FileClaim
+            | MessageKind::Broadcast
+            | MessageKind::Handoff => {}
         }
     }
-    (stored_state.to_string(), false)
+    (stored_state, false)
 }
 
 /// Formats the strictly single-line Herdr doorbell pointer sent via
@@ -272,12 +280,12 @@ pub fn format_broadcast_note(msg_id: &str, actor: &str, expires_at: &str, body: 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Message {
     pub id: String,
-    pub kind: String,
+    pub kind: MessageKind,
     /// Stored state in `qm.messages`.
-    pub state: String,
+    pub state: MessageState,
     /// Effective state after lazy deadline projection (`defaulted` / `expired`
     /// when a deadline has already passed on a read-only path).
-    pub effective_state: String,
+    pub effective_state: MessageState,
     #[serde(default, skip_serializing_if = "is_false")]
     pub lazily_settled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -324,6 +332,67 @@ pub struct Message {
     pub metadata: Value,
     pub created_at: String,
     pub updated_at: String,
+}
+
+impl Message {
+    /// Projects this message row into a tagged [`MessagePayload`] enum for
+    /// exhaustive matching by message kind.
+    pub fn payload(&self) -> MessagePayload {
+        let question_outcome = || match self.effective_state {
+            MessageState::Answered => QuestionOutcome::Answered {
+                answer_body: self.answer_body.clone(),
+                answered_by: self.answered_by.clone(),
+                answered_at: self.answered_at.clone(),
+            },
+            MessageState::Defaulted => QuestionOutcome::Defaulted {
+                late_answer_body: self.late_answer_body.clone(),
+                late_answered_by: self.late_answered_by.clone(),
+                late_answered_at: self.late_answered_at.clone(),
+            },
+            MessageState::Withdrawn => QuestionOutcome::Withdrawn,
+            _ => QuestionOutcome::Open,
+        };
+
+        match self.kind {
+            MessageKind::Tell => MessagePayload::Tell {
+                body: self.body.clone(),
+            },
+            MessageKind::Question => MessagePayload::Question {
+                body: self.body.clone(),
+                default_action: self.default_action.clone(),
+                deadline_at: self.deadline_at.clone(),
+                outcome: question_outcome(),
+            },
+            MessageKind::ReviewQuestion => MessagePayload::ReviewQuestion {
+                body: self.body.clone(),
+                round_key: self.round_key.clone(),
+                default_action: self.default_action.clone(),
+                deadline_at: self.deadline_at.clone(),
+                outcome: question_outcome(),
+            },
+            MessageKind::InterfaceProposal => MessagePayload::InterfaceProposal {
+                body: self.body.clone(),
+                default_action: self.default_action.clone(),
+                deadline_at: self.deadline_at.clone(),
+                outcome: question_outcome(),
+            },
+            MessageKind::Broadcast => MessagePayload::Broadcast {
+                body: self.body.clone(),
+                expires_at: self.deadline_at.clone(),
+            },
+            MessageKind::FileClaim => MessagePayload::FileClaim {
+                body: self.body.clone(),
+                lease_resource: self.lease_resource.clone(),
+                lease_id: self.lease_id.clone(),
+            },
+            MessageKind::Handoff => MessagePayload::Handoff {
+                body: self.body.clone(),
+                picked_up_by_task: self.picked_up_by_task.clone(),
+                picked_up_by_actor: self.picked_up_by_actor.clone(),
+                picked_up_at: self.picked_up_at.clone(),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -630,7 +699,7 @@ impl InboxDirtyLevel {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SteerItem {
     pub message_id: String,
-    pub kind: String,
+    pub kind: MessageKind,
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_answer: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -698,19 +767,19 @@ pub fn render_steer_context(items: &[SteerItem]) -> String {
 
     for item in items {
         let label = if item.is_answer {
-            match item.kind.as_str() {
-                MSG_KIND_REVIEW_QUESTION => "review answer",
-                MSG_KIND_INTERFACE_PROPOSAL => "interface response",
+            match item.kind {
+                MessageKind::ReviewQuestion => "review answer",
+                MessageKind::InterfaceProposal => "interface response",
                 _ => "answer",
             }
         } else {
-            match item.kind.as_str() {
-                MSG_KIND_QUESTION => "question",
-                MSG_KIND_REVIEW_QUESTION => "review question",
-                MSG_KIND_BROADCAST => "broadcast",
-                MSG_KIND_HANDOFF => "handoff",
-                MSG_KIND_INTERFACE_PROPOSAL => "interface proposal",
-                _ => "message",
+            match item.kind {
+                MessageKind::Question => "question",
+                MessageKind::ReviewQuestion => "review question",
+                MessageKind::Broadcast => "broadcast",
+                MessageKind::Handoff => "handoff",
+                MessageKind::InterfaceProposal => "interface proposal",
+                MessageKind::Tell | MessageKind::FileClaim => "message",
             }
         };
         let urgency_tag = if item.urgent { "[URGENT] " } else { "" };
@@ -739,8 +808,10 @@ pub fn render_steer_context(items: &[SteerItem]) -> String {
         }
         if !item.is_answer
             && matches!(
-                item.kind.as_str(),
-                MSG_KIND_QUESTION | MSG_KIND_REVIEW_QUESTION | MSG_KIND_INTERFACE_PROPOSAL
+                item.kind,
+                MessageKind::Question
+                    | MessageKind::ReviewQuestion
+                    | MessageKind::InterfaceProposal
             )
         {
             if let Some(ref deadline) = item.deadline_at {
@@ -753,7 +824,7 @@ pub fn render_steer_context(items: &[SteerItem]) -> String {
                 "  Reply with: quartermaster msg answer {} \"<your answer>\"\n",
                 item.message_id
             ));
-        } else if !item.is_answer && item.kind == MSG_KIND_TELL {
+        } else if !item.is_answer && item.kind == MessageKind::Tell {
             entry.push_str(&format!(
                 "  Acknowledge with: quartermaster msg ack {}\n",
                 item.message_id
@@ -910,35 +981,65 @@ mod tests {
         let t1 = t0 + Duration::from_secs(60);
 
         assert_eq!(
-            project_effective_state(MSG_KIND_QUESTION, MSG_STATE_OPEN, Some(t0), false, t1),
-            (MSG_STATE_DEFAULTED.to_string(), true)
+            project_effective_state(
+                MessageKind::Question,
+                MessageState::Open,
+                Some(t0),
+                false,
+                t1
+            ),
+            (MessageState::Defaulted, true)
         );
         assert_eq!(
-            project_effective_state(MSG_KIND_QUESTION, MSG_STATE_OPEN, Some(t1), false, t0),
-            (MSG_STATE_OPEN.to_string(), false)
+            project_effective_state(
+                MessageKind::Question,
+                MessageState::Open,
+                Some(t1),
+                false,
+                t0
+            ),
+            (MessageState::Open, false)
         );
         assert_eq!(
-            project_effective_state(MSG_KIND_REVIEW_QUESTION, MSG_STATE_OPEN, Some(t1), true, t0),
-            (MSG_STATE_DEFAULTED.to_string(), true)
+            project_effective_state(
+                MessageKind::ReviewQuestion,
+                MessageState::Open,
+                Some(t1),
+                true,
+                t0
+            ),
+            (MessageState::Defaulted, true)
         );
         assert_eq!(
-            project_effective_state(MSG_KIND_BROADCAST, MSG_STATE_OPEN, Some(t0), false, t1),
-            (MSG_STATE_EXPIRED.to_string(), true)
+            project_effective_state(
+                MessageKind::Broadcast,
+                MessageState::Open,
+                Some(t0),
+                false,
+                t1
+            ),
+            (MessageState::Expired, true)
         );
         assert_eq!(
-            project_effective_state(MSG_KIND_HANDOFF, MSG_STATE_OPEN, Some(t0), false, t1),
-            (MSG_STATE_EXPIRED.to_string(), true)
+            project_effective_state(
+                MessageKind::Handoff,
+                MessageState::Open,
+                Some(t0),
+                false,
+                t1
+            ),
+            (MessageState::Expired, true)
         );
         assert_eq!(
-            project_effective_state(MSG_KIND_TELL, MSG_STATE_OPEN, None, false, t1),
-            (MSG_STATE_OPEN.to_string(), false)
+            project_effective_state(MessageKind::Tell, MessageState::Open, None, false, t1),
+            (MessageState::Open, false)
         );
     }
 
     fn sample_steer_item(urgent: bool) -> SteerItem {
         SteerItem {
             message_id: "msg-0123456789ab".to_string(),
-            kind: MSG_KIND_TELL.to_string(),
+            kind: MessageKind::Tell,
             is_answer: false,
             urgent,
             from_label: "tj".to_string(),

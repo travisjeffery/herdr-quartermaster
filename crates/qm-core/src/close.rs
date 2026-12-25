@@ -8,6 +8,7 @@ use serde_json::json;
 use crate::envelope::VersionedEnvelope;
 use crate::error::DomainError;
 use crate::models::{CloseVerdict, TaskNote};
+use crate::state::TaskStatus;
 
 /// Derived criterion evaluated when a task has no explicit `acceptance_criteria`.
 pub const DERIVED_GOAL_CRITERION: &str = "the task's goal, as its description states it, is met";
@@ -266,7 +267,7 @@ pub struct PendingAttestation {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskVerificationState {
     pub task_id: String,
-    pub status: String,
+    pub status: TaskStatus,
     pub criteria: CriteriaSet,
     pub context_digest: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -304,7 +305,7 @@ pub struct CloseResult {
     pub task_id: String,
     pub closed: bool,
     pub outcome: CloseOutcome,
-    pub status: String,
+    pub status: TaskStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verdict: Option<CloseVerdict>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -1,7 +1,7 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use qm_core::DomainError;
+use qm_core::{format_system_time_rfc3339, DomainError, TransitionError};
 
 /// Structured detail carried by [`StoreError::LeaseHeld`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +157,39 @@ impl From<DomainError> for StoreError {
 impl From<ConfigError> for StoreError {
     fn from(err: ConfigError) -> Self {
         Self::Config(err)
+    }
+}
+
+impl From<TransitionError> for StoreError {
+    fn from(err: TransitionError) -> Self {
+        match err {
+            TransitionError::CloseNotSupported => Self::Domain(DomainError::CloseNotSupported),
+            TransitionError::InvalidInput(msg) => Self::Domain(DomainError::InvalidInput(msg)),
+            TransitionError::AlreadyClosed { task_id, action } => {
+                Self::InvalidTransition(format!("cannot {action} closed task {task_id}"))
+            }
+            TransitionError::InvalidTransition(msg) | TransitionError::InvariantViolation(msg) => {
+                Self::InvalidTransition(msg)
+            }
+            TransitionError::AlreadyClaimed {
+                task_id,
+                holder,
+                fencing,
+                expires_at,
+            } => Self::AlreadyClaimed(Box::new(AlreadyClaimedInfo {
+                task_id,
+                claimed_by: holder,
+                fencing,
+                expires_at: expires_at.map(format_system_time_rfc3339),
+            })),
+            TransitionError::FencingMismatch {
+                task_id,
+                expected,
+                actual,
+            } => Self::Conflict(format!(
+                "claim fencing mismatch on {task_id}: expected {expected}, found {actual}"
+            )),
+        }
     }
 }
 

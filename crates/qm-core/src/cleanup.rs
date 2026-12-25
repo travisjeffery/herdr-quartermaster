@@ -3,6 +3,7 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::prime::DispatchRecord;
+use crate::state::HerdrAgentState;
 
 /// Default grace window after a task is closed before an `idle` or `done`
 /// interactive agent pane is torn down by cleanup (1 hour).
@@ -22,19 +23,21 @@ pub const CLEANUP_NOTE_PREFIX: &str = "CLEANUP:";
 /// Reports whether a Herdr agent status represents a genuinely live worker
 /// (not stopped, failed, exited, or dead). Used by the review loop and by
 /// cleanup's foreign-agent shared-workspace guard.
+///
+/// Delegates to [`HerdrAgentState::from_status`] so all crates share one
+/// canonical Herdr status parser.
 pub fn is_live_worker_status(status: &str) -> bool {
-    !matches!(
-        status.trim().to_ascii_lowercase().as_str(),
-        "stopped" | "failed" | "exited" | "dead"
-    )
+    HerdrAgentState::from_status(Some(status)).is_live()
 }
 
 /// Reports whether a Herdr agent status is a settled interactive state (`idle`
 /// or `done`) eligible for closed-task teardown once the grace window elapses.
 /// Actively running (`working`), approval-waiting (`blocked`), and unclassified
 /// (`unknown`/empty) agents are never eligible for grace-window teardown.
+///
+/// Delegates to [`HerdrAgentState::from_status`].
 pub fn is_idle_or_done_worker_status(status: &str) -> bool {
-    matches!(status.trim().to_ascii_lowercase().as_str(), "idle" | "done")
+    HerdrAgentState::from_status(Some(status)).is_idle_or_done()
 }
 
 /// Cleanup teardown eligibility decision for one Herdr agent attached to a

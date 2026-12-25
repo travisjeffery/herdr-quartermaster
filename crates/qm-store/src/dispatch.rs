@@ -4,10 +4,11 @@ use qm_core::{
     advisory_lock_id, criteria_digest, enumerate_criteria, evaluation_context_digest,
     extract_evidence_pointers, format_dispatch_attach_note, format_dispatch_failed_note,
     format_dispatch_note, format_system_time_rfc3339, require_task_id, sort_prime_dependencies,
-    truncate_to_micros, validate_claim_ttl, ActiveDispatch, AttachDispatchResult, ClaimTaskInput,
-    DispatchFailureRecord, DispatchMode, DispatchRecord, DispatchRetrySummary, DomainError,
-    PrimeData, PrimeDependency, RecordDispatchAttachInput, RecordDispatchFailureInput,
-    RecordDispatchInput, TaskClaim, TaskDetail, TaskHold, TaskNote, TaskRelationSummary,
+    transition_task, truncate_to_micros, validate_claim_ttl, ActiveDispatch, AttachDispatchResult,
+    ClaimTaskInput, DepType, DispatchFailureRecord, DispatchMode, DispatchRecord,
+    DispatchRetrySummary, DomainError, DomainEvent, PrimeData, PrimeDependency,
+    RecordDispatchAttachInput, RecordDispatchFailureInput, RecordDispatchInput, TaskClaim,
+    TaskCommand, TaskDetail, TaskHold, TaskKind, TaskNote, TaskRelationSummary, TaskStatus,
     WorkerIdentity, DEFAULT_PRIME_CHILDREN_LIMIT, DEP_BLOCKS, EVENT_TASK_DISPATCHED,
     EVENT_TASK_DISPATCH_ATTACHED, EVENT_TASK_DISPATCH_FAILED,
 };
@@ -23,7 +24,10 @@ use crate::projections::{
 };
 use crate::review::load_review_loop_tx;
 use crate::store::{fetch_task_detail, Store};
-use crate::write::{append_event_tx, append_event_with_seq_tx, WriteStore};
+use crate::write::{
+    append_event_tx, append_event_with_seq_tx, load_task_aggregate_for_update_tx,
+    persist_task_aggregate_tx, WriteStore,
+};
 
 /// Non-mutating eligibility snapshot returned by [`WriteStore::preflight_dispatch`].
 #[derive(Debug, Clone)]
@@ -189,9 +193,9 @@ impl WriteStore {
         }
 
         let now = truncate_to_micros(input.now.unwrap_or_else(SystemTime::now));
-        let expires_at = input
+        let ttl = input
             .ttl_seconds
-            .map(|secs| truncate_to_micros(now + Duration::from_secs(secs as u64)));
+            .map(|secs| Duration::from_secs(secs as u64));
 
         let mut client = self.get_conn().await?;
         let tx = client
@@ -202,57 +206,53 @@ impl WriteStore {
                 source,
             })?;
 
-        let state = check_dispatch_eligibility_tx(&tx, &task_id, actor, now, true).await?;
-        let acquired_new_claim = !(state.is_actively_claimed && state.current_holder == actor);
-        let new_fencing = if acquired_new_claim {
-            state.current_fencing + 1
-        } else {
-            state.current_fencing
-        };
-        let new_status = if state.current_status == "open" {
-            "in_progress"
-        } else {
-            state.current_status.as_str()
-        };
-
-        tx.execute(
-            "UPDATE qm.tasks \
-             SET claimed_by = $2, claim_fencing = $3, claimed_at = $4, \
-                 claim_expires_at = $5, status = $6, updated_at = $4 \
-             WHERE id = $1",
-            &[
-                &task_id,
-                &actor,
-                &new_fencing,
-                &now,
-                &expires_at,
-                &new_status,
-            ],
-        )
-        .await
-        .map_err(|source| StoreError::Query {
-            context: "update task claim for dispatch",
-            source,
-        })?;
-
-        append_event_tx(
-            &tx,
-            "task.claimed",
-            "task",
-            &task_id,
-            actor,
-            &json!({
-                "claimed_by": actor,
-                "fencing": new_fencing,
-                "expires_at": expires_at.map(format_system_time_rfc3339),
-                "previous_holder": if state.current_holder.is_empty() { Value::Null } else { Value::String(state.current_holder) },
-                "previous_status": state.current_status,
-                "status": new_status,
-                "source": "dispatch",
-            }),
+        let _state = check_dispatch_eligibility_tx(&tx, &task_id, actor, now, true).await?;
+        let agg = load_task_aggregate_for_update_tx(&tx, &task_id).await?;
+        let tr = transition_task(
+            &agg,
+            TaskCommand::Claim {
+                actor: actor.to_string(),
+                ttl,
+                from_dispatch_attach: false,
+            },
             now,
-        )
-        .await?;
+        )?;
+        let acquired_new_claim = tr.acquired_new_claim;
+        let new_fencing = tr.next.claim.fencing();
+
+        persist_task_aggregate_tx(&tx, &tr.next, now, true).await?;
+
+        for ev in &tr.events {
+            if let DomainEvent::TaskClaimed {
+                claimed_by,
+                fencing,
+                expires_at,
+                previous_holder,
+                previous_status,
+                status,
+                ..
+            } = ev
+            {
+                append_event_tx(
+                    &tx,
+                    "task.claimed",
+                    "task",
+                    &task_id,
+                    actor,
+                    &json!({
+                        "claimed_by": claimed_by,
+                        "fencing": fencing,
+                        "expires_at": expires_at.map(format_system_time_rfc3339),
+                        "previous_holder": previous_holder,
+                        "previous_status": previous_status,
+                        "status": status,
+                        "source": "dispatch",
+                    }),
+                    now,
+                )
+                .await?;
+            }
+        }
 
         tx.commit().await.map_err(|source| StoreError::Query {
             context: "commit claim_for_dispatch transaction",
@@ -615,9 +615,9 @@ impl WriteStore {
 
         let now = truncate_to_micros(d.now.unwrap_or_else(SystemTime::now));
         let dispatched_at = format_system_time_rfc3339(now);
-        let requested_expires_at = input
+        let ttl = input
             .ttl_seconds
-            .map(|secs| truncate_to_micros(now + Duration::from_secs(secs as u64)));
+            .map(|secs| Duration::from_secs(secs as u64));
 
         let mut client = self.get_conn().await?;
         let tx = client
@@ -637,7 +637,7 @@ impl WriteStore {
                 source,
             })?;
 
-        let state = check_dispatch_eligibility_tx(&tx, &task_id, actor, now, true).await?;
+        let _state = check_dispatch_eligibility_tx(&tx, &task_id, actor, now, true).await?;
 
         if let Some(conflict) =
             find_conflicting_active_dispatch_tx(&tx, &task_id, pane_id, worktree_path).await?
@@ -657,147 +657,70 @@ impl WriteStore {
             return Err(StoreError::Conflict(reason));
         }
 
-        let acquired_new_claim = !(state.is_actively_claimed && state.current_holder == actor);
-        let claim_fencing = if acquired_new_claim {
-            state.current_fencing + 1
-        } else {
-            state.current_fencing
-        };
-        let new_status = if state.current_status == "open" || state.current_status == "needs_me" {
-            "in_progress"
-        } else {
-            state.current_status.as_str()
-        };
+        let agg = load_task_aggregate_for_update_tx(&tx, &task_id).await?;
+        let tr = transition_task(
+            &agg,
+            TaskCommand::Claim {
+                actor: actor.to_string(),
+                ttl,
+                from_dispatch_attach: true,
+            },
+            now,
+        )?;
+        let acquired_new_claim = tr.acquired_new_claim;
+        let claim_fencing = tr.next.claim.fencing();
 
-        if acquired_new_claim {
-            tx.execute(
-                "UPDATE qm.tasks \
-                 SET claimed_by = $2, claim_fencing = $3, claimed_at = $4, \
-                     claim_expires_at = $5, status = $6, updated_at = $4 \
-                 WHERE id = $1",
-                &[
-                    &task_id,
-                    &actor,
-                    &claim_fencing,
-                    &now,
-                    &requested_expires_at,
-                    &new_status,
-                ],
-            )
-            .await
-            .map_err(|source| StoreError::Query {
-                context: "update task claim for dispatch attach",
-                source,
-            })?;
-
-            if state.current_status == "needs_me" && new_status == "in_progress" {
-                append_event_tx(
-                    &tx,
-                    "task.status_changed",
-                    "task",
-                    &task_id,
-                    actor,
-                    &json!({
-                        "from": state.current_status,
-                        "to": new_status,
-                        "reason": "dispatch_attach",
-                    }),
-                    now,
-                )
-                .await?;
-            }
-
-            append_event_tx(
-                &tx,
-                "task.claimed",
-                "task",
-                &task_id,
-                actor,
-                &json!({
-                    "claimed_by": actor,
-                    "fencing": claim_fencing,
-                    "expires_at": requested_expires_at.map(format_system_time_rfc3339),
-                    "previous_holder": if state.current_holder.is_empty() { Value::Null } else { Value::String(state.current_holder.clone()) },
-                    "previous_status": state.current_status,
-                    "status": new_status,
-                    "source": "dispatch",
-                }),
-                now,
-            )
-            .await?;
-        } else {
-            // Preserve the caller's existing claim fencing (and existing TTL unless
-            // an explicit --ttl override was supplied).
-            if let Some(exp) = requested_expires_at {
-                tx.execute(
-                    "UPDATE qm.tasks \
-                     SET claim_expires_at = $2, status = $3, updated_at = $4 \
-                     WHERE id = $1",
-                    &[&task_id, &Some(exp), &new_status, &now],
-                )
-                .await
-                .map_err(|source| StoreError::Query {
-                    context: "refresh existing claim TTL for dispatch attach",
-                    source,
-                })?;
-                if state.current_status != new_status {
-                    append_event_tx(
-                        &tx,
-                        "task.status_changed",
-                        "task",
-                        &task_id,
-                        actor,
-                        &json!({
-                            "from": state.current_status,
-                            "to": new_status,
-                            "reason": "dispatch_attach",
-                        }),
-                        now,
-                    )
-                    .await?;
+        let status_changed = agg.status != tr.next.status;
+        if acquired_new_claim || ttl.is_some() || status_changed {
+            persist_task_aggregate_tx(&tx, &tr.next, now, true).await?;
+            for ev in &tr.events {
+                match ev {
+                    DomainEvent::StatusChanged { from, to, reason } => {
+                        append_event_tx(
+                            &tx,
+                            "task.status_changed",
+                            "task",
+                            &task_id,
+                            actor,
+                            &json!({
+                                "from": from,
+                                "to": to,
+                                "reason": reason.as_deref().unwrap_or("dispatch_attach"),
+                            }),
+                            now,
+                        )
+                        .await?;
+                    }
+                    DomainEvent::TaskClaimed {
+                        claimed_by,
+                        fencing,
+                        expires_at,
+                        previous_holder,
+                        previous_status,
+                        status,
+                        ..
+                    } if acquired_new_claim || ttl.is_some() => {
+                        append_event_tx(
+                            &tx,
+                            "task.claimed",
+                            "task",
+                            &task_id,
+                            actor,
+                            &json!({
+                                "claimed_by": claimed_by,
+                                "fencing": fencing,
+                                "expires_at": expires_at.map(format_system_time_rfc3339),
+                                "previous_holder": previous_holder,
+                                "previous_status": previous_status,
+                                "status": status,
+                                "source": "dispatch",
+                            }),
+                            now,
+                        )
+                        .await?;
+                    }
+                    _ => {}
                 }
-                append_event_tx(
-                    &tx,
-                    "task.claimed",
-                    "task",
-                    &task_id,
-                    actor,
-                    &json!({
-                        "claimed_by": actor,
-                        "fencing": claim_fencing,
-                        "expires_at": Some(format_system_time_rfc3339(exp)),
-                        "previous_holder": actor,
-                        "previous_status": state.current_status,
-                        "status": new_status,
-                        "source": "dispatch",
-                    }),
-                    now,
-                )
-                .await?;
-            } else if state.current_status != new_status {
-                tx.execute(
-                    "UPDATE qm.tasks SET status = $2, updated_at = $3 WHERE id = $1",
-                    &[&task_id, &new_status, &now],
-                )
-                .await
-                .map_err(|source| StoreError::Query {
-                    context: "move task in_progress on dispatch attach",
-                    source,
-                })?;
-                append_event_tx(
-                    &tx,
-                    "task.status_changed",
-                    "task",
-                    &task_id,
-                    actor,
-                    &json!({
-                        "from": state.current_status,
-                        "to": new_status,
-                        "reason": "dispatch_attach",
-                    }),
-                    now,
-                )
-                .await?;
             }
         }
 
@@ -1040,54 +963,42 @@ impl WriteStore {
                 source,
             })?;
 
-        let task_row = tx
-            .query_opt(
-                "SELECT status FROM qm.tasks WHERE id = $1 FOR UPDATE",
-                &[&task_id],
-            )
-            .await
-            .map_err(|source| StoreError::Query {
-                context: "lock task for record_dispatch_failure",
-                source,
-            })?;
-        let Some(task_row) = task_row else {
-            tx.rollback().await.ok();
-            return Err(StoreError::TaskNotFound(task_id));
-        };
-        let current_status: String = task_row.get(0);
-        if current_status == "closed" {
+        let agg = load_task_aggregate_for_update_tx(&tx, &task_id).await?;
+        if agg.status == TaskStatus::Closed {
             tx.rollback().await.ok();
             return Err(StoreError::InvalidTransition(format!(
                 "cannot record dispatch failure on closed task {task_id}"
             )));
         }
 
-        let target_status = "needs_me";
-        if current_status != target_status {
-            tx.execute(
-                "UPDATE qm.tasks SET status = $2, updated_at = $3 WHERE id = $1",
-                &[&task_id, &target_status, &now],
-            )
-            .await
-            .map_err(|source| StoreError::Query {
-                context: "mark task needs_me after dispatch failure",
-                source,
-            })?;
-
-            append_event_tx(
-                &tx,
-                "task.status_changed",
-                "task",
-                &task_id,
-                actor,
-                &json!({
-                    "from": current_status,
-                    "to": target_status,
-                    "reason": "dispatch_failed",
-                }),
-                now,
-            )
-            .await?;
+        let tr = transition_task(
+            &agg,
+            TaskCommand::SetStatus {
+                to: TaskStatus::NeedsMe,
+                actor: actor.to_string(),
+            },
+            now,
+        )?;
+        if tr.changed {
+            persist_task_aggregate_tx(&tx, &tr.next, now, true).await?;
+            for ev in &tr.events {
+                if let DomainEvent::StatusChanged { from, to, .. } = ev {
+                    append_event_tx(
+                        &tx,
+                        "task.status_changed",
+                        "task",
+                        &task_id,
+                        actor,
+                        &json!({
+                            "from": from,
+                            "to": to,
+                            "reason": "dispatch_failed",
+                        }),
+                        now,
+                    )
+                    .await?;
+                }
+            }
         } else {
             tx.execute(
                 "UPDATE qm.tasks SET updated_at = $2 WHERE id = $1",
@@ -1218,7 +1129,7 @@ impl WriteStore {
             event_id,
             note_id,
             note_seq,
-            status: target_status.to_string(),
+            status: TaskStatus::NeedsMe,
             failed_at,
         })
     }
@@ -1229,9 +1140,7 @@ impl WriteStore {
 // ---------------------------------------------------------------------------
 
 struct EligibilityState {
-    current_status: String,
     current_holder: String,
-    current_fencing: i64,
     is_actively_claimed: bool,
 }
 
@@ -1345,9 +1254,7 @@ async fn check_dispatch_eligibility_tx(
     }
 
     Ok(EligibilityState {
-        current_status,
         current_holder,
-        current_fencing,
         is_actively_claimed,
     })
 }
@@ -1401,10 +1308,12 @@ pub(crate) async fn fetch_task_prime_data(
 
     let task_id: String = row.get(0);
     let title: String = row.get(1);
-    let status: String = row.get(2);
+    let status_raw: String = row.get(2);
+    let status = TaskStatus::parse(&status_raw)?;
     let priority: i32 = row.get(3);
     let issue_type: String = row.get(4);
-    let task_kind: String = row.get(5);
+    let task_kind_raw: String = row.get(5);
+    let task_kind = TaskKind::parse(&task_kind_raw)?;
     let repo: Option<String> = row.get(6);
     let parent_id: Option<String> = row.get(7);
     let claimed_by: String = row.get(8);
@@ -1437,7 +1346,7 @@ pub(crate) async fn fetch_task_prime_data(
     let labels: Vec<String> = label_rows.into_iter().map(|r| r.get(0)).collect();
 
     let parent = match &parent_id {
-        Some(pid) => tx
+        Some(pid) => match tx
             .query_opt(
                 "SELECT id, title, status, priority FROM qm.tasks WHERE id = $1",
                 &[pid],
@@ -1446,13 +1355,18 @@ pub(crate) async fn fetch_task_prime_data(
             .map_err(|source| StoreError::Query {
                 context: "read parent task for prime",
                 source,
-            })?
-            .map(|r| TaskRelationSummary {
-                id: r.get(0),
-                title: r.get(1),
-                status: r.get(2),
-                priority: r.get(3),
-            }),
+            })? {
+            Some(r) => {
+                let st_raw: String = r.get(2);
+                Some(TaskRelationSummary {
+                    id: r.get(0),
+                    title: r.get(1),
+                    status: TaskStatus::parse(&st_raw)?,
+                    priority: r.get(3),
+                })
+            }
+            None => None,
+        },
         None => None,
     };
 
@@ -1484,13 +1398,16 @@ pub(crate) async fn fetch_task_prime_data(
         })?;
     let children: Vec<TaskRelationSummary> = child_rows
         .into_iter()
-        .map(|r| TaskRelationSummary {
-            id: r.get(0),
-            title: r.get(1),
-            status: r.get(2),
-            priority: r.get(3),
+        .map(|r| {
+            let st_raw: String = r.get(2);
+            Ok(TaskRelationSummary {
+                id: r.get(0),
+                title: r.get(1),
+                status: TaskStatus::parse(&st_raw)?,
+                priority: r.get(3),
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, StoreError>>()?;
     let children_truncated = total_children > children.len() as i64;
 
     let dep_rows = tx
@@ -1516,14 +1433,19 @@ pub(crate) async fn fetch_task_prime_data(
     let mut dependencies: Vec<PrimeDependency> = dep_rows
         .into_iter()
         .map(|r| {
-            let dep_type: String = r.get(3);
+            let dep_type_raw: String = r.get(3);
+            let dep_type = DepType::parse(&dep_type_raw)?;
             let is_external: bool = r.get(2);
-            let depends_on_status: Option<String> = r.get(4);
-            let unresolved_blocker = dep_type == DEP_BLOCKS
+            let depends_on_status_raw: Option<String> = r.get(4);
+            let depends_on_status = depends_on_status_raw
+                .as_deref()
+                .map(TaskStatus::parse)
+                .transpose()?;
+            let unresolved_blocker = dep_type == DepType::Blocks
                 && !is_external
-                && depends_on_status.as_deref() != Some("closed");
+                && depends_on_status != Some(TaskStatus::Closed);
             let dep_created_at: SystemTime = r.get(6);
-            PrimeDependency {
+            Ok(PrimeDependency {
                 id: r.get(0),
                 depends_on: r.get(1),
                 is_external,
@@ -1532,9 +1454,9 @@ pub(crate) async fn fetch_task_prime_data(
                 depends_on_title: r.get(5),
                 unresolved_blocker,
                 created_at: format_system_time_rfc3339(dep_created_at),
-            }
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, StoreError>>()?;
     sort_prime_dependencies(&mut dependencies);
 
     // Load ALL notes in deterministic seq ASC order so evidence pointers and
@@ -1585,7 +1507,7 @@ pub(crate) async fn fetch_task_prime_data(
         &title,
         &description,
         &acceptance_criteria,
-        &status,
+        status.as_str(),
         close_verdict_id.as_deref(),
         Some(&context_digest),
     )
@@ -1810,10 +1732,11 @@ pub(crate) async fn load_active_dispatches_tx(
             claim_fencing: row.get(18),
             retries,
         };
+        let status_raw: String = row.get(2);
         out.push(ActiveDispatch {
             task_id,
             title: row.get(1),
-            status: row.get(2),
+            status: TaskStatus::parse(&status_raw)?,
             priority: row.get(3),
             repo: row.get(4),
             claimed_by: row.get(5),
@@ -1924,10 +1847,11 @@ async fn find_conflicting_active_dispatch_tx(
         claim_fencing: row.get(18),
         retries,
     };
+    let status_raw: String = row.get(2);
     Ok(Some(ActiveDispatch {
         task_id: conflict_task_id,
         title: row.get(1),
-        status: row.get(2),
+        status: TaskStatus::parse(&status_raw)?,
         priority: row.get(3),
         repo: row.get(4),
         claimed_by: row.get(5),

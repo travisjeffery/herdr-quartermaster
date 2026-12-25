@@ -4,20 +4,22 @@ use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
 use qm_core::{
     advisory_lock_id, clean_labels, format_system_time_rfc3339, generate_task_id,
     is_valid_dep_type, is_valid_idempotency_key, is_valid_lease_id, is_valid_lease_resource,
-    is_valid_task_kind, mint_protocol_id, require_task_id, truncate_to_micros, validate_claim_ttl,
-    validate_lease_purpose, validate_lease_ttl, validate_writable_status, ClaimTaskInput,
-    CreateTaskInput, DomainError, Event, ImportReport, Lease, LeaseAcquireInput, LeaseReleaseInput,
-    LeaseRenewInput, LeaseResult, SchemaStatus, SetHoldInput, TaskDetail, TaskHold, TaskNote,
-    UnclaimTaskInput, VersionedEnvelope, DEFAULT_TASK_ISSUE_TYPE, DEFAULT_TASK_PRIORITY,
-    DEP_BLOCKS, ENVELOPE_VERSION, EXTERNAL_DEP_PREFIX, LEASE_END_RELEASED, LEASE_END_TTL,
-    LEASE_STATE_EXPIRED, LEASE_STATE_HELD, LEASE_STATE_RELEASED, LEASE_TTL_DEFAULT_SECS,
-    TASK_ID_ATTEMPTS, TASK_KIND_DEFAULT,
+    is_valid_task_kind, mint_protocol_id, require_task_id, transition_task, truncate_to_micros,
+    validate_claim_ttl, validate_lease_purpose, validate_lease_ttl, ClaimState, ClaimTaskInput,
+    CreateTaskInput, DomainError, DomainEvent, Event, HoldState, ImportReport, Lease,
+    LeaseAcquireInput, LeaseOutcome, LeaseReleaseInput, LeaseRenewInput, LeaseResult, LeaseState,
+    SchemaStatus, SetHoldInput, TaskAggregate, TaskCommand, TaskDetail, TaskHold, TaskNote,
+    TaskStatus, UnclaimTaskInput, VersionedEnvelope, DEFAULT_TASK_ISSUE_TYPE,
+    DEFAULT_TASK_PRIORITY, DEP_BLOCKS, ENVELOPE_VERSION, EVENT_MESSAGE_WITHDRAWN,
+    EXTERNAL_DEP_PREFIX, LEASE_END_RELEASED, LEASE_END_TTL, LEASE_STATE_EXPIRED, LEASE_STATE_HELD,
+    LEASE_STATE_RELEASED, LEASE_TTL_DEFAULT_SECS, MSG_KIND_FILE_CLAIM, MSG_STATE_GRANTED,
+    MSG_STATE_WITHDRAWN, TASK_ID_ATTEMPTS, TASK_KIND_DEFAULT,
 };
 use serde_json::{json, Value};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{Config as PgConfig, NoTls, Transaction};
 
-use crate::error::{AlreadyClaimedInfo, LeaseHeldInfo, StoreError};
+use crate::error::{LeaseHeldInfo, StoreError};
 use crate::import;
 use crate::migrate::{read_schema_status_from_client, run_migrations, validate_schema_status};
 use crate::store::{
@@ -284,17 +286,25 @@ impl WriteStore {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
 
-        let claimed_by = input
+        let claimed_by_opt = input
             .claimed_by
             .as_deref()
             .map(str::trim)
-            .unwrap_or("")
-            .to_string();
-        let (claim_fencing, claimed_at): (i64, Option<SystemTime>) = if claimed_by.is_empty() {
-            (0, None)
-        } else {
-            (1, Some(truncate_to_micros(SystemTime::now())))
-        };
+            .filter(|s| !s.is_empty());
+        let now = truncate_to_micros(SystemTime::now());
+        // Derive initial status and claim state via the pure TaskAggregate::create
+        // kernel so claimed tasks start in `in_progress` (never `open` + claimed).
+        let init_transition = TaskAggregate::create(
+            explicit_id
+                .clone()
+                .unwrap_or_else(|| "t-000000".to_string()),
+            claimed_by_opt,
+            now,
+        )?;
+        let initial_status = init_transition.next.status.as_str();
+        let claimed_by = init_transition.next.claim.holder().to_string();
+        let claim_fencing = init_transition.next.claim.fencing();
+        let claimed_at = init_transition.next.claim.claimed_at();
 
         let labels = clean_labels(&input.labels)?;
 
@@ -320,7 +330,6 @@ impl WriteStore {
         }
 
         let actor = input.actor.trim();
-        let now = claimed_at.unwrap_or_else(|| truncate_to_micros(SystemTime::now()));
 
         let mut client = self.get_conn().await?;
         let tx = client
@@ -398,8 +407,8 @@ impl WriteStore {
                          claimed_by, claim_fencing, claimed_at, created_at, updated_at \
                      ) VALUES ( \
                          $1, $2, $3, $4, $5, \
-                         'open', $6, $7, $8, $9, $10, \
-                         $11, $12, $13, $14, $14 \
+                         $6, $7, $8, $9, $10, $11, \
+                         $12, $13, $14, $15, $15 \
                      )",
                     &[
                         &candidate,
@@ -407,6 +416,7 @@ impl WriteStore {
                         &input.description,
                         &input.design,
                         &input.acceptance_criteria,
+                        &initial_status,
                         &priority,
                         &issue_type,
                         &task_kind,
@@ -521,6 +531,7 @@ impl WriteStore {
         }
 
         let event_payload = json!({
+            "status": initial_status,
             "priority": priority,
             "issue_type": issue_type,
             "task_kind": task_kind,
@@ -674,7 +685,7 @@ impl WriteStore {
         actor: &str,
     ) -> Result<TaskDetail, StoreError> {
         let task_id = require_task_id(task_id, "task id")?;
-        let new_status = validate_writable_status(status)?;
+        let target_status = TaskStatus::parse_writable(status)?;
         let actor = actor.trim();
         let now = truncate_to_micros(SystemTime::now());
 
@@ -687,52 +698,35 @@ impl WriteStore {
                 source,
             })?;
 
-        let row = tx
-            .query_opt(
-                "SELECT status FROM qm.tasks WHERE id = $1 FOR UPDATE",
-                &[&task_id],
-            )
-            .await
-            .map_err(|source| StoreError::Query {
-                context: "lock task for status change",
-                source,
-            })?;
-        let Some(row) = row else {
-            tx.rollback().await.ok();
-            return Err(StoreError::TaskNotFound(task_id));
-        };
-        let current_status: String = row.get(0);
-        if current_status == "closed" {
-            tx.rollback().await.ok();
-            return Err(StoreError::InvalidTransition(format!(
-                "cannot change status of closed task {task_id}"
-            )));
-        }
+        let agg = load_task_aggregate_for_update_tx(&tx, &task_id).await?;
+        let tr = transition_task(
+            &agg,
+            TaskCommand::SetStatus {
+                to: target_status,
+                actor: actor.to_string(),
+            },
+            now,
+        )?;
 
-        if current_status != new_status {
-            tx.execute(
-                "UPDATE qm.tasks SET status = $2, updated_at = $3 WHERE id = $1",
-                &[&task_id, &new_status, &now],
-            )
-            .await
-            .map_err(|source| StoreError::Query {
-                context: "update task status",
-                source,
-            })?;
-
-            append_event_tx(
-                &tx,
-                "task.status_changed",
-                "task",
-                &task_id,
-                actor,
-                &json!({
-                    "from": current_status,
-                    "to": new_status,
-                }),
-                now,
-            )
-            .await?;
+        if tr.changed {
+            persist_task_aggregate_tx(&tx, &tr.next, now, true).await?;
+            for ev in &tr.events {
+                if let DomainEvent::StatusChanged { from, to, .. } = ev {
+                    append_event_tx(
+                        &tx,
+                        "task.status_changed",
+                        "task",
+                        &task_id,
+                        actor,
+                        &json!({
+                            "from": from,
+                            "to": to,
+                        }),
+                        now,
+                    )
+                    .await?;
+                }
+            }
         }
 
         tx.commit().await.map_err(|source| StoreError::Query {
@@ -757,9 +751,9 @@ impl WriteStore {
         }
 
         let now = truncate_to_micros(input.now.unwrap_or_else(SystemTime::now));
-        let expires_at = input
+        let ttl = input
             .ttl_seconds
-            .map(|secs| truncate_to_micros(now + Duration::from_secs(secs as u64)));
+            .map(|secs| Duration::from_secs(secs as u64));
 
         let mut client = self.get_conn().await?;
         let tx = client
@@ -770,96 +764,49 @@ impl WriteStore {
                 source,
             })?;
 
-        let row = tx
-            .query_opt(
-                "SELECT status, claimed_by, claim_fencing, claim_expires_at \
-                 FROM qm.tasks WHERE id = $1 FOR UPDATE",
-                &[&task_id],
-            )
-            .await
-            .map_err(|source| StoreError::Query {
-                context: "lock task for claim",
-                source,
-            })?;
-        let Some(row) = row else {
-            tx.rollback().await.ok();
-            return Err(StoreError::TaskNotFound(task_id));
-        };
-
-        let current_status: String = row.get(0);
-        let current_holder: String = row.get(1);
-        let current_fencing: i64 = row.get(2);
-        let current_expires_at: Option<SystemTime> = row.get(3);
-
-        if current_status == "closed" {
-            tx.rollback().await.ok();
-            return Err(StoreError::InvalidTransition(format!(
-                "cannot claim closed task {task_id}"
-            )));
-        }
-
-        let is_actively_claimed =
-            !current_holder.is_empty() && current_expires_at.is_none_or(|exp| exp > now);
-
-        if is_actively_claimed && current_holder != actor {
-            tx.rollback().await.ok();
-            return Err(StoreError::AlreadyClaimed(Box::new(AlreadyClaimedInfo {
-                task_id,
-                claimed_by: current_holder,
-                fencing: current_fencing,
-                expires_at: current_expires_at.map(format_system_time_rfc3339),
-            })));
-        }
-
-        let new_fencing = if is_actively_claimed && current_holder == actor {
-            current_fencing
-        } else {
-            current_fencing + 1
-        };
-
-        let new_status = if current_status == "open" {
-            "in_progress"
-        } else {
-            current_status.as_str()
-        };
-
-        tx.execute(
-            "UPDATE qm.tasks \
-             SET claimed_by = $2, claim_fencing = $3, claimed_at = $4, \
-                 claim_expires_at = $5, status = $6, updated_at = $4 \
-             WHERE id = $1",
-            &[
-                &task_id,
-                &actor,
-                &new_fencing,
-                &now,
-                &expires_at,
-                &new_status,
-            ],
-        )
-        .await
-        .map_err(|source| StoreError::Query {
-            context: "update task claim",
-            source,
-        })?;
-
-        append_event_tx(
-            &tx,
-            "task.claimed",
-            "task",
-            &task_id,
-            actor,
-            &json!({
-                "claimed_by": actor,
-                "fencing": new_fencing,
-                "expires_at": expires_at.map(format_system_time_rfc3339),
-                "previous_holder": if current_holder.is_empty() { Value::Null } else { Value::String(current_holder) },
-                "previous_status": current_status,
-                "status": new_status,
-            }),
+        let agg = load_task_aggregate_for_update_tx(&tx, &task_id).await?;
+        let tr = transition_task(
+            &agg,
+            TaskCommand::Claim {
+                actor: actor.to_string(),
+                ttl,
+                from_dispatch_attach: false,
+            },
             now,
-        )
-        .await?;
+        )?;
+
+        persist_task_aggregate_tx(&tx, &tr.next, now, true).await?;
+
+        for ev in &tr.events {
+            if let DomainEvent::TaskClaimed {
+                claimed_by,
+                fencing,
+                expires_at,
+                previous_holder,
+                previous_status,
+                status,
+                ..
+            } = ev
+            {
+                append_event_tx(
+                    &tx,
+                    "task.claimed",
+                    "task",
+                    &task_id,
+                    actor,
+                    &json!({
+                        "claimed_by": claimed_by,
+                        "fencing": fencing,
+                        "expires_at": expires_at.map(format_system_time_rfc3339),
+                        "previous_holder": previous_holder,
+                        "previous_status": previous_status,
+                        "status": status,
+                    }),
+                    now,
+                )
+                .await?;
+            }
+        }
 
         tx.commit().await.map_err(|source| StoreError::Query {
             context: "commit claim_task transaction",
@@ -886,77 +833,43 @@ impl WriteStore {
                 source,
             })?;
 
-        let row = tx
-            .query_opt(
-                "SELECT status, claimed_by, claim_fencing \
-                 FROM qm.tasks WHERE id = $1 FOR UPDATE",
-                &[&task_id],
-            )
-            .await
-            .map_err(|source| StoreError::Query {
-                context: "lock task for unclaim",
-                source,
-            })?;
-        let Some(row) = row else {
-            tx.rollback().await.ok();
-            return Err(StoreError::TaskNotFound(task_id));
-        };
+        let agg = load_task_aggregate_for_update_tx(&tx, &task_id).await?;
+        let tr = transition_task(
+            &agg,
+            TaskCommand::Unclaim {
+                actor: actor.to_string(),
+                expected_fencing: input.expected_fencing,
+            },
+            now,
+        )?;
 
-        let current_status: String = row.get(0);
-        let current_holder: String = row.get(1);
-        let current_fencing: i64 = row.get(2);
-
-        if current_status == "closed" {
-            tx.rollback().await.ok();
-            return Err(StoreError::InvalidTransition(format!(
-                "cannot unclaim closed task {task_id}"
-            )));
-        }
-
-        if let Some(expected) = input.expected_fencing {
-            if current_fencing != expected {
-                tx.rollback().await.ok();
-                return Err(StoreError::Conflict(format!(
-                    "claim fencing mismatch on {task_id}: expected {expected}, found {current_fencing}"
-                )));
+        if tr.changed {
+            persist_task_aggregate_tx(&tx, &tr.next, now, true).await?;
+            for ev in &tr.events {
+                if let DomainEvent::TaskUnclaimed {
+                    previous_holder,
+                    fencing,
+                    previous_status,
+                    status,
+                } = ev
+                {
+                    append_event_tx(
+                        &tx,
+                        "task.unclaimed",
+                        "task",
+                        &task_id,
+                        actor,
+                        &json!({
+                            "previous_holder": previous_holder,
+                            "fencing": fencing,
+                            "previous_status": previous_status,
+                            "status": status,
+                        }),
+                        now,
+                    )
+                    .await?;
+                }
             }
-        }
-
-        let new_status = if current_status == "in_progress" {
-            "open"
-        } else {
-            current_status.as_str()
-        };
-
-        if !current_holder.is_empty() || current_status != new_status {
-            tx.execute(
-                "UPDATE qm.tasks \
-                 SET claimed_by = '', claimed_at = NULL, claim_expires_at = NULL, \
-                     status = $2, updated_at = $3 \
-                 WHERE id = $1",
-                &[&task_id, &new_status, &now],
-            )
-            .await
-            .map_err(|source| StoreError::Query {
-                context: "clear task claim",
-                source,
-            })?;
-
-            append_event_tx(
-                &tx,
-                "task.unclaimed",
-                "task",
-                &task_id,
-                actor,
-                &json!({
-                    "previous_holder": if current_holder.is_empty() { Value::Null } else { Value::String(current_holder) },
-                    "fencing": current_fencing,
-                    "previous_status": current_status,
-                    "status": new_status,
-                }),
-                now,
-            )
-            .await?;
         }
 
         tx.commit().await.map_err(|source| StoreError::Query {
@@ -1456,39 +1369,18 @@ impl WriteStore {
                 source,
             })?;
 
-        let row = tx
-            .query_opt(
-                "SELECT status FROM qm.tasks WHERE id = $1 FOR UPDATE",
-                &[&task_id],
-            )
-            .await
-            .map_err(|source| StoreError::Query {
-                context: "lock task for hold",
-                source,
-            })?;
-        let Some(row) = row else {
-            tx.rollback().await.ok();
-            return Err(StoreError::TaskNotFound(task_id));
-        };
-        let status: String = row.get(0);
-        if status == "closed" {
-            tx.rollback().await.ok();
-            return Err(StoreError::InvalidTransition(format!(
-                "cannot hold closed task {task_id}"
-            )));
-        }
+        let agg = load_task_aggregate_for_update_tx(&tx, &task_id).await?;
+        let tr = transition_task(
+            &agg,
+            TaskCommand::Hold {
+                reason: reason.clone(),
+                by_actor: by_actor.clone(),
+                until,
+            },
+            now,
+        )?;
 
-        tx.execute(
-            "UPDATE qm.tasks \
-             SET hold_reason = $2, hold_by = $3, hold_until = $4, held_at = $5, updated_at = $5 \
-             WHERE id = $1",
-            &[&task_id, &reason, &by_actor, &until, &now],
-        )
-        .await
-        .map_err(|source| StoreError::Query {
-            context: "set task hold fields",
-            source,
-        })?;
+        persist_task_aggregate_tx(&tx, &tr.next, now, true).await?;
 
         let hold = TaskHold {
             task_id: task_id.clone(),
@@ -1535,23 +1427,15 @@ impl WriteStore {
                 source,
             })?;
 
-        let row = tx
-            .query_opt(
-                "SELECT status, held_at FROM qm.tasks WHERE id = $1 FOR UPDATE",
-                &[&task_id],
-            )
-            .await
-            .map_err(|source| StoreError::Query {
-                context: "lock task for clear_hold",
-                source,
-            })?;
-        let Some(row) = row else {
-            tx.rollback().await.ok();
-            return Err(StoreError::TaskNotFound(task_id));
-        };
-        let status: String = row.get(0);
-        let held_at: Option<SystemTime> = row.get(1);
-        if held_at.is_none() {
+        let agg = load_task_aggregate_for_update_tx(&tx, &task_id).await?;
+        let tr = transition_task(
+            &agg,
+            TaskCommand::ClearHold {
+                actor: actor.to_string(),
+            },
+            now,
+        )?;
+        if !tr.changed {
             tx.commit().await.map_err(|source| StoreError::Query {
                 context: "commit no-op clear_hold transaction",
                 source,
@@ -1559,28 +1443,8 @@ impl WriteStore {
             return Ok(false);
         }
 
-        if status == "closed" {
-            tx.execute(
-                "UPDATE qm.tasks \
-                 SET hold_reason = '', hold_by = '', hold_until = NULL, held_at = NULL \
-                 WHERE id = $1",
-                &[&task_id],
-            )
-            .await
-        } else {
-            tx.execute(
-                "UPDATE qm.tasks \
-                 SET hold_reason = '', hold_by = '', hold_until = NULL, held_at = NULL, \
-                     updated_at = $2 \
-                 WHERE id = $1",
-                &[&task_id, &now],
-            )
-            .await
-        }
-        .map_err(|source| StoreError::Query {
-            context: "clear task hold fields",
-            source,
-        })?;
+        let touch_updated = agg.status != TaskStatus::Closed;
+        persist_task_aggregate_tx(&tx, &tr.next, now, touch_updated).await?;
 
         append_event_tx(
             &tx,
@@ -1608,48 +1472,6 @@ impl WriteStore {
         &self,
         input: &LeaseAcquireInput,
     ) -> Result<LeaseResult, StoreError> {
-        let resource = input.resource.trim().to_string();
-        if !is_valid_lease_resource(&resource) {
-            return Err(DomainError::InvalidInput(format!(
-                "resource {resource:?} must match ^[a-z][a-z0-9_.:/-]{{0,95}}$"
-            ))
-            .into());
-        }
-        let task_id = require_task_id(&input.task_id, "task id")?;
-        let ttl_seconds = input.ttl_seconds.unwrap_or(LEASE_TTL_DEFAULT_SECS);
-        validate_lease_ttl(ttl_seconds)?;
-        let purpose = input.purpose.as_deref().unwrap_or("").trim().to_string();
-        validate_lease_purpose(&purpose)?;
-        let key = match input
-            .key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(k) => {
-                if !is_valid_idempotency_key(k) {
-                    return Err(DomainError::InvalidInput(format!(
-                        "key {k:?} must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$"
-                    ))
-                    .into());
-                }
-                Some(k.to_string())
-            }
-            None => None,
-        };
-
-        let actor = input.actor.trim().to_string();
-        let now = truncate_to_micros(input.now.unwrap_or_else(SystemTime::now));
-        let digest = match &key {
-            Some(_) => Some(lease_acquire_request_digest(
-                &resource,
-                &task_id,
-                ttl_seconds,
-                &purpose,
-            )?),
-            None => None,
-        };
-
         let mut client = self.get_conn().await?;
         let tx = client
             .transaction()
@@ -1659,190 +1481,7 @@ impl WriteStore {
                 source,
             })?;
 
-        // Lock ordering: always lock idempotency key before resource lock.
-        if let (Some(ref client_key), Some(ref req_digest)) = (&key, &digest) {
-            let idem_lock = advisory_lock_id(
-                "idempotency",
-                &format!("{LEASE_ACQUIRE_IDEM_FAMILY}:{client_key}"),
-            );
-            tx.execute("SELECT pg_advisory_xact_lock($1)", &[&idem_lock])
-                .await
-                .map_err(|source| StoreError::Query {
-                    context: "acquire idempotency advisory lock",
-                    source,
-                })?;
-
-            let existing_key = tx
-                .query_opt(
-                    "SELECT schema_v, request_digest, result_json::text \
-                     FROM qm.idempotency_keys \
-                     WHERE family = $1 AND client_key = $2",
-                    &[&LEASE_ACQUIRE_IDEM_FAMILY, client_key],
-                )
-                .await
-                .map_err(|source| StoreError::Query {
-                    context: "read lease idempotency key",
-                    source,
-                })?;
-
-            if let Some(row) = existing_key {
-                let stored_v: i32 = row.get(0);
-                let stored_digest: String = row.get(1);
-                let raw_result: String = row.get(2);
-                if stored_v != ENVELOPE_VERSION || stored_digest != *req_digest {
-                    tx.rollback().await.ok();
-                    return Err(StoreError::KeyConflict {
-                        family: LEASE_ACQUIRE_IDEM_FAMILY.to_string(),
-                        key: client_key.clone(),
-                    });
-                }
-                let mut result: LeaseResult = serde_json::from_str(&raw_result).map_err(|err| {
-                    DomainError::InvalidInput(format!("corrupt idempotency result json: {err}"))
-                })?;
-                result.deduped = true;
-                tx.commit().await.map_err(|source| StoreError::Query {
-                    context: "commit deduped acquire_lease transaction",
-                    source,
-                })?;
-                return Ok(result);
-            }
-        }
-
-        let res_lock = advisory_lock_id("lease", &resource);
-        tx.execute("SELECT pg_advisory_xact_lock($1)", &[&res_lock])
-            .await
-            .map_err(|source| StoreError::Query {
-                context: "acquire lease resource advisory lock",
-                source,
-            })?;
-
-        let existing_row = tx
-            .query_opt(
-                "SELECT resource, lease_id, holder_task_id, fencing, state, purpose, ttl_seconds, \
-                        acquired_at, expires_at, renewed_at, ended_at, end_reason, actor, updated_at \
-                 FROM qm.leases WHERE resource = $1 FOR UPDATE",
-                &[&resource],
-            )
-            .await
-            .map_err(|source| StoreError::Query {
-                context: "read existing lease for acquire",
-                source,
-            })?;
-
-        let mut next_fencing = 1i64;
-        if let Some(ref row) = existing_row {
-            let existing = scan_lease(row);
-            let existing_expires_at: SystemTime = row.get(8);
-            next_fencing = existing.fencing + 1;
-
-            if existing.state == LEASE_STATE_HELD && existing_expires_at > now {
-                if existing.holder_task_id == task_id {
-                    let result = LeaseResult {
-                        lease: existing,
-                        outcome: "already_held".to_string(),
-                        deduped: false,
-                    };
-                    if let (Some(ref client_key), Some(ref req_digest)) = (&key, &digest) {
-                        record_lease_idempotency_key(&tx, client_key, req_digest, &result, now)
-                            .await?;
-                    }
-                    tx.commit().await.map_err(|source| StoreError::Query {
-                        context: "commit already_held acquire_lease transaction",
-                        source,
-                    })?;
-                    return Ok(result);
-                }
-
-                tx.rollback().await.ok();
-                return Err(StoreError::LeaseHeld(Box::new(LeaseHeldInfo {
-                    resource: existing.resource,
-                    lease_id: existing.lease_id,
-                    holder: existing.holder_task_id,
-                    expires_at: existing.expires_at,
-                    purpose: existing.purpose,
-                })));
-            }
-
-            if existing.state == LEASE_STATE_HELD && existing_expires_at <= now {
-                append_event_tx(
-                    &tx,
-                    "lease.expired",
-                    "lease",
-                    &resource,
-                    &actor,
-                    &lease_event_payload(&existing, Some(LEASE_END_TTL), Some(now)),
-                    now,
-                )
-                .await?;
-            }
-        }
-
-        let lease_id = mint_protocol_id("lse")?;
-        let expires_at = truncate_to_micros(now + Duration::from_secs(ttl_seconds as u64));
-
-        let row = tx
-            .query_one(
-                "INSERT INTO qm.leases ( \
-                     resource, lease_id, holder_task_id, fencing, state, purpose, ttl_seconds, \
-                     acquired_at, expires_at, renewed_at, ended_at, end_reason, actor, updated_at \
-                 ) VALUES ( \
-                     $1, $2, $3, $4, 'held', $5, $6, \
-                     $7, $8, NULL, NULL, '', $9, $7 \
-                 ) \
-                 ON CONFLICT (resource) DO UPDATE SET \
-                     lease_id       = EXCLUDED.lease_id, \
-                     holder_task_id = EXCLUDED.holder_task_id, \
-                     fencing        = EXCLUDED.fencing, \
-                     state          = 'held', \
-                     purpose        = EXCLUDED.purpose, \
-                     ttl_seconds    = EXCLUDED.ttl_seconds, \
-                     acquired_at    = EXCLUDED.acquired_at, \
-                     expires_at     = EXCLUDED.expires_at, \
-                     renewed_at     = NULL, \
-                     ended_at       = NULL, \
-                     end_reason     = '', \
-                     actor          = EXCLUDED.actor, \
-                     updated_at     = EXCLUDED.updated_at \
-                 RETURNING resource, lease_id, holder_task_id, fencing, state, purpose, ttl_seconds, \
-                           acquired_at, expires_at, renewed_at, ended_at, end_reason, actor, updated_at",
-                &[
-                    &resource,
-                    &lease_id,
-                    &task_id,
-                    &next_fencing,
-                    &purpose,
-                    &ttl_seconds,
-                    &now,
-                    &expires_at,
-                    &actor,
-                ],
-            )
-            .await
-            .map_err(|source| StoreError::Query {
-                context: "upsert qm.leases",
-                source,
-            })?;
-
-        let lease = scan_lease(&row);
-        append_event_tx(
-            &tx,
-            "lease.acquired",
-            "lease",
-            &resource,
-            &actor,
-            &lease_event_payload(&lease, None, None),
-            now,
-        )
-        .await?;
-
-        let result = LeaseResult {
-            lease,
-            outcome: "acquired".to_string(),
-            deduped: false,
-        };
-        if let (Some(ref client_key), Some(ref req_digest)) = (&key, &digest) {
-            record_lease_idempotency_key(&tx, client_key, req_digest, &result, now).await?;
-        }
+        let result = acquire_lease_tx(&tx, input).await?;
 
         tx.commit().await.map_err(|source| StoreError::Query {
             context: "commit acquire_lease transaction",
@@ -2035,7 +1674,7 @@ impl WriteStore {
 
         Ok(LeaseResult {
             lease: renewed,
-            outcome: "renewed".to_string(),
+            outcome: LeaseOutcome::Renewed,
             deduped: false,
         })
     }
@@ -2046,17 +1685,6 @@ impl WriteStore {
         &self,
         input: &LeaseReleaseInput,
     ) -> Result<LeaseResult, StoreError> {
-        let lease_id = input.lease_id.trim().to_string();
-        if !is_valid_lease_id(&lease_id) {
-            return Err(DomainError::InvalidInput(format!(
-                "lease id {lease_id:?} must match ^lse-[0-9a-f]{{12}}$"
-            ))
-            .into());
-        }
-        let task_id = require_task_id(&input.task_id, "task id")?;
-        let actor = input.actor.trim().to_string();
-        let now = truncate_to_micros(input.now.unwrap_or_else(SystemTime::now));
-
         let mut client = self.get_conn().await?;
         let tx = client
             .transaction()
@@ -2066,31 +1694,603 @@ impl WriteStore {
                 source,
             })?;
 
-        let res_row = tx
-            .query_opt(
-                "SELECT resource FROM qm.leases WHERE lease_id = $1",
-                &[&lease_id],
-            )
+        let result = release_lease_tx(&tx, input).await?;
+
+        tx.commit().await.map_err(|source| StoreError::Query {
+            context: "commit release_lease transaction",
+            source,
+        })?;
+
+        Ok(result)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+/// Locks a `qm.tasks` row (`FOR UPDATE`) and loads it into a pure
+/// [`TaskAggregate`] for processing by [`transition_task`].
+pub(crate) async fn load_task_aggregate_for_update_tx(
+    tx: &Transaction<'_>,
+    task_id: &str,
+) -> Result<TaskAggregate, StoreError> {
+    let row = tx
+        .query_opt(
+            "SELECT status, incarnation, claimed_by, claim_fencing, claimed_at, \
+                    claim_expires_at, hold_reason, hold_by, hold_until, held_at, \
+                    close_verdict_id, close_reason, closed_at \
+             FROM qm.tasks \
+             WHERE id = $1 \
+             FOR UPDATE",
+            &[&task_id],
+        )
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "lock task aggregate for update",
+            source,
+        })?;
+    let Some(row) = row else {
+        return Err(StoreError::TaskNotFound(task_id.to_string()));
+    };
+
+    let status_raw: String = row.get(0);
+    let status = TaskStatus::parse(&status_raw)?;
+    let incarnation: i32 = row.get(1);
+    let claimed_by: String = row.get(2);
+    let claim_fencing: i64 = row.get(3);
+    let claimed_at: Option<SystemTime> = row.get(4);
+    let claim_expires_at: Option<SystemTime> = row.get(5);
+    let hold_reason: String = row.get(6);
+    let hold_by: String = row.get(7);
+    let hold_until: Option<SystemTime> = row.get(8);
+    let held_at: Option<SystemTime> = row.get(9);
+    let close_verdict_id: Option<String> = row.get(10);
+    let close_reason: String = row.get(11);
+    let closed_at: Option<SystemTime> = row.get(12);
+
+    let claim = ClaimState::from_row(claimed_by, claim_fencing, claimed_at, claim_expires_at);
+    let hold = held_at.map(|at| HoldState {
+        reason: hold_reason,
+        by_actor: hold_by,
+        until: hold_until,
+        held_at: at,
+    });
+
+    Ok(TaskAggregate {
+        id: task_id.to_string(),
+        status,
+        incarnation,
+        claim,
+        hold,
+        close_verdict_id,
+        close_reason,
+        closed_at,
+    })
+}
+
+/// Persists a validated [`TaskAggregate`] back to `qm.tasks` inside the active
+/// transaction.
+pub(crate) async fn persist_task_aggregate_tx(
+    tx: &Transaction<'_>,
+    agg: &TaskAggregate,
+    updated_at: SystemTime,
+    touch_updated_at: bool,
+) -> Result<(), StoreError> {
+    agg.assert_invariants()?;
+
+    let status_str = agg.status.as_str();
+    let claimed_by = agg.claim.holder();
+    let claim_fencing = agg.claim.fencing();
+    let claimed_at = agg.claim.claimed_at();
+    let claim_expires_at = agg.claim.expires_at();
+    let (hold_reason, hold_by, hold_until, held_at) = match &agg.hold {
+        Some(h) => (
+            h.reason.as_str(),
+            h.by_actor.as_str(),
+            h.until,
+            Some(h.held_at),
+        ),
+        None => ("", "", None, None),
+    };
+
+    if touch_updated_at {
+        tx.execute(
+            "UPDATE qm.tasks \
+             SET status = $2, \
+                 incarnation = $3, \
+                 claimed_by = $4, \
+                 claim_fencing = $5, \
+                 claimed_at = $6, \
+                 claim_expires_at = $7, \
+                 hold_reason = $8, \
+                 hold_by = $9, \
+                 hold_until = $10, \
+                 held_at = $11, \
+                 close_verdict_id = $12, \
+                 close_reason = $13, \
+                 closed_at = $14, \
+                 updated_at = $15 \
+             WHERE id = $1",
+            &[
+                &agg.id,
+                &status_str,
+                &agg.incarnation,
+                &claimed_by,
+                &claim_fencing,
+                &claimed_at,
+                &claim_expires_at,
+                &hold_reason,
+                &hold_by,
+                &hold_until,
+                &held_at,
+                &agg.close_verdict_id,
+                &agg.close_reason,
+                &agg.closed_at,
+                &updated_at,
+            ],
+        )
+        .await
+    } else {
+        tx.execute(
+            "UPDATE qm.tasks \
+             SET status = $2, \
+                 incarnation = $3, \
+                 claimed_by = $4, \
+                 claim_fencing = $5, \
+                 claimed_at = $6, \
+                 claim_expires_at = $7, \
+                 hold_reason = $8, \
+                 hold_by = $9, \
+                 hold_until = $10, \
+                 held_at = $11, \
+                 close_verdict_id = $12, \
+                 close_reason = $13, \
+                 closed_at = $14 \
+             WHERE id = $1",
+            &[
+                &agg.id,
+                &status_str,
+                &agg.incarnation,
+                &claimed_by,
+                &claim_fencing,
+                &claimed_at,
+                &claim_expires_at,
+                &hold_reason,
+                &hold_by,
+                &hold_until,
+                &held_at,
+                &agg.close_verdict_id,
+                &agg.close_reason,
+                &agg.closed_at,
+            ],
+        )
+        .await
+    }
+    .map_err(|source| StoreError::Query {
+        context: "persist task aggregate",
+        source,
+    })?;
+    Ok(())
+}
+
+/// Shared transactional lease acquisition helper used by both
+/// [`WriteStore::acquire_lease`] and single-transaction [`WriteStore::claim_file`].
+pub(crate) async fn acquire_lease_tx(
+    tx: &Transaction<'_>,
+    input: &LeaseAcquireInput,
+) -> Result<LeaseResult, StoreError> {
+    let resource = input.resource.trim().to_string();
+    if !is_valid_lease_resource(&resource) {
+        return Err(DomainError::InvalidInput(format!(
+            "resource {resource:?} must match ^[a-z][a-z0-9_.:/-]{{0,95}}$"
+        ))
+        .into());
+    }
+    let task_id = require_task_id(&input.task_id, "task id")?;
+    let ttl_seconds = input.ttl_seconds.unwrap_or(LEASE_TTL_DEFAULT_SECS);
+    validate_lease_ttl(ttl_seconds)?;
+    let purpose = input.purpose.as_deref().unwrap_or("").trim().to_string();
+    validate_lease_purpose(&purpose)?;
+    let key = match input
+        .key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(k) => {
+            if !is_valid_idempotency_key(k) {
+                return Err(DomainError::InvalidInput(format!(
+                    "key {k:?} must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$"
+                ))
+                .into());
+            }
+            Some(k.to_string())
+        }
+        None => None,
+    };
+
+    let actor = input.actor.trim().to_string();
+    let now = truncate_to_micros(input.now.unwrap_or_else(SystemTime::now));
+    let digest = match &key {
+        Some(_) => Some(lease_acquire_request_digest(
+            &resource,
+            &task_id,
+            ttl_seconds,
+            &purpose,
+        )?),
+        None => None,
+    };
+
+    // Lock ordering: always lock idempotency key before resource lock.
+    if let (Some(ref client_key), Some(ref req_digest)) = (&key, &digest) {
+        let idem_lock = advisory_lock_id(
+            "idempotency",
+            &format!("{LEASE_ACQUIRE_IDEM_FAMILY}:{client_key}"),
+        );
+        tx.execute("SELECT pg_advisory_xact_lock($1)", &[&idem_lock])
             .await
             .map_err(|source| StoreError::Query {
-                context: "lookup lease resource for release",
+                context: "acquire idempotency advisory lock",
                 source,
             })?;
 
-        let Some(res_row) = res_row else {
-            return release_superseded_lease(tx, &lease_id, &task_id).await;
-        };
+        let existing_key = tx
+            .query_opt(
+                "SELECT schema_v, request_digest, result_json::text \
+                 FROM qm.idempotency_keys \
+                 WHERE family = $1 AND client_key = $2",
+                &[&LEASE_ACQUIRE_IDEM_FAMILY, client_key],
+            )
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "read lease idempotency key",
+                source,
+            })?;
 
-        let resource: String = res_row.get(0);
+        if let Some(row) = existing_key {
+            let stored_v: i32 = row.get(0);
+            let stored_digest: String = row.get(1);
+            let raw_result: String = row.get(2);
+            if stored_v != ENVELOPE_VERSION || stored_digest != *req_digest {
+                return Err(StoreError::KeyConflict {
+                    family: LEASE_ACQUIRE_IDEM_FAMILY.to_string(),
+                    key: client_key.clone(),
+                });
+            }
+            let mut result: LeaseResult = serde_json::from_str(&raw_result).map_err(|err| {
+                DomainError::InvalidInput(format!("corrupt idempotency result json: {err}"))
+            })?;
+            result.deduped = true;
+            return Ok(result);
+        }
+    }
+
+    let res_lock = advisory_lock_id("lease", &resource);
+    tx.execute("SELECT pg_advisory_xact_lock($1)", &[&res_lock])
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "acquire lease resource advisory lock",
+            source,
+        })?;
+
+    let existing_row = tx
+        .query_opt(
+            "SELECT resource, lease_id, holder_task_id, fencing, state, purpose, ttl_seconds, \
+                    acquired_at, expires_at, renewed_at, ended_at, end_reason, actor, updated_at \
+             FROM qm.leases WHERE resource = $1 FOR UPDATE",
+            &[&resource],
+        )
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "read existing lease for acquire",
+            source,
+        })?;
+
+    let mut next_fencing = 1i64;
+    if let Some(ref row) = existing_row {
+        let existing = scan_lease(row);
+        let existing_expires_at: SystemTime = row.get(8);
+        next_fencing = existing.fencing + 1;
+
+        if existing.state == LeaseState::Held && existing_expires_at > now {
+            if existing.holder_task_id == task_id {
+                let result = LeaseResult {
+                    lease: existing,
+                    outcome: LeaseOutcome::AlreadyHeld,
+                    deduped: false,
+                };
+                if let (Some(ref client_key), Some(ref req_digest)) = (&key, &digest) {
+                    record_lease_idempotency_key(tx, client_key, req_digest, &result, now).await?;
+                }
+                return Ok(result);
+            }
+
+            return Err(StoreError::LeaseHeld(Box::new(LeaseHeldInfo {
+                resource: existing.resource,
+                lease_id: existing.lease_id,
+                holder: existing.holder_task_id,
+                expires_at: existing.expires_at,
+                purpose: existing.purpose,
+            })));
+        }
+
+        if existing.state == LeaseState::Held && existing_expires_at <= now {
+            append_event_tx(
+                tx,
+                "lease.expired",
+                "lease",
+                &resource,
+                &actor,
+                &lease_event_payload(&existing, Some(LEASE_END_TTL), Some(now)),
+                now,
+            )
+            .await?;
+        }
+    }
+
+    let lease_id = mint_protocol_id("lse")?;
+    let expires_at = truncate_to_micros(now + Duration::from_secs(ttl_seconds as u64));
+
+    let row = tx
+        .query_one(
+            "INSERT INTO qm.leases ( \
+                 resource, lease_id, holder_task_id, fencing, state, purpose, ttl_seconds, \
+                 acquired_at, expires_at, renewed_at, ended_at, end_reason, actor, updated_at \
+             ) VALUES ( \
+                 $1, $2, $3, $4, 'held', $5, $6, \
+                 $7, $8, NULL, NULL, '', $9, $7 \
+             ) \
+             ON CONFLICT (resource) DO UPDATE SET \
+                 lease_id       = EXCLUDED.lease_id, \
+                 holder_task_id = EXCLUDED.holder_task_id, \
+                 fencing        = EXCLUDED.fencing, \
+                 state          = 'held', \
+                 purpose        = EXCLUDED.purpose, \
+                 ttl_seconds    = EXCLUDED.ttl_seconds, \
+                 acquired_at    = EXCLUDED.acquired_at, \
+                 expires_at     = EXCLUDED.expires_at, \
+                 renewed_at     = NULL, \
+                 ended_at       = NULL, \
+                 end_reason     = '', \
+                 actor          = EXCLUDED.actor, \
+                 updated_at     = EXCLUDED.updated_at \
+             RETURNING resource, lease_id, holder_task_id, fencing, state, purpose, ttl_seconds, \
+                       acquired_at, expires_at, renewed_at, ended_at, end_reason, actor, updated_at",
+            &[
+                &resource,
+                &lease_id,
+                &task_id,
+                &next_fencing,
+                &purpose,
+                &ttl_seconds,
+                &now,
+                &expires_at,
+                &actor,
+            ],
+        )
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "upsert qm.leases",
+            source,
+        })?;
+
+    let lease = scan_lease(&row);
+    append_event_tx(
+        tx,
+        "lease.acquired",
+        "lease",
+        &resource,
+        &actor,
+        &lease_event_payload(&lease, None, None),
+        now,
+    )
+    .await?;
+
+    let result = LeaseResult {
+        lease,
+        outcome: LeaseOutcome::Acquired,
+        deduped: false,
+    };
+    if let (Some(ref client_key), Some(ref req_digest)) = (&key, &digest) {
+        record_lease_idempotency_key(tx, client_key, req_digest, &result, now).await?;
+    }
+
+    Ok(result)
+}
+
+/// Shared transactional lease release helper used by both
+/// [`WriteStore::release_lease`] and single-transaction
+/// [`WriteStore::release_file_claim`].
+pub(crate) async fn release_lease_tx(
+    tx: &Transaction<'_>,
+    input: &LeaseReleaseInput,
+) -> Result<LeaseResult, StoreError> {
+    let lease_id = input.lease_id.trim().to_string();
+    if !is_valid_lease_id(&lease_id) {
+        return Err(DomainError::InvalidInput(format!(
+            "lease id {lease_id:?} must match ^lse-[0-9a-f]{{12}}$"
+        ))
+        .into());
+    }
+    let task_id = require_task_id(&input.task_id, "task id")?;
+    let actor = input.actor.trim().to_string();
+    let now = truncate_to_micros(input.now.unwrap_or_else(SystemTime::now));
+
+    let res_row = tx
+        .query_opt(
+            "SELECT resource FROM qm.leases WHERE lease_id = $1",
+            &[&lease_id],
+        )
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "lookup lease resource for release",
+            source,
+        })?;
+
+    let Some(res_row) = res_row else {
+        return release_superseded_lease_tx(tx, &lease_id, &task_id).await;
+    };
+
+    let resource: String = res_row.get(0);
+    let res_lock = advisory_lock_id("lease", &resource);
+    tx.execute("SELECT pg_advisory_xact_lock($1)", &[&res_lock])
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "acquire lease resource lock for release",
+            source,
+        })?;
+
+    let row = tx
+        .query_opt(
+            "SELECT resource, lease_id, holder_task_id, fencing, state, purpose, ttl_seconds, \
+                    acquired_at, expires_at, renewed_at, ended_at, end_reason, actor, updated_at \
+             FROM qm.leases WHERE resource = $1 FOR UPDATE",
+            &[&resource],
+        )
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "lock lease row for release",
+            source,
+        })?;
+    let Some(row) = row else {
+        return release_superseded_lease_tx(tx, &lease_id, &task_id).await;
+    };
+
+    let current = scan_lease(&row);
+    if current.lease_id != lease_id {
+        return release_superseded_lease_tx(tx, &lease_id, &task_id).await;
+    }
+    if current.holder_task_id != task_id {
+        return Err(StoreError::NotAuthorized(format!(
+            "lease {lease_id} is held by {}, not {task_id}",
+            current.holder_task_id
+        )));
+    }
+
+    if current.state != LeaseState::Held {
+        return Ok(LeaseResult {
+            lease: current,
+            outcome: LeaseOutcome::AlreadyEnded,
+            deduped: false,
+        });
+    }
+
+    let current_expires_at: SystemTime = row.get(8);
+    if current_expires_at <= now {
+        let expired_row = tx
+            .query_one(
+                "UPDATE qm.leases \
+                 SET state = $2, ended_at = $3, end_reason = $4, actor = $5, updated_at = $3 \
+                 WHERE resource = $1 \
+                 RETURNING resource, lease_id, holder_task_id, fencing, state, purpose, ttl_seconds, \
+                           acquired_at, expires_at, renewed_at, ended_at, end_reason, actor, updated_at",
+                &[
+                    &resource,
+                    &LEASE_STATE_EXPIRED,
+                    &now,
+                    &LEASE_END_TTL,
+                    &actor,
+                ],
+            )
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "mark lease expired during release",
+                source,
+            })?;
+        let expired = scan_lease(&expired_row);
+        append_event_tx(
+            tx,
+            "lease.expired",
+            "lease",
+            &resource,
+            &actor,
+            &lease_event_payload(&expired, Some(LEASE_END_TTL), Some(now)),
+            now,
+        )
+        .await?;
+        return Ok(LeaseResult {
+            lease: expired,
+            outcome: LeaseOutcome::AlreadyEnded,
+            deduped: false,
+        });
+    }
+
+    let released_row = tx
+        .query_one(
+            "UPDATE qm.leases \
+             SET state = $2, ended_at = $3, end_reason = $4, actor = $5, updated_at = $3 \
+             WHERE resource = $1 \
+             RETURNING resource, lease_id, holder_task_id, fencing, state, purpose, ttl_seconds, \
+                       acquired_at, expires_at, renewed_at, ended_at, end_reason, actor, updated_at",
+            &[
+                &resource,
+                &LEASE_STATE_RELEASED,
+                &now,
+                &LEASE_END_RELEASED,
+                &actor,
+            ],
+        )
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "mark lease released",
+            source,
+        })?;
+
+    let released = scan_lease(&released_row);
+    append_event_tx(
+        tx,
+        "lease.released",
+        "lease",
+        &resource,
+        &actor,
+        &lease_event_payload(&released, Some(LEASE_END_RELEASED), Some(now)),
+        now,
+    )
+    .await?;
+
+    Ok(LeaseResult {
+        lease: released,
+        outcome: LeaseOutcome::Released,
+        deduped: false,
+    })
+}
+
+/// Releases all active (`state = 'held'`) leases held by `task_id` inside an
+/// existing close transaction and withdraws any linked `file_claim` messages.
+pub(crate) async fn release_task_leases_on_close_tx(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    actor: &str,
+    now: SystemTime,
+) -> Result<usize, StoreError> {
+    let held_rows = tx
+        .query(
+            "SELECT resource, lease_id \
+             FROM qm.leases \
+             WHERE holder_task_id = $1 AND state = $2 \
+             ORDER BY resource ASC",
+            &[&task_id, &LEASE_STATE_HELD],
+        )
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "list active leases held by closing task",
+            source,
+        })?;
+
+    let mut released_count = 0usize;
+    for r in held_rows {
+        let resource: String = r.get(0);
+        let lease_id: String = r.get(1);
         let res_lock = advisory_lock_id("lease", &resource);
         tx.execute("SELECT pg_advisory_xact_lock($1)", &[&res_lock])
             .await
             .map_err(|source| StoreError::Query {
-                context: "acquire lease resource lock for release",
+                context: "acquire lease resource lock on task close",
                 source,
             })?;
 
-        let row = tx
+        let locked = tx
             .query_opt(
                 "SELECT resource, lease_id, holder_task_id, fencing, state, purpose, ttl_seconds, \
                         acquired_at, expires_at, renewed_at, ended_at, end_reason, actor, updated_at \
@@ -2099,82 +2299,21 @@ impl WriteStore {
             )
             .await
             .map_err(|source| StoreError::Query {
-                context: "lock lease row for release",
+                context: "lock lease row on task close",
                 source,
             })?;
-        let Some(row) = row else {
-            return release_superseded_lease(tx, &lease_id, &task_id).await;
+        let Some(row) = locked else {
+            continue;
         };
-
         let current = scan_lease(&row);
-        if current.lease_id != lease_id {
-            return release_superseded_lease(tx, &lease_id, &task_id).await;
-        }
-        if current.holder_task_id != task_id {
-            tx.rollback().await.ok();
-            return Err(StoreError::NotAuthorized(format!(
-                "lease {lease_id} is held by {}, not {task_id}",
-                current.holder_task_id
-            )));
+        if current.lease_id != lease_id
+            || current.holder_task_id != task_id
+            || current.state != LeaseState::Held
+        {
+            continue;
         }
 
-        if current.state != LEASE_STATE_HELD {
-            tx.commit().await.map_err(|source| StoreError::Query {
-                context: "commit already_ended release_lease transaction",
-                source,
-            })?;
-            return Ok(LeaseResult {
-                lease: current,
-                outcome: "already_ended".to_string(),
-                deduped: false,
-            });
-        }
-
-        let current_expires_at: SystemTime = row.get(8);
-        if current_expires_at <= now {
-            let expired_row = tx
-                .query_one(
-                    "UPDATE qm.leases \
-                     SET state = $2, ended_at = $3, end_reason = $4, actor = $5, updated_at = $3 \
-                     WHERE resource = $1 \
-                     RETURNING resource, lease_id, holder_task_id, fencing, state, purpose, ttl_seconds, \
-                               acquired_at, expires_at, renewed_at, ended_at, end_reason, actor, updated_at",
-                    &[
-                        &resource,
-                        &LEASE_STATE_EXPIRED,
-                        &now,
-                        &LEASE_END_TTL,
-                        &actor,
-                    ],
-                )
-                .await
-                .map_err(|source| StoreError::Query {
-                    context: "mark lease expired during release",
-                    source,
-                })?;
-            let expired = scan_lease(&expired_row);
-            append_event_tx(
-                &tx,
-                "lease.expired",
-                "lease",
-                &resource,
-                &actor,
-                &lease_event_payload(&expired, Some(LEASE_END_TTL), Some(now)),
-                now,
-            )
-            .await?;
-            tx.commit().await.map_err(|source| StoreError::Query {
-                context: "commit expired release_lease transaction",
-                source,
-            })?;
-            return Ok(LeaseResult {
-                lease: expired,
-                outcome: "already_ended".to_string(),
-                deduped: false,
-            });
-        }
-
-        let released_row = tx
+        let updated_row = tx
             .query_one(
                 "UPDATE qm.leases \
                  SET state = $2, ended_at = $3, end_reason = $4, actor = $5, updated_at = $3 \
@@ -2191,38 +2330,64 @@ impl WriteStore {
             )
             .await
             .map_err(|source| StoreError::Query {
-                context: "mark lease released",
+                context: "release held lease on task close",
                 source,
             })?;
-
-        let released = scan_lease(&released_row);
+        let released = scan_lease(&updated_row);
         append_event_tx(
-            &tx,
+            tx,
             "lease.released",
             "lease",
             &resource,
-            &actor,
+            actor,
             &lease_event_payload(&released, Some(LEASE_END_RELEASED), Some(now)),
             now,
         )
         .await?;
 
-        tx.commit().await.map_err(|source| StoreError::Query {
-            context: "commit release_lease transaction",
-            source,
-        })?;
-
-        Ok(LeaseResult {
-            lease: released,
-            outcome: "released".to_string(),
-            deduped: false,
-        })
+        // Withdraw any linked `file_claim` messages for this lease atomically.
+        let claim_msgs = tx
+            .query(
+                "UPDATE qm.messages \
+                 SET state = $3, settled_at = $4, updated_at = $4 \
+                 WHERE kind = $1 AND lease_id = $2 AND state = $5 \
+                 RETURNING id",
+                &[
+                    &MSG_KIND_FILE_CLAIM,
+                    &lease_id,
+                    &MSG_STATE_WITHDRAWN,
+                    &now,
+                    &MSG_STATE_GRANTED,
+                ],
+            )
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "withdraw linked file_claim message on task close",
+                source,
+            })?;
+        for msg_row in claim_msgs {
+            let msg_id: String = msg_row.get(0);
+            append_event_tx(
+                tx,
+                EVENT_MESSAGE_WITHDRAWN,
+                "message",
+                &msg_id,
+                actor,
+                &json!({
+                    "kind": MSG_KIND_FILE_CLAIM,
+                    "task_id": task_id,
+                    "lease_id": lease_id,
+                    "reason": "task_closed",
+                }),
+                now,
+            )
+            .await?;
+        }
+        released_count += 1;
     }
-}
 
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
+    Ok(released_count)
+}
 
 pub(crate) async fn append_event_tx(
     tx: &Transaction<'_>,
@@ -2370,12 +2535,12 @@ async fn find_historical_lease_event(
         DomainError::InvalidInput(format!("corrupt lease event payload json: {err}"))
     })?;
 
-    let state = payload
+    let state_str = payload
         .get("state")
         .and_then(Value::as_str)
         .filter(|s| *s != LEASE_STATE_HELD)
-        .unwrap_or(LEASE_STATE_EXPIRED)
-        .to_string();
+        .unwrap_or(LEASE_STATE_EXPIRED);
+    let state = LeaseState::parse(state_str).unwrap_or(LeaseState::Expired);
     let end_reason = payload
         .get("end_reason")
         .and_then(Value::as_str)
@@ -2429,32 +2594,26 @@ async fn find_historical_lease_event(
     }))
 }
 
-async fn release_superseded_lease(
-    tx: deadpool_postgres::Transaction<'_>,
+async fn release_superseded_lease_tx(
+    tx: &Transaction<'_>,
     lease_id: &str,
     task_id: &str,
 ) -> Result<LeaseResult, StoreError> {
-    let historical = find_historical_lease_event(&tx, lease_id).await?;
+    let historical = find_historical_lease_event(tx, lease_id).await?;
     let Some(hist) = historical else {
-        tx.rollback().await.ok();
         return Err(StoreError::LeaseNotFound(format!(
             "lease {lease_id} not found"
         )));
     };
     if hist.holder_task_id != task_id {
-        tx.rollback().await.ok();
         return Err(StoreError::NotAuthorized(format!(
             "lease {lease_id} belonged to {}, not {task_id}",
             hist.holder_task_id
         )));
     }
-    tx.commit().await.map_err(|source| StoreError::Query {
-        context: "commit superseded release_lease transaction",
-        source,
-    })?;
     Ok(LeaseResult {
         lease: hist,
-        outcome: "already_ended".to_string(),
+        outcome: LeaseOutcome::AlreadyEnded,
         deduped: false,
     })
 }

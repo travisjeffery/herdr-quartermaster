@@ -5,9 +5,9 @@ use std::time::SystemTime;
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
 use qm_core::{
     format_system_time_rfc3339, is_valid_lease_resource, is_valid_task_status, require_task_id,
-    CatchupData, DomainError, Event, Lease, NeedsYouTask, OpenDecision, ScheduleEntry, ScheduleRun,
-    SchemaStatus, TableCounts, TaskClaim, TaskDependency, TaskDetail, TaskHold, TaskListFilter,
-    TaskNote, TaskSummary,
+    CatchupData, DepType, DomainError, Event, Lease, LeaseState, NeedsYouTask, OpenDecision,
+    ScheduleEntry, ScheduleRun, SchemaStatus, TableCounts, TaskClaim, TaskDependency, TaskDetail,
+    TaskHold, TaskKind, TaskListFilter, TaskNote, TaskStatus, TaskSummary, VerdictKind,
 };
 use serde_json::Value;
 use tokio_postgres::{Config as PgConfig, IsolationLevel, NoTls, Row};
@@ -468,18 +468,20 @@ impl Store {
             .into_iter()
             .map(|r| {
                 let opened_at: SystemTime = r.get(7);
-                OpenDecision {
+                let raw_status: Option<String> = r.get(3);
+                let task_status = raw_status.as_deref().map(TaskStatus::parse).transpose()?;
+                Ok(OpenDecision {
                     id: r.get(0),
                     kind: r.get(1),
                     task_id: r.get(2),
-                    task_status: r.get(3),
+                    task_status,
                     subject: r.get(4),
                     class: r.get(5),
                     question: r.get(6),
                     opened_at: format_system_time_rfc3339(opened_at),
-                }
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, StoreError>>()?;
 
         let closed_rows = tx
             .query(
@@ -860,16 +862,21 @@ pub(crate) async fn fetch_task_detail(
         .into_iter()
         .map(|r| {
             let created_at: SystemTime = r.get(5);
-            TaskDependency {
+            let raw_dep_type: String = r.get(3);
+            let raw_dep_status: Option<String> = r.get(4);
+            Ok(TaskDependency {
                 id: r.get(0),
                 depends_on: r.get(1),
                 is_external: r.get(2),
-                dep_type: r.get(3),
-                depends_on_status: r.get(4),
+                dep_type: DepType::parse(&raw_dep_type)?,
+                depends_on_status: raw_dep_status
+                    .as_deref()
+                    .map(TaskStatus::parse)
+                    .transpose()?,
                 created_at: format_system_time_rfc3339(created_at),
-            }
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, StoreError>>()?;
 
     let total_notes: i64 = tx
         .query_one(
@@ -913,7 +920,10 @@ pub(crate) async fn fetch_task_detail(
 
     let task_id: String = row.get(0);
     let title: String = row.get(1);
-    let status: String = row.get(2);
+    let status_raw: String = row.get(2);
+    let status = TaskStatus::parse(&status_raw)?;
+    let task_kind_raw: String = row.get(5);
+    let task_kind = TaskKind::parse(&task_kind_raw)?;
     let claimed_at: Option<SystemTime> = row.get(11);
     let claim_expires_at: Option<SystemTime> = row.get(12);
     let hold_reason: String = row.get(13);
@@ -935,7 +945,7 @@ pub(crate) async fn fetch_task_detail(
         &title,
         &description,
         &acceptance_criteria,
-        &status,
+        status.as_str(),
         close_verdict_id.as_deref(),
         None,
     )
@@ -962,7 +972,7 @@ pub(crate) async fn fetch_task_detail(
         status,
         priority: row.get(3),
         issue_type: row.get(4),
-        task_kind: row.get(5),
+        task_kind,
         repo: row.get(6),
         parent_id: row.get(7),
         incarnation: row.get(8),
@@ -1250,11 +1260,16 @@ fn scan_task_summary(row: &Row) -> TaskSummary {
     let created_at: SystemTime = row.get(10);
     let updated_at: SystemTime = row.get(11);
     let closed_at: Option<SystemTime> = row.get(12);
-    let close_verdict_kind: Option<String> = row.get(13);
+    let status_raw: String = row.get(2);
+    let status = TaskStatus::parse(&status_raw).unwrap_or(TaskStatus::Open);
+    let close_verdict_kind_raw: Option<String> = row.get(13);
+    let close_verdict_kind = close_verdict_kind_raw
+        .as_deref()
+        .and_then(|k| VerdictKind::parse(k).ok());
     TaskSummary {
         id: row.get(0),
         title: row.get(1),
-        status: row.get(2),
+        status,
         priority: row.get(3),
         repo: row.get(4),
         parent_id: row.get(5),
@@ -1287,12 +1302,14 @@ pub(crate) fn scan_lease(row: &Row) -> Lease {
     let renewed_at: Option<SystemTime> = row.get(9);
     let ended_at: Option<SystemTime> = row.get(10);
     let updated_at: SystemTime = row.get(13);
+    let state_raw: String = row.get(4);
+    let state = LeaseState::parse(&state_raw).unwrap_or(LeaseState::Held);
     Lease {
         resource: row.get(0),
         lease_id: row.get(1),
         holder_task_id: row.get(2),
         fencing: row.get(3),
-        state: row.get(4),
+        state,
         purpose: row.get(5),
         ttl_seconds: row.get(6),
         acquired_at: format_system_time_rfc3339(acquired_at),

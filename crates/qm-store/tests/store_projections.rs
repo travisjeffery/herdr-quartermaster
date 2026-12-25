@@ -233,7 +233,7 @@ async fn migration_0003_backfills_all_five_projections_and_verifies_parity() {
         .await
         .expect("connect writer");
     let status = writer.migrate().await.expect("apply migration 0003");
-    assert_eq!(status.versions, vec![1, 2, 3]);
+    assert_eq!(status.versions, vec![1, 2, 3, 4]);
     assert_eq!(status.max_version, CURRENT_SCHEMA_VERSION);
 
     let reader = Store::connect(cfg).await.expect("connect reader");
@@ -1112,7 +1112,7 @@ async fn ready_tasks_view_respects_external_blockers_claims_parent_holds_and_hel
         .unwrap();
     h.admin
         .execute(
-            "UPDATE qm.tasks SET claim_expires_at = now() - interval '10 minutes' WHERE id = $1",
+            "UPDATE qm.tasks SET status = 'open', claim_expires_at = now() - interval '10 minutes' WHERE id = $1",
             &[&expired_claim_open.id],
         )
         .await
