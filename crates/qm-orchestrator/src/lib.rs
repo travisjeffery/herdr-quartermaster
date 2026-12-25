@@ -9,6 +9,8 @@
 pub mod dispatch;
 pub mod gates;
 pub mod inbox_dirty;
+pub mod reconcile;
+pub mod telemetry;
 
 pub use dispatch::{
     DispatchLaunchError, DispatchLaunchOutcome, DispatchLaunchRequest, DispatchService,
@@ -21,4 +23,16 @@ pub use gates::{
 pub use inbox_dirty::{
     clear_inbox_dirty, inbox_dirty_file_path, mark_inbox_dirty, mark_inbox_dirty_default,
     read_inbox_dirty_snapshot, sync_inbox_dirty_after_drain, InboxDirtySnapshot,
+};
+pub use reconcile::{
+    compute_next_wakeup, compute_reconcile_plan, observe_snapshot, PaneSyncTarget, ReconcileAction,
+    ReconcileActionHandler, ReconcileActionKind, ReconcileActionResult, ReconcileActionStatus,
+    ReconcileConfig, ReconcileEngine, ReconcilePassReport, ReconcileSnapshot, ReconcileTrigger,
+    WatchConfig, DEFAULT_RECONCILE_ACTION_TIMEOUT, DEFAULT_RECONCILE_CONCURRENCY,
+    DEFAULT_WATCH_DEBOUNCE, DEFAULT_WATCH_POLL_INTERVAL, MAX_RECONCILE_CONCURRENCY,
+};
+pub use telemetry::{
+    clear_telemetry_state, load_telemetry_state, probe_git_progress_fingerprint,
+    record_hook_tool_telemetry, save_telemetry_state_atomic, telemetry_file_path,
+    telemetry_recently_active,
 };

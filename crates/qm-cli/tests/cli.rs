@@ -8623,3 +8623,310 @@ timeout_seconds = 30
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sprint4_reconcile_decisions_dag_and_hook_loop_guard_e2e() {
+    let Some((host, user)) =
+        scratch_socket_or_skip("sprint4_reconcile_decisions_dag_and_hook_loop_guard_e2e")
+    else {
+        return;
+    };
+    if !ensure_database(&host, &user, DEFAULT_CLI_TEST_DB)
+        .await
+        .expect("ensure cli test database")
+    {
+        return;
+    }
+
+    let mut pg_cfg = PgConfig::new();
+    pg_cfg.host(&host);
+    pg_cfg.dbname(DEFAULT_CLI_TEST_DB);
+    pg_cfg.user(&user);
+    let (admin, conn) = pg_cfg.connect(NoTls).await.expect("connect cli admin");
+    let _driver = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    admin
+        .execute("SELECT pg_advisory_lock($1)", &[&CLI_TEST_LOCK_KEY])
+        .await
+        .expect("acquire cli test lock");
+    admin
+        .batch_execute("DROP SCHEMA IF EXISTS qm CASCADE")
+        .await
+        .expect("reset qm schema");
+
+    let tmp = make_temp_dir("sprint4-e2e");
+    let state_dir = tmp.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let cfg_path = tmp.join("config.toml");
+    fs::write(
+        &cfg_path,
+        "[loop_guard]\nrepeat_window = 10\nrepeat_threshold = 3\nconsecutive_failure_threshold = 6\nmax_tool_calls = 100\n",
+    )
+    .unwrap();
+
+    let run_cli = |args: &[&str], stdin_data: Option<&str>, extra_env: &[(&str, &str)]| {
+        let mut cmd = Command::new(bin_path());
+        cmd.args(args)
+            .env("QM_PG_SOCKET", &host)
+            .env("QM_PG_DB", DEFAULT_CLI_TEST_DB)
+            .env("QM_PG_USER", &user)
+            .env("QM_CONFIG", &cfg_path)
+            .env("QM_STATE_DIR", &state_dir)
+            .env("HERDR_SOCKET_PATH", tmp.join("missing-herdr.sock"))
+            .env_remove("QUARTERMASTER_TASK")
+            .env_remove("QM_SESSION_TOKEN");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        if let Some(body) = stdin_data {
+            use std::io::Write;
+            use std::process::Stdio;
+            let mut child = cmd
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn quartermaster-rs with stdin");
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(body.as_bytes())
+                .unwrap();
+            child.wait_with_output().expect("wait child")
+        } else {
+            cmd.output().expect("run quartermaster-rs")
+        }
+    };
+
+    // Init schema first.
+    let init = run_cli(&["init"], None, &[]);
+    assert!(
+        init.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    // 1. Create tasks for DAG critical-path ready ranking + unblock cascade.
+    let leaf_out = run_cli(
+        &["create", "P2 unrelated leaf", "-p", "2", "--json"],
+        None,
+        &[],
+    );
+    assert!(leaf_out.status.success());
+    let leaf_id = serde_json::from_slice::<Value>(&leaf_out.stdout).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let blocker_out = run_cli(
+        &["create", "P3 blocker for P0", "-p", "3", "--json"],
+        None,
+        &[],
+    );
+    assert!(blocker_out.status.success());
+    let blocker_id = serde_json::from_slice::<Value>(&blocker_out.stdout).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let crit_out = run_cli(
+        &[
+            "create",
+            "P0 critical launch",
+            "-p",
+            "0",
+            "--dep",
+            &blocker_id,
+            "--json",
+        ],
+        None,
+        &[],
+    );
+    assert!(crit_out.status.success());
+    let crit_id = serde_json::from_slice::<Value>(&crit_out.stdout).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let ready_out = run_cli(&["ready", "--json"], None, &[]);
+    assert!(ready_out.status.success());
+    let ready: Value = serde_json::from_slice(&ready_out.stdout).unwrap();
+    let ready_arr = ready.as_array().unwrap();
+    assert_eq!(ready_arr[0]["id"].as_str().unwrap(), blocker_id);
+    assert_eq!(ready_arr[0]["effective_priority"].as_i64(), Some(0));
+    assert_eq!(ready_arr[1]["id"].as_str().unwrap(), leaf_id);
+
+    // Close blocker -> plain output reports "Unblocked 1 task: <crit_id>".
+    let close_out = run_cli(
+        &[
+            "close",
+            &blocker_id,
+            "--by-operator",
+            "--reason",
+            "landed prereq",
+        ],
+        None,
+        &[],
+    );
+    assert!(close_out.status.success());
+    let close_txt = String::from_utf8_lossy(&close_out.stdout);
+    assert!(
+        close_txt.contains(&format!("Unblocked 1 task: {crit_id}")),
+        "expected unblock cascade line in close output, got:\n{close_txt}"
+    );
+
+    // 2. Seed decisions and verify `decision list/show/answer/withdraw`.
+    admin
+        .execute(
+            "INSERT INTO qm.decisions (id, kind, task_id, subject, class, state, question) \
+             VALUES \
+               ('dec-aaaa11112222', 'decide', $1, 'Rollout mode', 1, 'open', 'Canary or blue-green?'), \
+               ('dec-bbbb33334444', 'proposal', NULL, 'Obsolete RFC', 2, 'open', 'Keep old hook?')",
+            &[&crit_id],
+        )
+        .await
+        .expect("seed decisions");
+
+    let list_out = run_cli(&["decision", "list", "--json"], None, &[]);
+    assert!(list_out.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&list_out.stdout)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let ans_out = run_cli(
+        &[
+            "decision",
+            "answer",
+            "dec-aaaa11112222",
+            "Use",
+            "canary",
+            "--actor",
+            "tj",
+            "--json",
+        ],
+        None,
+        &[],
+    );
+    assert!(ans_out.status.success());
+    let ans_json: Value = serde_json::from_slice(&ans_out.stdout).unwrap();
+    assert_eq!(ans_json["state"], "answered");
+    assert_eq!(ans_json["answer"], "Use canary");
+
+    let wd_out = run_cli(
+        &[
+            "decision",
+            "withdraw",
+            "dec-bbbb33334444",
+            "--reason",
+            "No longer needed",
+            "--actor",
+            "tj",
+            "--json",
+        ],
+        None,
+        &[],
+    );
+    assert!(wd_out.status.success());
+    let wd_json: Value = serde_json::from_slice(&wd_out.stdout).unwrap();
+    assert_eq!(wd_json["state"], "withdrawn");
+
+    let list_after = run_cli(&["decision", "list", "--json"], None, &[]);
+    assert!(list_after.status.success());
+    assert!(serde_json::from_slice::<Value>(&list_after.stdout)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // 3. `review start --no-dispatch` defaults max_rounds to 3.
+    let head = "1".repeat(40);
+    let rev_out = run_cli(
+        &[
+            "review",
+            "start",
+            &crit_id,
+            "--head",
+            &head,
+            "--reviewer-actor",
+            "reviewer:codex",
+            "--no-dispatch",
+            "--json",
+        ],
+        None,
+        &[],
+    );
+    assert!(
+        rev_out.status.success(),
+        "review start failed: {}",
+        String::from_utf8_lossy(&rev_out.stderr)
+    );
+    let rev_json: Value = serde_json::from_slice(&rev_out.stdout).unwrap();
+    assert_eq!(rev_json["loop_state"]["max_rounds"], 3);
+
+    // 4. `msg hook` stall/thrash detector fires on 3rd identical failing call and records `task.thrashing`.
+    let hook_stdin = r#"{"tool_name":"Bash","tool_input":{"command":"cargo test --lib"},"tool_response":{"exit_code":1}}"#;
+    for attempt in 1..=3 {
+        let out = run_cli(
+            &[
+                "msg",
+                "hook",
+                "--client",
+                "claude",
+                "--event",
+                "post-tool-use",
+                "--task",
+                &crit_id,
+                "--actor",
+                "claude",
+            ],
+            Some(hook_stdin),
+            &[],
+        );
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if attempt < 3 {
+            assert!(stdout.trim().is_empty(), "attempt {attempt} should be noop");
+        } else {
+            let parsed: Value = serde_json::from_str(stdout.trim()).unwrap();
+            let ctx = parsed["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap();
+            assert!(ctx.contains("[QUARTERMASTER LOOP GUARD]"));
+        }
+    }
+
+    let catchup_out = run_cli(&["catchup", "--json"], None, &[]);
+    assert!(catchup_out.status.success());
+    let catchup_json: Value = serde_json::from_slice(&catchup_out.stdout).unwrap();
+    assert_eq!(catchup_json["thrashing_tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(catchup_json["thrashing_tasks"][0]["task_id"], crit_id);
+
+    // 5. `reconcile --once --json` runs cleanly even when Herdr is unavailable (graceful DB settlement).
+    let rec_out = run_cli(
+        &["reconcile", "--once", "--concurrency", "4", "--json"],
+        None,
+        &[],
+    );
+    assert!(
+        rec_out.status.success(),
+        "reconcile --once failed: {}",
+        String::from_utf8_lossy(&rec_out.stderr)
+    );
+    let rec_json: Value = serde_json::from_slice(&rec_out.stdout).unwrap();
+    assert_eq!(rec_json["locked"], true);
+    assert_eq!(rec_json["concurrency"], 4);
+    assert_eq!(rec_json["thrashing_detected"], 1);
+
+    let _ = fs::remove_dir_all(&tmp);
+    let _ = admin
+        .execute("SELECT pg_advisory_unlock($1)", &[&CLI_TEST_LOCK_KEY])
+        .await;
+}

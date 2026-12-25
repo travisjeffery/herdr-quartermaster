@@ -128,6 +128,11 @@ pub fn is_valid_message_id(id: &str) -> bool {
     is_prefixed_hex12(id, "msg-")
 }
 
+/// Validates an operator decision identifier (`^dec-[0-9a-f]{12}$`).
+pub fn is_valid_decision_id(id: &str) -> bool {
+    is_prefixed_hex12(id, "dec-")
+}
+
 /// Validates a 40-character lowercase hexadecimal Git commit / context SHA.
 pub fn is_valid_head_sha(sha: &str) -> bool {
     sha.len() == 40

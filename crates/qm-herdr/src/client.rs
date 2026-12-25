@@ -1,11 +1,15 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use qm_core::{is_valid_herdr_token_key, PaneMetadata, PANE_METADATA_MAX_TOKENS};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::UnixStream;
 use tokio::time::timeout;
 
@@ -18,13 +22,206 @@ use crate::protocol::{
 
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_AGENT_START_TIMEOUT_MS: u64 = 30_000;
-const MAX_RESPONSE_LINE_BYTES: u64 = 4 * 1024 * 1024;
+pub const DEFAULT_SOCKET_POOL_SIZE: usize = 4;
+const MAX_RESPONSE_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Observability counters for [`HerdrSocketClient`]'s persistent Unix-socket pool.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HerdrPoolStats {
+    pub connects: u64,
+    pub reuses: u64,
+    pub reconnects: u64,
+    pub idle_connections: usize,
+}
+
+struct PooledSocketConn {
+    reader: BufReader<OwnedReadHalf>,
+    writer: OwnedWriteHalf,
+}
+
+struct SocketPool {
+    max_idle: usize,
+    idle: Mutex<Vec<PooledSocketConn>>,
+    connects: AtomicU64,
+    reuses: AtomicU64,
+    reconnects: AtomicU64,
+}
+
+impl SocketPool {
+    fn new(max_idle: usize) -> Self {
+        Self {
+            max_idle,
+            idle: Mutex::new(Vec::with_capacity(max_idle)),
+            connects: AtomicU64::new(0),
+            reuses: AtomicU64::new(0),
+            reconnects: AtomicU64::new(0),
+        }
+    }
+
+    fn checkout(&self) -> Option<PooledSocketConn> {
+        if self.max_idle == 0 {
+            return None;
+        }
+        let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pop()
+    }
+
+    fn checkin(&self, conn: PooledSocketConn) {
+        if self.max_idle == 0 {
+            return;
+        }
+        let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() < self.max_idle {
+            guard.push(conn);
+        }
+    }
+
+    fn stats(&self) -> HerdrPoolStats {
+        let idle_connections = self.idle.lock().unwrap_or_else(|e| e.into_inner()).len();
+        HerdrPoolStats {
+            connects: self.connects.load(Ordering::Relaxed),
+            reuses: self.reuses.load(Ordering::Relaxed),
+            reconnects: self.reconnects.load(Ordering::Relaxed),
+            idle_connections,
+        }
+    }
+}
+
+impl fmt::Debug for SocketPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let stats = self.stats();
+        f.debug_struct("SocketPool")
+            .field("max_idle", &self.max_idle)
+            .field("stats", &stats)
+            .finish()
+    }
+}
+
+enum ExchangeError {
+    Eof,
+    Transport {
+        context: String,
+        source: std::io::Error,
+    },
+    Protocol(HerdrError),
+}
+
+async fn connect_pooled(path: &Path) -> Result<PooledSocketConn, HerdrError> {
+    let stream = match UnixStream::connect(path).await {
+        Ok(s) => s,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(HerdrError::SocketNotFound(path.to_path_buf()));
+        }
+        Err(source) => {
+            return Err(HerdrError::Connect {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let (reader, writer) = stream.into_split();
+    Ok(PooledSocketConn {
+        reader: BufReader::new(reader),
+        writer,
+    })
+}
+
+async fn read_bounded_line(
+    reader: &mut BufReader<OwnedReadHalf>,
+    method: &str,
+) -> Result<String, ExchangeError> {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|source| ExchangeError::Transport {
+                context: format!("read herdr response for {method}"),
+                source,
+            })?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Err(ExchangeError::Eof);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len() + take > MAX_RESPONSE_LINE_BYTES {
+                reader.consume(take);
+                return Err(ExchangeError::Protocol(HerdrError::Protocol(format!(
+                    "herdr response for {method} exceeded {MAX_RESPONSE_LINE_BYTES} bytes"
+                ))));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        let len = available.len();
+        if buf.len() + len >= MAX_RESPONSE_LINE_BYTES {
+            reader.consume(len);
+            return Err(ExchangeError::Protocol(HerdrError::Protocol(format!(
+                "herdr response for {method} exceeded {MAX_RESPONSE_LINE_BYTES} bytes"
+            ))));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+
+    String::from_utf8(buf).map_err(|err| {
+        ExchangeError::Protocol(HerdrError::Protocol(format!(
+            "herdr response for {method} was not valid UTF-8: {err}"
+        )))
+    })
+}
+
+async fn exchange_on_conn(
+    conn: &mut PooledSocketConn,
+    method: &str,
+    payload: &[u8],
+) -> Result<Result<Value, HerdrError>, ExchangeError> {
+    conn.writer
+        .write_all(payload)
+        .await
+        .map_err(|source| ExchangeError::Transport {
+            context: format!("write herdr request {method}"),
+            source,
+        })?;
+    conn.writer
+        .flush()
+        .await
+        .map_err(|source| ExchangeError::Transport {
+            context: format!("flush herdr request {method}"),
+            source,
+        })?;
+
+    let line = read_bounded_line(&mut conn.reader, method).await?;
+    let resp: RpcResponse = serde_json::from_str(&line).map_err(|err| {
+        ExchangeError::Protocol(HerdrError::Protocol(format!(
+            "decode herdr response for {method}: {err}"
+        )))
+    })?;
+    if let Some(err) = resp.error {
+        return Ok(Err(HerdrError::Rpc {
+            method: method.to_string(),
+            code: err.code,
+            message: err.message,
+        }));
+    }
+    Ok(Ok(resp.result.unwrap_or_else(|| json!({}))))
+}
 
 /// Direct Unix-socket JSON-RPC client for Herdr's protocol 22 API.
+///
+/// Maintains a bounded persistent Unix-socket connection pool shared across
+/// clones so sweeps and concurrent reconciliation passes avoid per-RPC
+/// connect/teardown churn while transparently reconnecting if the server
+/// closes idle or single-request connections.
 #[derive(Debug, Clone)]
 pub struct HerdrSocketClient {
     socket_path: PathBuf,
     default_timeout: Duration,
+    pool: Arc<SocketPool>,
 }
 
 impl HerdrSocketClient {
@@ -32,6 +229,7 @@ impl HerdrSocketClient {
         Self {
             socket_path: socket_path.into(),
             default_timeout: DEFAULT_RPC_TIMEOUT,
+            pool: Arc::new(SocketPool::new(DEFAULT_SOCKET_POOL_SIZE)),
         }
     }
 
@@ -46,12 +244,24 @@ impl HerdrSocketClient {
         self
     }
 
+    /// Configures the maximum number of idle persistent Unix-socket connections
+    /// kept in the pool (`0` disables pooling and opens a fresh socket per RPC).
+    pub fn with_pool_size(mut self, max_idle: usize) -> Self {
+        self.pool = Arc::new(SocketPool::new(max_idle));
+        self
+    }
+
+    pub fn pool_stats(&self) -> HerdrPoolStats {
+        self.pool.stats()
+    }
+
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
 
     /// Sends one line-delimited JSON-RPC request to the Herdr Unix socket and
-    /// returns the decoded `result` JSON value.
+    /// returns the decoded `result` JSON value, reusing a pooled persistent
+    /// connection when available and transparently reconnecting on stale EOF.
     pub async fn call(
         &self,
         method: &str,
@@ -65,71 +275,54 @@ impl HerdrSocketClient {
         };
         let path = self.socket_path.clone();
         let method_owned = method.to_string();
+        let pool = Arc::clone(&self.pool);
+
+        let req = RpcRequest {
+            id: RPC_CLIENT_ID,
+            method: &method_owned,
+            params,
+        };
+        let mut payload = serde_json::to_vec(&req)
+            .map_err(|err| HerdrError::Protocol(format!("encode {method_owned}: {err}")))?;
+        payload.push(b'\n');
 
         timeout(effective_timeout, async move {
-            let stream = match UnixStream::connect(&path).await {
-                Ok(s) => s,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(HerdrError::SocketNotFound(path));
+            // 1. Try a pooled persistent connection first.
+            if let Some(mut conn) = pool.checkout() {
+                match exchange_on_conn(&mut conn, &method_owned, &payload).await {
+                    Ok(rpc_result) => {
+                        pool.reuses.fetch_add(1, Ordering::Relaxed);
+                        pool.checkin(conn);
+                        return rpc_result;
+                    }
+                    Err(ExchangeError::Eof | ExchangeError::Transport { .. }) => {
+                        // Server closed an idle or single-request socket; drop
+                        // the stale connection and reconnect cleanly once.
+                        pool.reconnects.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(ExchangeError::Protocol(err)) => {
+                        // Do not return a desynchronized stream to the pool.
+                        return Err(err);
+                    }
                 }
-                Err(source) => {
-                    return Err(HerdrError::Connect { path, source });
+            }
+
+            // 2. Connect fresh and execute the RPC.
+            let mut conn = connect_pooled(&path).await?;
+            pool.connects.fetch_add(1, Ordering::Relaxed);
+            match exchange_on_conn(&mut conn, &method_owned, &payload).await {
+                Ok(rpc_result) => {
+                    pool.checkin(conn);
+                    rpc_result
                 }
-            };
-
-            let (reader, mut writer) = stream.into_split();
-            let req = RpcRequest {
-                id: RPC_CLIENT_ID,
-                method: &method_owned,
-                params,
-            };
-            let mut payload = serde_json::to_vec(&req)
-                .map_err(|err| HerdrError::Protocol(format!("encode {method_owned}: {err}")))?;
-            payload.push(b'\n');
-
-            writer
-                .write_all(&payload)
-                .await
-                .map_err(|source| HerdrError::Io {
-                    context: format!("write herdr request {method_owned}"),
-                    source,
-                })?;
-            writer.flush().await.map_err(|source| HerdrError::Io {
-                context: format!("flush herdr request {method_owned}"),
-                source,
-            })?;
-
-            let mut limited = BufReader::new(reader.take(MAX_RESPONSE_LINE_BYTES));
-            let mut line = String::new();
-            let n = limited
-                .read_line(&mut line)
-                .await
-                .map_err(|source| HerdrError::Io {
-                    context: format!("read herdr response for {method_owned}"),
-                    source,
-                })?;
-            if n == 0 {
-                return Err(HerdrError::Protocol(format!(
+                Err(ExchangeError::Eof) => Err(HerdrError::Protocol(format!(
                     "herdr closed socket before responding to {method_owned}"
-                )));
+                ))),
+                Err(ExchangeError::Transport { context, source }) => {
+                    Err(HerdrError::Io { context, source })
+                }
+                Err(ExchangeError::Protocol(err)) => Err(err),
             }
-            if !line.ends_with('\n') && n as u64 >= MAX_RESPONSE_LINE_BYTES {
-                return Err(HerdrError::Protocol(format!(
-                    "herdr response for {method_owned} exceeded {MAX_RESPONSE_LINE_BYTES} bytes"
-                )));
-            }
-
-            let resp: RpcResponse = serde_json::from_str(&line).map_err(|err| {
-                HerdrError::Protocol(format!("decode herdr response for {method_owned}: {err}"))
-            })?;
-            if let Some(err) = resp.error {
-                return Err(HerdrError::Rpc {
-                    method: method_owned,
-                    code: err.code,
-                    message: err.message,
-                });
-            }
-            Ok(resp.result.unwrap_or_else(|| json!({})))
         })
         .await
         .map_err(|_| HerdrError::Timeout {

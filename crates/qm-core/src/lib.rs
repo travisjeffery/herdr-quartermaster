@@ -8,8 +8,11 @@
 pub mod cleanup;
 pub mod close;
 pub mod config;
+pub mod dag;
+pub mod decisions;
 pub mod envelope;
 pub mod error;
+pub mod failure;
 pub mod ids;
 pub mod messages;
 pub mod models;
@@ -21,6 +24,7 @@ pub mod schedules;
 pub mod session;
 pub mod state;
 pub mod submit;
+pub mod telemetry;
 pub mod time;
 
 pub use cleanup::{
@@ -56,38 +60,45 @@ pub use config::{
     is_branch_for_task, is_verify_agent_name_for_task, parse_cleanup_idle_grace,
     reviewer_agent_name_for_task, sanitize_slug, sanitize_worktree_branch, set_model_arg,
     short_title, split_schedule_acceptance, validate_agent_kind, AgentSection, CleanupSection,
-    ConfigCheck, ProfileEntry, ProfileGroup, QmConfig, ReviewGateCommand, ReviewGateSection,
-    RoleSection, ScheduleConfig, StoreSection, WorktreesSection, DEFAULT_BASE_BRANCH,
-    DEFAULT_WORKER_AGENT,
+    ConfigCheck, LoopGuardSection, ProfileEntry, ProfileGroup, QmConfig, ReviewGateCommand,
+    ReviewGateSection, RoleSection, ScheduleConfig, StoreSection, WorktreesSection,
+    DEFAULT_BASE_BRANCH, DEFAULT_WORKER_AGENT,
+};
+pub use dag::{DagAnomalies, DagBlockEdge, DagTaskNode, RankedReadyTask, TaskDag, UnblockCascade};
+pub use decisions::{
+    require_decision_id, validate_decision_text, AnswerDecisionInput, Decision,
+    WithdrawDecisionInput, DECISION_MAX_ACTOR_CHARS, DECISION_MAX_ANSWER_CHARS,
+    DECISION_MAX_VIA_CHARS, EVENT_DECISION_ANSWERED, EVENT_DECISION_WITHDRAWN,
 };
 pub use envelope::{canonical_sha256, sha256_hex, VersionedEnvelope, ENVELOPE_VERSION};
 pub use error::DomainError;
+pub use failure::{FailureClass, RemediationAction, RemediationPolicy};
 pub use ids::{
     advisory_lock_id, clean_labels, clean_posix_path, file_claim_resource, generate_task_id,
-    is_valid_head_sha, is_valid_idempotency_key, is_valid_lease_id, is_valid_lease_resource,
-    is_valid_message_id, is_valid_schedule_name, is_valid_verdict_id, mint_protocol_id,
-    require_task_id, short_id_with_rng, valid_task_id, EXTERNAL_DEP_PREFIX, TASK_ID_ATTEMPTS,
-    TASK_ID_PREFIX, TASK_SHORT_ID_LEN,
+    is_valid_decision_id, is_valid_head_sha, is_valid_idempotency_key, is_valid_lease_id,
+    is_valid_lease_resource, is_valid_message_id, is_valid_schedule_name, is_valid_verdict_id,
+    mint_protocol_id, require_task_id, short_id_with_rng, valid_task_id, EXTERNAL_DEP_PREFIX,
+    TASK_ID_ATTEMPTS, TASK_ID_PREFIX, TASK_SHORT_ID_LEN,
 };
 pub use messages::{
     file_claim_lease_fields, format_broadcast_note, format_doorbell_pointer,
     is_hook_steerable_agent_kind, is_valid_message_kind, normalize_file_claim_path,
-    project_effective_state, render_hook_noop, render_hook_output, render_steer_context,
-    require_message_id, validate_message_text, validate_within_bounds, ActiveFileClaim,
-    AnswerMessageInput, AskQuestionInput, BroadcastInput, DoorbellOutcome, FileClaimInput,
-    FileClaimResult, HandoffInput, HookClient, HookEvent, HookRenderOutput, InboxDirtyLevel,
-    InterfaceProposalInput, Message, PickupHandoffInput, PrimeSiblingInbox, ReleaseFileClaimInput,
-    SendTellInput, SettleMessagesReport, SiblingActivityItem, SteerDrainResult, SteerItem,
-    BROADCAST_DEFAULT_TTL_SECS, BROADCAST_MAX_TTL_SECS, BROADCAST_MIN_TTL_SECS,
-    BROADCAST_NOTE_PREFIX, DEFAULT_PRIME_SIBLING_LIMIT, EVENT_MESSAGE_ACKNOWLEDGED,
-    EVENT_MESSAGE_ANSWERED, EVENT_MESSAGE_DEFAULTED, EVENT_MESSAGE_EXPIRED,
-    EVENT_MESSAGE_HOOK_DELIVERED, EVENT_MESSAGE_PICKED_UP, EVENT_MESSAGE_SENT,
-    EVENT_MESSAGE_WITHDRAWN, FILE_CLAIM_DEFAULT_TTL_SECS, FILE_CLAIM_MAX_PATH_CHARS,
-    HANDOFF_DEFAULT_WITHIN_SECS, HANDOFF_MAX_WITHIN_SECS, INBOX_DIRTY_DIR_NAME, INBOX_DIRTY_NORMAL,
-    INBOX_DIRTY_URGENT, MESSAGE_MAX_ANSWER_CHARS, MESSAGE_MAX_BODY_CHARS,
-    MESSAGE_MAX_DEFAULT_CHARS, MSG_KIND_BROADCAST, MSG_KIND_FILE_CLAIM, MSG_KIND_HANDOFF,
-    MSG_KIND_INTERFACE_PROPOSAL, MSG_KIND_QUESTION, MSG_KIND_REVIEW_QUESTION, MSG_KIND_TELL,
-    MSG_META_ANSWER_HOOK_DELIVERED_BY_TASK, MSG_META_ANSWER_URGENT,
+    project_effective_state, render_hook_noop, render_hook_output, render_hook_output_with_warning,
+    render_steer_context, require_message_id, validate_message_text, validate_within_bounds,
+    ActiveFileClaim, AnswerMessageInput, AskQuestionInput, BroadcastInput, DoorbellOutcome,
+    FileClaimInput, FileClaimResult, HandoffInput, HookClient, HookEvent, HookRenderOutput,
+    InboxDirtyLevel, InterfaceProposalInput, Message, PickupHandoffInput, PrimeSiblingInbox,
+    ReleaseFileClaimInput, SendTellInput, SettleMessagesReport, SiblingActivityItem,
+    SteerDrainResult, SteerItem, BROADCAST_DEFAULT_TTL_SECS, BROADCAST_MAX_TTL_SECS,
+    BROADCAST_MIN_TTL_SECS, BROADCAST_NOTE_PREFIX, DEFAULT_PRIME_SIBLING_LIMIT,
+    EVENT_MESSAGE_ACKNOWLEDGED, EVENT_MESSAGE_ANSWERED, EVENT_MESSAGE_DEFAULTED,
+    EVENT_MESSAGE_EXPIRED, EVENT_MESSAGE_HOOK_DELIVERED, EVENT_MESSAGE_PICKED_UP,
+    EVENT_MESSAGE_SENT, EVENT_MESSAGE_WITHDRAWN, FILE_CLAIM_DEFAULT_TTL_SECS,
+    FILE_CLAIM_MAX_PATH_CHARS, HANDOFF_DEFAULT_WITHIN_SECS, HANDOFF_MAX_WITHIN_SECS,
+    INBOX_DIRTY_DIR_NAME, INBOX_DIRTY_NORMAL, INBOX_DIRTY_URGENT, MESSAGE_MAX_ANSWER_CHARS,
+    MESSAGE_MAX_BODY_CHARS, MESSAGE_MAX_DEFAULT_CHARS, MSG_KIND_BROADCAST, MSG_KIND_FILE_CLAIM,
+    MSG_KIND_HANDOFF, MSG_KIND_INTERFACE_PROPOSAL, MSG_KIND_QUESTION, MSG_KIND_REVIEW_QUESTION,
+    MSG_KIND_TELL, MSG_META_ANSWER_HOOK_DELIVERED_BY_TASK, MSG_META_ANSWER_URGENT,
     MSG_META_HOOK_DELIVERED_BY_TASK, MSG_META_URGENT, MSG_STATE_ACKNOWLEDGED, MSG_STATE_ANSWERED,
     MSG_STATE_DEFAULTED, MSG_STATE_EXPIRED, MSG_STATE_GRANTED, MSG_STATE_OPEN, MSG_STATE_PICKED_UP,
     MSG_STATE_WITHDRAWN, QUESTION_DEFAULT_WITHIN_SECS, QUESTION_MAX_WITHIN_SECS,
@@ -135,14 +146,14 @@ pub use review::{
     AwaitingAttestationTask, RequestReviewInput, RequestReviewOutcome, RequestReviewResult,
     ReviewAskInput, ReviewAskResult, ReviewFinding, ReviewLoop, ReviewLoopSummary, ReviewRound,
     ReviewVerdictInput, ReviewVerdictNote, ReviewVerdictResult, DEFAULT_REVIEWER_ROLE,
-    ESCALATION_AWAITING_ATTESTATION, EVENT_REVIEW_ESCALATED, EVENT_REVIEW_REQUESTED,
-    EVENT_REVIEW_VERDICT, REVIEW_ESCALATED_NOTE_PREFIX, REVIEW_QUESTION_NOTE_PREFIX,
-    REVIEW_REQUEST_NOTE_PREFIX, REVIEW_STATE_CAN_MERGE, REVIEW_STATE_CHANGES_REQUESTED,
-    REVIEW_STATE_ESCALATED, REVIEW_STATE_PENDING, REVIEW_VERDICT_CANNOT_MERGE,
-    REVIEW_VERDICT_CAN_MERGE, REVIEW_VERDICT_NOTE_PREFIX, ROUTE_RESULT_ATTESTED_CLOSED,
-    ROUTE_RESULT_AWAITING_ATTESTATION, ROUTE_RESULT_CHANGES_REQUESTED,
-    ROUTE_RESULT_ESCALATED_MAX_ROUNDS, ROUTE_RESULT_GATE_FAILED, ROUTE_RESULT_STANDING_FAILURE,
-    ROUTE_RESULT_VERIFIED_CLOSED, ROUTE_RESULT_WEAK_CRITERIA,
+    DEFAULT_REVIEW_MAX_ROUNDS, ESCALATION_AWAITING_ATTESTATION, EVENT_REVIEW_ESCALATED,
+    EVENT_REVIEW_REQUESTED, EVENT_REVIEW_VERDICT, REVIEW_ESCALATED_NOTE_PREFIX,
+    REVIEW_QUESTION_NOTE_PREFIX, REVIEW_REQUEST_NOTE_PREFIX, REVIEW_STATE_CAN_MERGE,
+    REVIEW_STATE_CHANGES_REQUESTED, REVIEW_STATE_ESCALATED, REVIEW_STATE_PENDING,
+    REVIEW_VERDICT_CANNOT_MERGE, REVIEW_VERDICT_CAN_MERGE, REVIEW_VERDICT_NOTE_PREFIX,
+    ROUTE_RESULT_ATTESTED_CLOSED, ROUTE_RESULT_AWAITING_ATTESTATION,
+    ROUTE_RESULT_CHANGES_REQUESTED, ROUTE_RESULT_ESCALATED_MAX_ROUNDS, ROUTE_RESULT_GATE_FAILED,
+    ROUTE_RESULT_STANDING_FAILURE, ROUTE_RESULT_VERIFIED_CLOSED, ROUTE_RESULT_WEAK_CRITERIA,
 };
 pub use runtime::{Clock, IdSource, RandomIdSource, SystemClock};
 pub use schedules::{
@@ -169,6 +180,13 @@ pub use submit::{
     EvidenceArtifact, EvidenceArtifactKind, GateSuiteReport, RecordEvidenceArtifactInput,
     SubmitTaskInput, TaskSubmission, EVENT_REVIEW_GATE_FAILED, EVENT_REVIEW_GATE_PASSED,
     EVENT_TASK_SUBMITTED, MAX_ARTIFACT_SNIPPET_BYTES,
+};
+pub use telemetry::{
+    evaluate_hook_telemetry, hash_tool_call, parse_hook_stdin_sample, should_probe_git_progress,
+    HookToolSample, LoopGuardConfig, LoopGuardDecision, TaskTelemetryState, TaskThrashAlert,
+    ThrashReason, ToolCallFingerprint, DEFAULT_LOOP_GUARD_CONSECUTIVE_FAILURES,
+    DEFAULT_LOOP_GUARD_MAX_TOOL_CALLS, DEFAULT_LOOP_GUARD_REPEAT_THRESHOLD,
+    DEFAULT_LOOP_GUARD_REPEAT_WINDOW, EVENT_TASK_THRASHING, TELEMETRY_DIR_NAME, TELEMETRY_RING_LEN,
 };
 pub use time::{
     format_system_time_rfc3339, parse_duration_seconds, parse_rfc3339_utc,

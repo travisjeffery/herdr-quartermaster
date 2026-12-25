@@ -154,9 +154,10 @@ pub fn render_tasks(tasks: &[TaskSummary]) -> String {
         let status = format_task_status_col(t);
         let repo = t.repo.as_deref().unwrap_or("-");
         let claim = format_claim_col(t);
+        let dag_hint = format_dag_scheduling_hint(t);
         let _ = writeln!(
             out,
-            "{:<id_w$}  P{:<2}  {:<status_w$}  {:<repo_w$}  {:<claim_w$}  {}",
+            "{:<id_w$}  P{:<2}  {:<status_w$}  {:<repo_w$}  {:<claim_w$}  {}{dag_hint}",
             t.id,
             t.priority,
             status,
@@ -167,6 +168,30 @@ pub fn render_tasks(tasks: &[TaskSummary]) -> String {
     }
     let _ = writeln!(out, "\n{} task(s)", tasks.len());
     out
+}
+
+fn format_dag_scheduling_hint(t: &TaskSummary) -> String {
+    let mut parts = Vec::new();
+    if let Some(eff) = t.effective_priority {
+        if eff < t.priority {
+            parts.push(format!("eff=P{eff}"));
+        }
+    }
+    if let Some(cp) = t.critical_path_depth {
+        if cp > 1 {
+            parts.push(format!("cp={cp}"));
+        }
+    }
+    if let Some(unblocks) = t.unblocks_count {
+        if unblocks > 0 {
+            parts.push(format!("unblocks={unblocks}"));
+        }
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("  [{}]", parts.join(", "))
+    }
 }
 
 fn format_task_status_col(t: &TaskSummary) -> String {
@@ -449,7 +474,7 @@ pub fn render_catchup(data: &CatchupData) -> String {
     if !data.other_open_decisions.is_empty() {
         let _ = writeln!(
             out,
-            "\nOther open decisions ({}):",
+            "\nOther open decisions ({}) [resolve with `quartermaster-rs decision answer|withdraw <id>`]:",
             data.other_open_decisions_count
         );
         for dec in &data.other_open_decisions {
@@ -466,6 +491,25 @@ pub fn render_catchup(data: &CatchupData) -> String {
                 task,
                 status,
                 truncate(&single_line(&dec.question), 100)
+            );
+        }
+    }
+
+    if !data.thrashing_tasks.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nThrashing workers ({}) [hook loop guard]:",
+            data.thrashing_tasks.len()
+        );
+        for alert in &data.thrashing_tasks {
+            let _ = writeln!(
+                out,
+                "  {}  [{}]  calls={}  consec_fail={}  {}",
+                alert.task_id,
+                alert.reason_code,
+                alert.tool_calls_total,
+                alert.consecutive_failures,
+                truncate(&single_line(&alert.summary), 110)
             );
         }
     }
@@ -1328,6 +1372,96 @@ pub fn render_close_result(res: &CloseResult) -> String {
             }
         }
     }
+    if res.closed && !res.unblocked_task_ids.is_empty() {
+        let noun = if res.unblocked_task_ids.len() == 1 {
+            "task"
+        } else {
+            "tasks"
+        };
+        let _ = writeln!(
+            out,
+            "Unblocked {} {noun}: {}",
+            res.unblocked_task_ids.len(),
+            res.unblocked_task_ids.join(", ")
+        );
+    }
+    if res.closed && !res.open_child_ids.is_empty() {
+        let noun = if res.open_child_ids.len() == 1 {
+            "child"
+        } else {
+            "children"
+        };
+        let _ = writeln!(
+            out,
+            "Warning: {} open {noun} still active under {}: {}",
+            res.open_child_ids.len(),
+            res.task_id,
+            res.open_child_ids.join(", ")
+        );
+    }
+    out
+}
+
+pub fn render_decision(dec: &qm_store::Decision) -> String {
+    let mut out = String::new();
+    let task_part = match (&dec.task_id, dec.task_status) {
+        (Some(tid), Some(st)) => format!("  task={tid} ({st})"),
+        (Some(tid), None) => format!("  task={tid}"),
+        (None, _) => String::new(),
+    };
+    let _ = writeln!(
+        out,
+        "{}  [{}]  state={}{task_part}",
+        dec.id, dec.kind, dec.state
+    );
+    if !dec.subject.is_empty() {
+        let _ = writeln!(out, "  subject:  {}", single_line(&dec.subject));
+    }
+    if !dec.question.is_empty() {
+        let _ = writeln!(out, "  question: {}", single_line(&dec.question));
+    }
+    if !dec.answer.is_empty() {
+        let label = if dec.state == qm_store::DecisionState::Withdrawn {
+            "reason"
+        } else {
+            "answer"
+        };
+        let _ = writeln!(out, "  {label:<8}: {}", single_line(&dec.answer));
+    }
+    if !dec.answered_by.is_empty() {
+        let via = if dec.via.is_empty() {
+            String::new()
+        } else {
+            format!(" via {}", dec.via)
+        };
+        let _ = writeln!(out, "  by:       {}{via}", dec.answered_by);
+    }
+    let _ = writeln!(out, "  opened:   {}", dec.opened_at);
+    if let Some(ref resolved) = dec.resolved_at {
+        let _ = writeln!(out, "  resolved: {resolved}");
+    }
+    out
+}
+
+pub fn render_decisions_list(decisions: &[qm_store::Decision]) -> String {
+    if decisions.is_empty() {
+        return "No decisions found.\n".to_string();
+    }
+    let mut out = String::new();
+    for dec in decisions {
+        let task = dec.task_id.as_deref().unwrap_or("-");
+        let summary = if !dec.question.is_empty() {
+            truncate(&single_line(&dec.question), 90)
+        } else {
+            truncate(&single_line(&dec.subject), 90)
+        };
+        let _ = writeln!(
+            out,
+            "{}  {:<9}  [{:<8}]  task={:<10}  {}",
+            dec.id, dec.state, dec.kind, task, summary
+        );
+    }
+    let _ = writeln!(out, "\n{} decision(s)", decisions.len());
     out
 }
 
@@ -3683,5 +3817,75 @@ mod tests {
         assert!(tight.contains("## Acceptance criteria"));
         assert!(tight.contains("quartermaster-rs notes t-bud001"));
         assert!(tight.len() < full.len());
+    }
+
+    #[test]
+    fn render_close_result_reports_unblocked_tasks_and_open_children() {
+        let res = CloseResult {
+            task_id: "t-done01".to_string(),
+            closed: true,
+            outcome: CloseOutcome::Operator,
+            status: TaskStatus::Closed,
+            verdict: None,
+            evaluation: None,
+            pending_attestation: None,
+            event_id: Some("evt-0123456789ab".to_string()),
+            note_seq: None,
+            unblocked_task_ids: vec!["t-abc123".to_string(), "t-def456".to_string()],
+            open_child_ids: vec!["t-ch0001".to_string()],
+        };
+        let rendered = render_close_result(&res);
+        assert!(rendered.contains("Unblocked 2 tasks: t-abc123, t-def456"));
+        assert!(rendered.contains("Warning: 1 open child still active under t-done01: t-ch0001"));
+    }
+
+    #[test]
+    fn render_tasks_shows_dag_critical_path_hints_and_render_decision_formats_resolved() {
+        let task = TaskSummary {
+            id: "t-blk001".to_string(),
+            title: "Unblock critical path".to_string(),
+            status: TaskStatus::Open,
+            priority: 3,
+            repo: Some("demo".to_string()),
+            parent_id: None,
+            claimed_by: String::new(),
+            claim_fencing: 0,
+            held: false,
+            hold_until: None,
+            created_at: "2026-12-25T10:00:00Z".to_string(),
+            updated_at: "2026-12-25T10:00:00Z".to_string(),
+            closed_at: None,
+            close_verdict_kind: None,
+            effective_priority: Some(0),
+            critical_path_depth: Some(4),
+            unblocks_count: Some(2),
+        };
+        let tasks_out = render_tasks(&[task]);
+        assert!(tasks_out.contains("[eff=P0, cp=4, unblocks=2]"));
+
+        let dec = qm_store::Decision {
+            id: "dec-0123456789ab".to_string(),
+            kind: "decide".to_string(),
+            task_id: Some("t-blk001".to_string()),
+            task_status: Some(TaskStatus::Open),
+            subject: "Schema choice".to_string(),
+            class: 1,
+            state: qm_store::DecisionState::Answered,
+            question: "Proceed?".to_string(),
+            answer: "Yes, proceed".to_string(),
+            answered_by: "tj".to_string(),
+            via: "cli".to_string(),
+            opened_at: "2026-12-25T10:00:00Z".to_string(),
+            resolved_at: Some("2026-12-25T10:05:00Z".to_string()),
+            deadline_fired_at: None,
+            deadline_outcome: String::new(),
+            deadline_canceled_at: None,
+            deadline_canceled_by: String::new(),
+        };
+        let dec_out = render_decision(&dec);
+        assert!(dec_out.contains("dec-0123456789ab"));
+        assert!(dec_out.contains("state=answered"));
+        assert!(dec_out.contains("Yes, proceed"));
+        assert!(dec_out.contains("tj via cli"));
     }
 }

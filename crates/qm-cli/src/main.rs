@@ -8,6 +8,7 @@ mod cleanup;
 mod dispatch;
 mod herdr_metadata;
 mod messages;
+mod reconcile;
 mod render;
 mod review;
 mod schedules;
@@ -17,7 +18,7 @@ use std::fs;
 use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use clap::{Parser, Subcommand};
 use cleanup::{execute_cleanup_sweep, execute_cleanup_task, run_post_close_cleanup, CleanupStore};
@@ -31,43 +32,48 @@ use herdr_metadata::{
     HerdrSortMode,
 };
 use messages::{
-    execute_answer_message, execute_ask_question, execute_broadcast, execute_claim_file,
-    execute_handoff, execute_msg_hook, execute_pickup_handoff, execute_propose_interface,
-    execute_release_file_claim, execute_send_tell, read_inbox_dirty_snapshot,
-    sync_inbox_dirty_after_drain,
+    clear_telemetry_state, execute_answer_message, execute_ask_question, execute_broadcast,
+    execute_claim_file, execute_handoff, execute_msg_hook_with_options, execute_pickup_handoff,
+    execute_propose_interface, execute_release_file_claim, execute_send_tell,
+    read_inbox_dirty_snapshot, sync_inbox_dirty_after_drain,
 };
 use qm_herdr::{inspect_git_worktree_state_async, SocketHerdrBackend};
+use qm_orchestrator::{
+    ReconcileConfig, WatchConfig, DEFAULT_RECONCILE_ACTION_TIMEOUT, DEFAULT_RECONCILE_CONCURRENCY,
+    DEFAULT_WATCH_DEBOUNCE, DEFAULT_WATCH_POLL_INTERVAL,
+};
 use qm_store::{
     build_evaluation_skeleton, check_config, default_config_path, default_schedules_dir,
     default_state_dir, is_valid_head_sha, is_valid_task_status, load_config_from_path,
     parse_attestation_json, parse_cleanup_idle_grace, parse_duration_seconds,
     parse_evaluation_json, parse_timestamp_or_duration, resolve_repo_path, resolve_worktree_root,
-    validate_writable_status, AnswerMessageInput, AskQuestionInput, AttestCloseInput,
-    BroadcastInput, ClaimTaskInput, CleanupTrigger, CloseResult, ConnectConfig, CreateTaskInput,
-    DispatchMode, DomainError, EvaluateCloseInput, FileClaimInput, HandoffInput, HookClient,
-    HookEvent, InterfaceProposalInput, LeaseAcquireInput, LeaseReleaseInput, LeaseRenewInput,
-    OperatorCloseInput, PickupHandoffInput, QmConfig, ReleaseFileClaimInput, ReviewAskInput,
-    ReviewVerdictInput, SendTellInput, SetHoldInput, Store, StoreError, SubmitTaskInput,
-    TaskCleanupReport, TaskListFilter, UnclaimTaskInput, WeakCriteriaCloseInput, WeakCriteriaInput,
-    WorkerIdentity, WriteStore, DEFAULT_PG_DB, DEFAULT_PRIME_BUDGET_CHARS,
-    DEFAULT_PRIME_NOTES_LIMIT, DEFAULT_REVIEWER_ROLE, MAX_CLOSE_INPUT_BYTES, QM_CONFIG_ENV,
-    QM_SESSION_TOKEN_ENV, QM_WORKER_TASK_ENV,
+    validate_writable_status, AnswerDecisionInput, AnswerMessageInput, AskQuestionInput,
+    AttestCloseInput, BroadcastInput, ClaimTaskInput, CleanupTrigger, CloseResult, ConnectConfig,
+    CreateTaskInput, DispatchMode, DomainError, EvaluateCloseInput, FileClaimInput, HandoffInput,
+    HookClient, HookEvent, InterfaceProposalInput, LeaseAcquireInput, LeaseReleaseInput,
+    LeaseRenewInput, OperatorCloseInput, PickupHandoffInput, QmConfig, ReleaseFileClaimInput,
+    ReviewAskInput, ReviewVerdictInput, SendTellInput, SetHoldInput, Store, StoreError,
+    SubmitTaskInput, TaskCleanupReport, TaskListFilter, UnclaimTaskInput, WeakCriteriaCloseInput,
+    WeakCriteriaInput, WithdrawDecisionInput, WorkerIdentity, WriteStore, DEFAULT_PG_DB,
+    DEFAULT_PRIME_BUDGET_CHARS, DEFAULT_PRIME_NOTES_LIMIT, DEFAULT_REVIEWER_ROLE,
+    MAX_CLOSE_INPUT_BYTES, QM_CONFIG_ENV, QM_SESSION_TOKEN_ENV, QM_WORKER_TASK_ENV,
 };
+use reconcile::{execute_reconcile_once, execute_reconcile_watch, render_reconcile_pass_report};
 use render::{
     build_workflow_prime, render_added_note, render_catchup, render_claimed, render_cleanup_report,
-    render_cleanup_sweep_report, render_close_result, render_created_task, render_dep_change,
-    render_dispatch_output, render_doctor, render_events, render_file_claim_result,
-    render_focus_output, render_hold_clear, render_hold_set, render_hold_show, render_holds,
-    render_import, render_init, render_label_change, render_lease_line, render_lease_result,
-    render_leases, render_message_detail, render_message_output, render_messages_list,
-    render_notes_list, render_post_close_cleanup, render_prime_with_budget,
-    render_review_ask_output, render_review_loop_detail, render_review_loop_summaries,
-    render_review_start_output, render_review_verdict_output, render_schedule_reconcile,
-    render_schedules, render_settle_report, render_status_change, render_steer_drain_result,
-    render_submission, render_task_detail, render_tasks, render_unclaimed,
-    render_verification_state, render_verify_prime, render_workflow_prime, DepChangeOutput,
-    DoctorConnection, DoctorReport, HoldClearOutput, LabelChangeOutput, TaskClaimOutput,
-    TaskStatusOutput,
+    render_cleanup_sweep_report, render_close_result, render_created_task, render_decision,
+    render_decisions_list, render_dep_change, render_dispatch_output, render_doctor, render_events,
+    render_file_claim_result, render_focus_output, render_hold_clear, render_hold_set,
+    render_hold_show, render_holds, render_import, render_init, render_label_change,
+    render_lease_line, render_lease_result, render_leases, render_message_detail,
+    render_message_output, render_messages_list, render_notes_list, render_post_close_cleanup,
+    render_prime_with_budget, render_review_ask_output, render_review_loop_detail,
+    render_review_loop_summaries, render_review_start_output, render_review_verdict_output,
+    render_schedule_reconcile, render_schedules, render_settle_report, render_status_change,
+    render_steer_drain_result, render_submission, render_task_detail, render_tasks,
+    render_unclaimed, render_verification_state, render_verify_prime, render_workflow_prime,
+    DepChangeOutput, DoctorConnection, DoctorReport, HoldClearOutput, LabelChangeOutput,
+    TaskClaimOutput, TaskStatusOutput,
 };
 use review::{
     execute_review_ask, execute_review_start, execute_review_verdict, ReviewStartRequest,
@@ -426,6 +432,106 @@ enum Command {
         #[command(subcommand)]
         action: HerdrCommand,
     },
+    /// Unified level-triggered control-plane reconciler (deadlines, schedules, cleanup, pane metadata)
+    Reconcile {
+        /// Run a single reconciliation pass and exit (default when --watch is not set)
+        #[arg(long, conflicts_with = "watch")]
+        once: bool,
+        /// Stay running, waking on PostgreSQL `LISTEN qm_events` notifications and upcoming deadlines
+        #[arg(long, conflicts_with = "once")]
+        watch: bool,
+        /// Preview planned reconciliation actions without mutating Herdr, git, or the store
+        #[arg(long)]
+        dry_run: bool,
+        /// Maximum concurrent per-task/per-pane actions per pass (1..=16, default: 4)
+        #[arg(long, default_value_t = DEFAULT_RECONCILE_CONCURRENCY)]
+        concurrency: usize,
+        /// Per-action timeout duration (e.g. 45s, 2m; default: 45s)
+        #[arg(long = "action-timeout")]
+        action_timeout: Option<String>,
+        /// Fallback poll interval in --watch mode when no event or earlier deadline arrives (default: 5m)
+        #[arg(long = "poll-interval")]
+        poll_interval: Option<String>,
+        /// Notification coalesce debounce in milliseconds for --watch mode (default: 150)
+        #[arg(long = "debounce-ms", default_value_t = DEFAULT_WATCH_DEBOUNCE.as_millis() as u64)]
+        debounce_ms: u64,
+        /// Optional maximum number of passes in --watch mode (omit to run until Ctrl-C)
+        #[arg(long = "max-passes")]
+        max_passes: Option<usize>,
+        /// Grace window after task close before idle/done Herdr panes are torn down (default: config [cleanup].idle_grace or 1h)
+        #[arg(long = "idle-grace")]
+        idle_grace: Option<String>,
+        /// Reviewer role override for scheduled task handoffs (default: reviewer)
+        #[arg(long)]
+        reviewer_role: Option<String>,
+        /// Agent kind override for spawned reviewers
+        #[arg(long)]
+        agent: Option<String>,
+        /// Model override for spawned reviewers
+        #[arg(long)]
+        model: Option<String>,
+        /// Maximum recent task notes included in spawned reviewer briefs
+        #[arg(long, default_value_t = DEFAULT_PRIME_NOTES_LIMIT)]
+        notes_limit: i64,
+        /// Actor recorded on reconcile events and actions
+        #[arg(long)]
+        actor: Option<String>,
+    },
+    /// Inspect, answer, or withdraw operator decisions in `qm.decisions`
+    #[command(visible_alias = "decisions")]
+    Decision {
+        #[command(subcommand)]
+        action: DecisionCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DecisionCommand {
+    /// Answer an open operator decision (`state: open -> answered`)
+    Answer {
+        /// Decision ID (`dec-<12 hex>`)
+        id: String,
+        /// Answer text
+        #[arg(required = true, num_args = 1..)]
+        answer: Vec<String>,
+        /// Actor answering the decision (default: $QUARTERMASTER_ACTOR or OS user)
+        #[arg(long)]
+        actor: Option<String>,
+        /// Channel or surface through which the decision was answered (default: cli)
+        #[arg(long, default_value = "cli")]
+        via: String,
+    },
+    /// Withdraw an open operator decision (`state: open -> withdrawn`)
+    Withdraw {
+        /// Decision ID (`dec-<12 hex>`)
+        id: String,
+        /// Optional reason for withdrawing the decision
+        #[arg(short = 'r', long, default_value = "", allow_hyphen_values = true)]
+        reason: String,
+        /// Actor withdrawing the decision (default: $QUARTERMASTER_ACTOR or OS user)
+        #[arg(long)]
+        actor: Option<String>,
+        /// Channel or surface through which the decision was withdrawn (default: cli)
+        #[arg(long, default_value = "cli")]
+        via: String,
+    },
+    /// Show a single decision by ID (read-only)
+    Show {
+        /// Decision ID (`dec-<12 hex>`)
+        id: String,
+    },
+    /// List operator decisions (open by default; read-only)
+    List {
+        /// Optional task ID filter
+        #[arg(long)]
+        task: Option<String>,
+        /// Include already answered/withdrawn/expired decisions
+        #[arg(long)]
+        all: bool,
+        /// Maximum number of decisions to return
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -493,7 +599,7 @@ enum ReviewCommand {
         /// Optional model override for the reviewing session
         #[arg(long)]
         model: Option<String>,
-        /// Optional positive max rounds cap (0 = uncapped)
+        /// Optional max rounds cap (default: 3; 0 = uncapped)
         #[arg(long)]
         max_rounds: Option<i32>,
         /// Operator reset for an escalated review loop
@@ -1868,6 +1974,9 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             // Never blocks, fails, or reopens the close.
             let cfg = load_optional_config().unwrap_or_default();
             let cleanup = if res.closed {
+                if let Ok(sd) = default_state_dir() {
+                    clear_telemetry_state(&sd, &res.task_id);
+                }
                 let herdr = SocketHerdrBackend::from_env(cfg.herdr_socket.as_deref());
                 run_post_close_cleanup(&writer, &cfg, &herdr, &res.task_id, &actor).await
             } else {
@@ -2808,8 +2917,11 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 task,
                 actor,
             } => {
+                let mut stdin_raw = String::new();
                 if !io::stdin().is_terminal() {
-                    let _ = io::copy(&mut io::stdin().take(65_536), &mut io::sink());
+                    let mut buf = Vec::new();
+                    let _ = io::stdin().take(65_536).read_to_end(&mut buf);
+                    stdin_raw = String::from_utf8_lossy(&buf).into_owned();
                 }
                 let client = HookClient::parse(&client)?;
                 let event = HookEvent::parse(&event)?;
@@ -2831,12 +2943,20 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         return Ok(ExitCode::SUCCESS);
                     }
                 };
-                let out = execute_msg_hook(
+                let loop_guard_cfg = load_optional_config()
+                    .ok()
+                    .and_then(|c| c.loop_guard)
+                    .map(|s| s.to_config())
+                    .unwrap_or_default();
+                let out = execute_msg_hook_with_options(
                     client,
                     event,
                     resolved_task.as_deref(),
                     resolved_actor.as_deref(),
                     &state_dir,
+                    &stdin_raw,
+                    &loop_guard_cfg,
+                    None,
                 )
                 .await;
                 if let Some(stdout) = out.stdout {
@@ -2872,6 +2992,189 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     print_json(&out)?;
                 } else {
                     print!("{}", render_herdr_sort_output(&out));
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+
+        Command::Reconcile {
+            once: _,
+            watch,
+            dry_run,
+            concurrency,
+            action_timeout,
+            poll_interval,
+            debounce_ms,
+            max_passes,
+            idle_grace,
+            reviewer_role,
+            agent,
+            model,
+            notes_limit,
+            actor,
+        } => {
+            if notes_limit < 0 {
+                return Err(DomainError::InvalidInput(
+                    "--notes-limit must be non-negative".to_string(),
+                )
+                .into());
+            }
+            let cfg = load_optional_config()?;
+            let state_dir = default_state_dir()?;
+            let resolved_idle_grace = match idle_grace.as_deref() {
+                Some(raw) => parse_cleanup_idle_grace(raw)
+                    .map_err(|e| DomainError::InvalidInput(format!("--idle-grace: {e}")))?,
+                None => cfg.cleanup_idle_grace()?,
+            };
+            let resolved_action_timeout = match action_timeout.as_deref() {
+                Some(raw) => Duration::from_secs(
+                    parse_duration_seconds(raw)
+                        .map_err(|e| DomainError::InvalidInput(format!("--action-timeout: {e}")))?
+                        .max(1) as u64,
+                ),
+                None => DEFAULT_RECONCILE_ACTION_TIMEOUT,
+            };
+            let resolved_poll_interval = match poll_interval.as_deref() {
+                Some(raw) => Duration::from_secs(
+                    parse_duration_seconds(raw)
+                        .map_err(|e| DomainError::InvalidInput(format!("--poll-interval: {e}")))?
+                        .max(1) as u64,
+                ),
+                None => DEFAULT_WATCH_POLL_INTERVAL,
+            };
+            let resolved_actor = actor
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "reconcile".to_string());
+
+            let reconcile_cfg = ReconcileConfig {
+                dry_run,
+                actor: resolved_actor,
+                concurrency,
+                action_timeout: resolved_action_timeout,
+                idle_grace: resolved_idle_grace,
+                reviewer_role: reviewer_role.unwrap_or_else(|| DEFAULT_REVIEWER_ROLE.to_string()),
+                agent_kind: agent,
+                model,
+                notes_limit,
+            };
+
+            let writer = connect_writer_for_cli().await?;
+            let herdr = SocketHerdrBackend::from_env(cfg.herdr_socket.as_deref());
+
+            if watch {
+                let watch_cfg = WatchConfig {
+                    poll_interval: resolved_poll_interval,
+                    debounce: Duration::from_millis(debounce_ms),
+                    max_passes,
+                };
+                let reports = execute_reconcile_watch(
+                    &writer,
+                    &cfg,
+                    state_dir,
+                    &herdr,
+                    &reconcile_cfg,
+                    &watch_cfg,
+                    |pass| {
+                        if as_json {
+                            if let Ok(line) = serde_json::to_string(pass) {
+                                println!("{line}");
+                            }
+                        } else {
+                            print!("{}", render_reconcile_pass_report(pass));
+                        }
+                    },
+                )
+                .await?;
+                let any_failed = reports.iter().any(|r| r.failed > 0 || r.timed_out > 0);
+                if any_failed {
+                    Ok(ExitCode::FAILURE)
+                } else {
+                    Ok(ExitCode::SUCCESS)
+                }
+            } else {
+                let report =
+                    execute_reconcile_once(&writer, &cfg, state_dir, &herdr, &reconcile_cfg)
+                        .await?;
+                if as_json {
+                    print_json(&report)?;
+                } else {
+                    print!("{}", render_reconcile_pass_report(&report));
+                }
+                if report.failed > 0 || report.timed_out > 0 {
+                    Ok(ExitCode::FAILURE)
+                } else {
+                    Ok(ExitCode::SUCCESS)
+                }
+            }
+        }
+
+        Command::Decision { action } => match action {
+            DecisionCommand::Answer {
+                id,
+                answer,
+                actor,
+                via,
+            } => {
+                let writer = connect_writer_for_cli().await?;
+                let updated = writer
+                    .answer_decision(&AnswerDecisionInput {
+                        decision_id: id,
+                        answer: answer.join(" "),
+                        actor: resolve_actor(actor.as_deref()),
+                        via,
+                        now: None,
+                    })
+                    .await?;
+                if as_json {
+                    print_json(&updated)?;
+                } else {
+                    print!("{}", render_decision(&updated));
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            DecisionCommand::Withdraw {
+                id,
+                reason,
+                actor,
+                via,
+            } => {
+                let writer = connect_writer_for_cli().await?;
+                let updated = writer
+                    .withdraw_decision(&WithdrawDecisionInput {
+                        decision_id: id,
+                        reason,
+                        actor: resolve_actor(actor.as_deref()),
+                        via,
+                        now: None,
+                    })
+                    .await?;
+                if as_json {
+                    print_json(&updated)?;
+                } else {
+                    print!("{}", render_decision(&updated));
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            DecisionCommand::Show { id } => {
+                let store = Store::connect_env().await?;
+                let dec = store.get_decision(&id).await?;
+                if as_json {
+                    print_json(&dec)?;
+                } else {
+                    print!("{}", render_decision(&dec));
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            DecisionCommand::List { task, all, limit } => {
+                let store = Store::connect_env().await?;
+                let list = store.list_decisions(all, task.as_deref(), limit).await?;
+                if as_json {
+                    print_json(&list)?;
+                } else {
+                    print!("{}", render_decisions_list(&list));
                 }
                 Ok(ExitCode::SUCCESS)
             }

@@ -13,6 +13,7 @@ use crate::review::{AwaitingAttestationTask, ReviewLoopSummary};
 use crate::schedules::StuckScheduledTask;
 use crate::state::{DepType, LeaseOutcome, LeaseState, TaskKind, TaskStatus, VerdictKind};
 use crate::submit::TaskSubmission;
+use crate::telemetry::TaskThrashAlert;
 
 /// Current Rust-owned schema version (`qm.schema_migrations`).
 pub const CURRENT_SCHEMA_VERSION: i32 = 5;
@@ -206,6 +207,15 @@ pub struct TaskSummary {
     pub closed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub close_verdict_kind: Option<VerdictKind>,
+    /// Effective priority inherited from blocked downstream tasks via `TaskDag`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_priority: Option<i32>,
+    /// Critical-path chain depth computed by `TaskDag` (longest non-closed dependent chain).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub critical_path_depth: Option<u32>,
+    /// Count of non-closed tasks directly unblocked when this task closes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unblocks_count: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -432,6 +442,8 @@ pub struct CatchupData {
     pub active_dispatches: Vec<ActiveDispatch>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stuck_scheduled_tasks: Vec<crate::schedules::StuckScheduledTask>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thrashing_tasks: Vec<TaskThrashAlert>,
     #[serde(default)]
     pub pending_cleanups_count: usize,
     #[serde(default)]

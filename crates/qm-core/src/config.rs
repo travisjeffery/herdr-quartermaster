@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::cleanup::DEFAULT_CLEANUP_IDLE_GRACE_SECS;
 use crate::error::DomainError;
 use crate::ids::clean_posix_path;
+use crate::telemetry::LoopGuardConfig;
 use crate::time::parse_duration_seconds;
 
 /// Default agent kind when `worker_agent` is unset (or legacy `"auto"`, since
@@ -39,6 +40,8 @@ pub struct QmConfig {
     pub worktrees: Option<WorktreesSection>,
     #[serde(default)]
     pub cleanup: Option<CleanupSection>,
+    #[serde(default)]
+    pub loop_guard: Option<LoopGuardSection>,
     #[serde(default)]
     pub agents: BTreeMap<String, AgentSection>,
     #[serde(default)]
@@ -181,6 +184,33 @@ pub struct CleanupSection {
     /// down (e.g. `"1h"`, `"30m"`, `"0s"`). Defaults to `1h`.
     #[serde(default)]
     pub idle_grace: Option<String>,
+}
+
+/// `[loop_guard]` section of `config.toml` tuning hook-driven stall/thrash detection.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct LoopGuardSection {
+    #[serde(default)]
+    pub repeat_window: Option<usize>,
+    #[serde(default)]
+    pub repeat_threshold: Option<usize>,
+    #[serde(default)]
+    pub consecutive_failure_threshold: Option<u32>,
+    #[serde(default)]
+    pub max_tool_calls: Option<u64>,
+}
+
+impl LoopGuardSection {
+    pub fn to_config(&self) -> LoopGuardConfig {
+        let defaults = LoopGuardConfig::default();
+        LoopGuardConfig {
+            repeat_window: self.repeat_window.unwrap_or(defaults.repeat_window),
+            repeat_threshold: self.repeat_threshold.unwrap_or(defaults.repeat_threshold),
+            consecutive_failure_threshold: self
+                .consecutive_failure_threshold
+                .unwrap_or(defaults.consecutive_failure_threshold),
+            max_tool_calls: self.max_tool_calls.unwrap_or(defaults.max_tool_calls),
+        }
+    }
 }
 
 /// `[agents.<kind>]` section of `config.toml`.
