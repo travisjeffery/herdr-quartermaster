@@ -284,33 +284,17 @@ pub enum AgentReadiness {
     Unsupported,
 }
 
-/// Evaluates Herdr `agent.get` readiness fields into [`AgentReadiness`].
+/// Evaluates Herdr `agent.get` readiness fields into [`AgentReadiness`]
+/// via the unified [`qm_core::HerdrAgentState`] parser.
 pub fn evaluate_agent_readiness(
     agent_status: &str,
     interactive_ready: Option<bool>,
     launch_pending: Option<bool>,
 ) -> AgentReadiness {
-    if launch_pending == Some(true) {
-        return AgentReadiness::NotReady {
-            reason: "agent launch is still pending".to_string(),
-        };
-    }
-    if interactive_ready == Some(false) {
-        return AgentReadiness::NotReady {
-            reason: "pane interactive_ready is false".to_string(),
-        };
-    }
-    let status = agent_status.trim().to_ascii_lowercase();
-    match status.as_str() {
-        "blocked" => AgentReadiness::NotReady {
-            reason: "agent status is blocked".to_string(),
-        },
-        "stopped" | "failed" | "exited" | "dead" => AgentReadiness::NotReady {
-            reason: format!("agent status is {status}"),
-        },
-        "unknown" if interactive_ready != Some(true) => AgentReadiness::NotReady {
-            reason: "agent status is unknown and interactive_ready is not true".to_string(),
-        },
-        _ => AgentReadiness::Ready,
+    let state =
+        qm_core::HerdrAgentState::parse(Some(agent_status), interactive_ready, launch_pending);
+    match state.readiness_check(agent_status, interactive_ready) {
+        Ok(()) => AgentReadiness::Ready,
+        Err(reason) => AgentReadiness::NotReady { reason },
     }
 }

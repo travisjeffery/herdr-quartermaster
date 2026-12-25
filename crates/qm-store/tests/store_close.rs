@@ -845,7 +845,8 @@ async fn unverifiable_credits_passed_and_attestation_rules_enforced() {
                 .find(|t| t.id == task.id)
                 .ok_or("attested task missing from catchup recently_closed")?;
             check(
-                recent.close_verdict_kind.as_deref() == Some(VERDICT_KIND_ATTESTED),
+                recent.close_verdict_kind.map(qm_store::VerdictKind::as_str)
+                    == Some(VERDICT_KIND_ATTESTED),
                 format!("expected attested kind in catchup: {recent:?}"),
             )?;
 

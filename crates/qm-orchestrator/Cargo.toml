@@ -1,0 +1,15 @@
+[package]
+name = "qm-orchestrator"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+qm-core = { path = "../qm-core" }
+qm-herdr = { path = "../qm-herdr" }
+qm-store = { path = "../qm-store" }
+
+[dev-dependencies]
+tokio-postgres.workspace = true

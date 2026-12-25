@@ -171,7 +171,7 @@ fn format_task_status_col(t: &TaskSummary) -> String {
     if t.held {
         format!("{}[held]", t.status)
     } else {
-        t.status.clone()
+        t.status.to_string()
     }
 }
 
@@ -255,7 +255,7 @@ pub fn render_task_detail(task: &TaskDetail) -> String {
             out,
             "Verdict:  {} ({}, by {}, {})",
             verdict.id,
-            close_kind_label(&verdict.kind),
+            close_kind_label(verdict.kind.as_str()),
             actor,
             verdict.verified_at
         );
@@ -454,7 +454,6 @@ pub fn render_catchup(data: &CatchupData) -> String {
             let task = dec.task_id.as_deref().unwrap_or("-");
             let status = dec
                 .task_status
-                .as_deref()
                 .map(|s| format!(" ({s})"))
                 .unwrap_or_default();
             let _ = writeln!(
@@ -649,12 +648,15 @@ pub fn render_catchup(data: &CatchupData) -> String {
         let kind_w = data
             .recently_closed
             .iter()
-            .map(|t| format_close_kind_tag(t.close_verdict_kind.as_deref()).len())
+            .map(|t| {
+                format_close_kind_tag(t.close_verdict_kind.map(qm_store::VerdictKind::as_str)).len()
+            })
             .max()
             .unwrap_or(3);
         for task in &data.recently_closed {
             let closed = task.closed_at.as_deref().unwrap_or("-");
-            let kind_tag = format_close_kind_tag(task.close_verdict_kind.as_deref());
+            let kind_tag =
+                format_close_kind_tag(task.close_verdict_kind.map(qm_store::VerdictKind::as_str));
             let _ = writeln!(
                 out,
                 "  {:<27}  {:<id_w$}  {:<kind_w$}  {}",
@@ -1385,7 +1387,7 @@ pub fn render_verification_state(state: &TaskVerificationState) -> String {
                 out,
                 "  {}  {}  by={}  {}{active_tag}",
                 v.id,
-                close_kind_label(&v.kind),
+                close_kind_label(v.kind.as_str()),
                 non_empty_or(&v.actor, "-"),
                 v.verified_at
             );
@@ -2081,7 +2083,7 @@ fn render_evidence_and_verification_section(out: &mut String, data: &PrimeData) 
             out,
             "\nClose verdict: {} ({}, by {}, {})",
             v.id,
-            close_kind_label(&v.kind),
+            close_kind_label(v.kind.as_str()),
             non_empty_or(&v.actor, "unknown"),
             v.verified_at
         );
@@ -2168,7 +2170,7 @@ fn render_prime_review_section(out: &mut String, lp: &ReviewLoop) {
         let _ = writeln!(out, "- Escalated: {}", single_line(&lp.escalated_why));
     }
     for r in lp.rounds.iter().rev().take(3) {
-        let v = non_empty_or(&r.verdict, "pending");
+        let v = non_empty_or(r.verdict.as_str(), "pending");
         let route = if r.route_result.is_empty() {
             String::new()
         } else {
@@ -2614,7 +2616,7 @@ pub fn render_review_verdict_output(out_data: &ReviewVerdictOutput) -> String {
             out,
             "Review round {}: verdict={} route={}",
             r.round,
-            non_empty_or(&r.verdict, "-"),
+            non_empty_or(r.verdict.as_str(), "-"),
             non_empty_or(&r.route_result, "-")
         );
     }
@@ -2652,7 +2654,7 @@ pub fn render_review_loop_detail(task_id: &str, lp: Option<&ReviewLoop>) -> Stri
         out,
         "{}  state={}  round={}  role={}",
         lp.task_id,
-        non_empty_or(&lp.state, "-"),
+        non_empty_or(lp.state.as_str(), "-"),
         round_str,
         non_empty_or(&lp.reviewer_role, "-")
     );
@@ -2677,7 +2679,7 @@ pub fn render_review_loop_detail(task_id: &str, lp: Option<&ReviewLoop>) -> Stri
             "  #{}  head={}  verdict={}  route={}  by={}  requested={}",
             r.round,
             r.head_sha,
-            non_empty_or(&r.verdict, "pending"),
+            non_empty_or(r.verdict.as_str(), "pending"),
             non_empty_or(&r.route_result, "-"),
             non_empty_or(&r.verdict_by, "-"),
             r.requested_at
@@ -2734,7 +2736,7 @@ pub fn render_review_loop_summaries(loops: &[ReviewLoopSummary]) -> String {
         .max("TASK".len());
     let state_w = loops
         .iter()
-        .map(|l| l.state.len())
+        .map(|l| l.state.as_str().len())
         .max()
         .unwrap_or(5)
         .max("STATE".len());
@@ -2760,7 +2762,7 @@ pub fn render_review_loop_summaries(loops: &[ReviewLoopSummary]) -> String {
             out,
             "{:<id_w$}  {:<state_w$}  {:<5}  {:<12}  {}{suffix}",
             l.task_id,
-            non_empty_or(&l.state, "-"),
+            non_empty_or(l.state.as_str(), "-"),
             round_str,
             head,
             single_line(&l.task_title)

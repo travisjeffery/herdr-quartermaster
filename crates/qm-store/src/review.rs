@@ -7,19 +7,20 @@ use qm_core::{
     format_system_time_rfc3339, mint_protocol_id, require_head_sha, require_task_id,
     review_round_key, truncate_to_micros, validate_distinct_reviewer_actor, validate_message_text,
     validate_within_bounds, AwaitingAttestationTask, CloseOutcome, CloseResult, DomainError,
-    EvaluateCloseInput, EvaluationRecord, PendingAttestation, RequestReviewInput,
+    EscalationReason, EvaluateCloseInput, EvaluationRecord, PendingAttestation, RequestReviewInput,
     RequestReviewOutcome, RequestReviewResult, ReviewAskInput, ReviewAskResult, ReviewFinding,
-    ReviewLoop, ReviewLoopSummary, ReviewRound, ReviewVerdictInput, ReviewVerdictResult, TaskNote,
-    DEFAULT_REVIEWER_ROLE, ESCALATION_AWAITING_ATTESTATION, EVENT_MESSAGE_SENT,
-    EVENT_REVIEW_ESCALATED, EVENT_REVIEW_REQUESTED, EVENT_REVIEW_VERDICT, MESSAGE_MAX_BODY_CHARS,
+    ReviewLoop, ReviewLoopStatus, ReviewLoopSummary, ReviewRound, ReviewVerdict,
+    ReviewVerdictInput, ReviewVerdictResult, TaskNote, TaskStatus, DEFAULT_REVIEWER_ROLE,
+    ESCALATION_AWAITING_ATTESTATION, EVENT_MESSAGE_SENT, EVENT_REVIEW_ESCALATED,
+    EVENT_REVIEW_REQUESTED, EVENT_REVIEW_VERDICT, MESSAGE_MAX_BODY_CHARS,
     MESSAGE_MAX_DEFAULT_CHARS, MSG_KIND_REVIEW_QUESTION, MSG_KIND_TELL, MSG_STATE_OPEN,
     QUESTION_MIN_WITHIN_SECS, REVIEW_ESCALATED_NOTE_PREFIX, REVIEW_QUESTION_DEFAULT_ACTION,
     REVIEW_QUESTION_DEFAULT_WITHIN_SECS, REVIEW_QUESTION_MAX_WITHIN_SECS, REVIEW_STATE_CAN_MERGE,
     REVIEW_STATE_CHANGES_REQUESTED, REVIEW_STATE_ESCALATED, REVIEW_STATE_PENDING,
     REVIEW_VERDICT_CANNOT_MERGE, REVIEW_VERDICT_CAN_MERGE, ROUTE_RESULT_ATTESTED_CLOSED,
     ROUTE_RESULT_AWAITING_ATTESTATION, ROUTE_RESULT_CHANGES_REQUESTED,
-    ROUTE_RESULT_ESCALATED_MAX_ROUNDS, ROUTE_RESULT_STANDING_FAILURE, ROUTE_RESULT_VERIFIED_CLOSED,
-    ROUTE_RESULT_WEAK_CRITERIA,
+    ROUTE_RESULT_ESCALATED_MAX_ROUNDS, ROUTE_RESULT_OPERATOR_CLOSED, ROUTE_RESULT_STANDING_FAILURE,
+    ROUTE_RESULT_VERIFIED_CLOSED, ROUTE_RESULT_WEAK_CRITERIA,
 };
 use serde_json::json;
 use tokio_postgres::{IsolationLevel, Row, Transaction};
@@ -276,6 +277,7 @@ impl WriteStore {
                      last_head_sha = $7, \
                      escalated_at = NULL, \
                      escalated_why = '', \
+                     escalation_reason = '', \
                      updated_at = $8 \
                  WHERE task_id = $1",
                 &[
@@ -809,78 +811,92 @@ pub(crate) async fn sync_pending_review_round_tx(
         .filter(|s| !s.is_empty())
         .collect();
 
-    let (round_verdict, loop_state, route_result, escalated_why, default_summary) =
-        match close_res.outcome {
-            CloseOutcome::Verified => (
-                REVIEW_VERDICT_CAN_MERGE,
-                REVIEW_STATE_CAN_MERGE,
-                ROUTE_RESULT_VERIFIED_CLOSED,
-                String::new(),
-                "all acceptance criteria verified and task closed".to_string(),
-            ),
-            CloseOutcome::Failed => {
-                let cap_hit = lp.max_rounds > 0 && pending.round >= lp.max_rounds;
-                if cap_hit {
-                    (
-                        REVIEW_VERDICT_CANNOT_MERGE,
-                        REVIEW_STATE_ESCALATED,
-                        ROUTE_RESULT_ESCALATED_MAX_ROUNDS,
-                        format!("round cap ({}) reached", lp.max_rounds),
-                        format!("{} criterion(ia) failed; round cap reached", findings.len()),
-                    )
-                } else {
-                    (
-                        REVIEW_VERDICT_CANNOT_MERGE,
-                        REVIEW_STATE_CHANGES_REQUESTED,
-                        ROUTE_RESULT_CHANGES_REQUESTED,
-                        String::new(),
-                        format!("{} criterion(ia) failed", findings.len()),
-                    )
-                }
+    let (
+        round_verdict,
+        loop_state,
+        route_result,
+        escalation_reason,
+        escalated_why,
+        default_summary,
+    ) = match close_res.outcome {
+        CloseOutcome::Verified => (
+            REVIEW_VERDICT_CAN_MERGE,
+            REVIEW_STATE_CAN_MERGE,
+            ROUTE_RESULT_VERIFIED_CLOSED,
+            "",
+            String::new(),
+            "all acceptance criteria verified and task closed".to_string(),
+        ),
+        CloseOutcome::Failed => {
+            let cap_hit = lp.max_rounds > 0 && pending.round >= lp.max_rounds;
+            if cap_hit {
+                (
+                    REVIEW_VERDICT_CANNOT_MERGE,
+                    REVIEW_STATE_ESCALATED,
+                    ROUTE_RESULT_ESCALATED_MAX_ROUNDS,
+                    EscalationReason::MaxRoundsReached.as_str(),
+                    format!("round cap ({}) reached", lp.max_rounds),
+                    format!("{} criterion(ia) failed; round cap reached", findings.len()),
+                )
+            } else {
+                (
+                    REVIEW_VERDICT_CANNOT_MERGE,
+                    REVIEW_STATE_CHANGES_REQUESTED,
+                    ROUTE_RESULT_CHANGES_REQUESTED,
+                    "",
+                    String::new(),
+                    format!("{} criterion(ia) failed", findings.len()),
+                )
             }
-            CloseOutcome::Unverifiable => {
-                if close_res.pending_attestation.is_some() {
-                    // Routed strictly to the operator (catchup / awaiting attestation),
-                    // NEVER to the worker, and NEVER auto-attested.
-                    (
-                        "",
-                        REVIEW_STATE_ESCALATED,
-                        ROUTE_RESULT_AWAITING_ATTESTATION,
-                        ESCALATION_AWAITING_ATTESTATION.to_string(),
-                        "unverifiable criteria routed to operator for attestation".to_string(),
-                    )
-                } else {
-                    (
-                        REVIEW_VERDICT_CANNOT_MERGE,
-                        REVIEW_STATE_CHANGES_REQUESTED,
-                        ROUTE_RESULT_STANDING_FAILURE,
-                        String::new(),
-                        "unverifiable evaluation blocked by standing failure".to_string(),
-                    )
-                }
+        }
+        CloseOutcome::Unverifiable => {
+            if close_res.pending_attestation.is_some() {
+                // Routed strictly to the operator (catchup / awaiting attestation),
+                // NEVER to the worker, and NEVER auto-attested.
+                (
+                    "",
+                    REVIEW_STATE_ESCALATED,
+                    ROUTE_RESULT_AWAITING_ATTESTATION,
+                    EscalationReason::AwaitingAttestation.as_str(),
+                    ESCALATION_AWAITING_ATTESTATION.to_string(),
+                    "unverifiable criteria routed to operator for attestation".to_string(),
+                )
+            } else {
+                (
+                    REVIEW_VERDICT_CANNOT_MERGE,
+                    REVIEW_STATE_CHANGES_REQUESTED,
+                    ROUTE_RESULT_STANDING_FAILURE,
+                    "",
+                    String::new(),
+                    "unverifiable evaluation blocked by standing failure".to_string(),
+                )
             }
-            CloseOutcome::Weak => (
-                "",
-                REVIEW_STATE_CHANGES_REQUESTED,
-                ROUTE_RESULT_WEAK_CRITERIA,
-                String::new(),
-                "acceptance criteria flagged as weak".to_string(),
-            ),
-            CloseOutcome::Attested => (
-                REVIEW_VERDICT_CAN_MERGE,
-                REVIEW_STATE_CAN_MERGE,
-                ROUTE_RESULT_ATTESTED_CLOSED,
-                String::new(),
-                "closed on operator attestation".to_string(),
-            ),
-            CloseOutcome::Operator => (
-                REVIEW_VERDICT_CAN_MERGE,
-                REVIEW_STATE_CAN_MERGE,
-                "operator_closed",
-                String::new(),
-                "closed by operator".to_string(),
-            ),
-        };
+        }
+        CloseOutcome::Weak => (
+            "",
+            REVIEW_STATE_CHANGES_REQUESTED,
+            ROUTE_RESULT_WEAK_CRITERIA,
+            "",
+            String::new(),
+            "acceptance criteria flagged as weak".to_string(),
+        ),
+        CloseOutcome::Attested => (
+            REVIEW_VERDICT_CAN_MERGE,
+            REVIEW_STATE_CAN_MERGE,
+            ROUTE_RESULT_ATTESTED_CLOSED,
+            "",
+            String::new(),
+            "closed on operator attestation".to_string(),
+        ),
+        CloseOutcome::Operator => (
+            REVIEW_VERDICT_CAN_MERGE,
+            REVIEW_STATE_CAN_MERGE,
+            ROUTE_RESULT_OPERATOR_CLOSED,
+            "",
+            String::new(),
+            "closed by operator".to_string(),
+        ),
+    };
 
     let summary = if summary_override.trim().is_empty() {
         default_summary
@@ -934,7 +950,8 @@ pub(crate) async fn sync_pending_review_round_tx(
              passed_head_sha = $3, \
              escalated_at = $4, \
              escalated_why = $5, \
-             updated_at = $6 \
+             escalation_reason = $6, \
+             updated_at = $7 \
          WHERE task_id = $1",
         &[
             &task_id,
@@ -942,6 +959,7 @@ pub(crate) async fn sync_pending_review_round_tx(
             &passed_sha,
             &escalated_at,
             &escalated_why,
+            &escalation_reason,
             &now,
         ],
     )
@@ -1109,24 +1127,22 @@ pub(crate) async fn sync_pending_review_round_tx(
 }
 
 /// Marks an attestation-escalated review loop cleanly passed when the operator
-/// completes `attest_close`.
+/// completes `attest_close`. Matches the structured `escalation_reason` column
+/// (`awaiting_attestation`) rather than the prose `escalated_why` text.
 pub(crate) async fn mark_review_loop_attested_closed_tx(
     tx: &Transaction<'_>,
     task_id: &str,
     now: SystemTime,
 ) -> Result<(), StoreError> {
+    let awaiting = EscalationReason::AwaitingAttestation.as_str();
     let row = tx
         .query_opt(
             "SELECT current_round, last_head_sha \
              FROM qm.review_loops \
              WHERE task_id = $1 \
                AND state = $2 \
-               AND escalated_why = $3",
-            &[
-                &task_id,
-                &REVIEW_STATE_ESCALATED,
-                &ESCALATION_AWAITING_ATTESTATION,
-            ],
+               AND escalation_reason = $3",
+            &[&task_id, &REVIEW_STATE_ESCALATED, &awaiting],
         )
         .await
         .map_err(|source| StoreError::Query {
@@ -1141,7 +1157,8 @@ pub(crate) async fn mark_review_loop_attested_closed_tx(
 
     tx.execute(
         "UPDATE qm.review_loops \
-         SET state = $2, passed_head_sha = $3, escalated_at = NULL, escalated_why = '', updated_at = $4 \
+         SET state = $2, passed_head_sha = $3, escalated_at = NULL, \
+             escalated_why = '', escalation_reason = '', updated_at = $4 \
          WHERE task_id = $1",
         &[&task_id, &REVIEW_STATE_CAN_MERGE, &last_head_sha, &now],
     )
@@ -1167,6 +1184,116 @@ pub(crate) async fn mark_review_loop_attested_closed_tx(
         context: "mark review round attested_closed",
         source,
     })?;
+    Ok(())
+}
+
+/// Closes any open/pending/changes_requested/escalated review loop when an
+/// operator closes a task directly (`close_by_operator`), ensuring closed tasks
+/// never retain dangling open review loops or unrouted pending rounds.
+pub(crate) async fn sync_review_loop_on_operator_close_tx(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    actor: &str,
+    reason: &str,
+    now: SystemTime,
+) -> Result<(), StoreError> {
+    let row = tx
+        .query_opt(
+            "SELECT state, current_round, last_head_sha \
+             FROM qm.review_loops \
+             WHERE task_id = $1 \
+             FOR UPDATE",
+            &[&task_id],
+        )
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "lock review loop for operator close",
+            source,
+        })?;
+    let Some(row) = row else {
+        return Ok(());
+    };
+    let state_raw: String = row.get(0);
+    let current_round: i32 = row.get(1);
+    let last_head_sha: String = row.get(2);
+    let parsed = ReviewLoopStatus::parse(&state_raw)?;
+    if matches!(
+        parsed,
+        ReviewLoopStatus::Uninitialized | ReviewLoopStatus::CanMerge
+    ) {
+        return Ok(());
+    }
+
+    let summary = if reason.trim().is_empty() {
+        "closed by operator".to_string()
+    } else {
+        format!("closed by operator: {}", reason.trim())
+    };
+
+    // Settle any unrouted pending round cleanly.
+    if current_round > 0 {
+        tx.execute(
+            "UPDATE qm.review_rounds \
+             SET verdict = CASE WHEN verdict = '' THEN $3 ELSE verdict END, \
+                 summary = CASE WHEN summary = '' THEN $4 ELSE summary END, \
+                 verdict_at = COALESCE(verdict_at, $5), \
+                 verdict_by = CASE WHEN verdict_by = '' THEN $6 ELSE verdict_by END, \
+                 routed_at = COALESCE(routed_at, $5), \
+                 route_result = CASE WHEN route_result = '' THEN $7 ELSE route_result END \
+             WHERE task_id = $1 AND round = $2",
+            &[
+                &task_id,
+                &current_round,
+                &REVIEW_VERDICT_CAN_MERGE,
+                &summary,
+                &now,
+                &actor,
+                &ROUTE_RESULT_OPERATOR_CLOSED,
+            ],
+        )
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "settle open review round on operator close",
+            source,
+        })?;
+    }
+
+    tx.execute(
+        "UPDATE qm.review_loops \
+         SET state = $2, \
+             escalated_at = NULL, \
+             escalated_why = '', \
+             escalation_reason = '', \
+             updated_at = $3 \
+         WHERE task_id = $1",
+        &[&task_id, &REVIEW_STATE_CAN_MERGE, &now],
+    )
+    .await
+    .map_err(|source| StoreError::Query {
+        context: "close review loop on operator close",
+        source,
+    })?;
+
+    append_event_tx(
+        tx,
+        EVENT_REVIEW_VERDICT,
+        "task",
+        task_id,
+        actor,
+        &json!({
+            "round": current_round,
+            "head_sha": last_head_sha,
+            "outcome": CloseOutcome::Operator,
+            "verdict": REVIEW_VERDICT_CAN_MERGE,
+            "route_result": ROUTE_RESULT_OPERATOR_CLOSED,
+            "summary": summary,
+            "findings_count": 0,
+            "routed_to_operator": false,
+        }),
+        now,
+    )
+    .await?;
+
     Ok(())
 }
 
@@ -1235,7 +1362,8 @@ pub(crate) async fn load_awaiting_attestation_tasks_tx(
         let title: String = row.get(1);
         let description: String = row.get(2);
         let acceptance_criteria: String = row.get(3);
-        let status: String = row.get(4);
+        let status_raw: String = row.get(4);
+        let status = TaskStatus::parse(&status_raw)?;
         let priority: i32 = row.get(5);
         let repo: Option<String> = row.get(6);
         let claimed_by: String = row.get(7);
@@ -1289,7 +1417,8 @@ pub(crate) async fn load_review_loop_tx(
             "SELECT task_id, reviewer_task_id, reviewer_role, reviewer_spawned, \
                     spawned_reviewers, pending_resolve_tasks, max_rounds, state, \
                     current_round, last_head_sha, passed_head_sha, notified_head_sha, \
-                    skipped_head_sha, skipped_gate, escalated_at, escalated_why, updated_at \
+                    skipped_head_sha, skipped_gate, escalated_at, escalated_why, \
+                    escalation_reason, updated_at \
              FROM qm.review_loops \
              WHERE task_id = $1",
             &[&task_id],
@@ -1333,7 +1462,12 @@ pub(crate) async fn load_review_loop_tx(
     }
 
     let escalated_at: Option<SystemTime> = row.get(14);
-    let updated_at: SystemTime = row.get(16);
+    let escalated_why: String = row.get(15);
+    let escalation_reason_raw: String = row.get(16);
+    let updated_at: SystemTime = row.get(17);
+    let state_raw: String = row.get(7);
+    let state = ReviewLoopStatus::parse(&state_raw)?;
+    let escalation_reason = EscalationReason::parse_opt(&escalation_reason_raw)?;
 
     Ok(Some(ReviewLoop {
         task_id: row.get(0),
@@ -1343,7 +1477,7 @@ pub(crate) async fn load_review_loop_tx(
         spawned_reviewers: row.get(4),
         pending_resolve_tasks: row.get(5),
         max_rounds: row.get(6),
-        state: row.get(7),
+        state,
         current_round: row.get(8),
         last_head_sha: row.get(9),
         passed_head_sha: row.get(10),
@@ -1351,7 +1485,8 @@ pub(crate) async fn load_review_loop_tx(
         skipped_head_sha: row.get(12),
         skipped_gate: row.get(13),
         escalated_at: escalated_at.map(format_system_time_rfc3339),
-        escalated_why: row.get(15),
+        escalation_reason,
+        escalated_why,
         updated_at: format_system_time_rfc3339(updated_at),
         rounds,
     }))
@@ -1363,13 +1498,13 @@ pub(crate) async fn load_review_loop_summaries_tx(
 ) -> Result<Vec<ReviewLoopSummary>, StoreError> {
     let sql = if include_closed {
         "SELECT rl.task_id, t.title, t.status, rl.state, rl.current_round, rl.max_rounds, \
-                rl.last_head_sha, rl.reviewer_role, rl.escalated_why, rl.updated_at \
+                rl.last_head_sha, rl.reviewer_role, rl.escalated_why, rl.escalation_reason, rl.updated_at \
          FROM qm.review_loops rl \
          JOIN qm.tasks t ON t.id = rl.task_id \
          ORDER BY rl.updated_at DESC, rl.task_id ASC"
     } else {
         "SELECT rl.task_id, t.title, t.status, rl.state, rl.current_round, rl.max_rounds, \
-                rl.last_head_sha, rl.reviewer_role, rl.escalated_why, rl.updated_at \
+                rl.last_head_sha, rl.reviewer_role, rl.escalated_why, rl.escalation_reason, rl.updated_at \
          FROM qm.review_loops rl \
          JOIN qm.tasks t ON t.id = rl.task_id \
          WHERE t.status <> 'closed' \
@@ -1382,27 +1517,34 @@ pub(crate) async fn load_review_loop_summaries_tx(
             context: "list review loop summaries",
             source,
         })?;
-    Ok(rows
-        .into_iter()
+    rows.into_iter()
         .map(|r| {
+            let task_status_raw: String = r.get(2);
+            let state_raw: String = r.get(3);
             let escalated_why: String = r.get(8);
-            let updated_at: SystemTime = r.get(9);
-            let awaiting_attestation = escalated_why == ESCALATION_AWAITING_ATTESTATION;
-            ReviewLoopSummary {
+            let escalation_reason_raw: String = r.get(9);
+            let updated_at: SystemTime = r.get(10);
+            let task_status = TaskStatus::parse(&task_status_raw)?;
+            let state = ReviewLoopStatus::parse(&state_raw)?;
+            let escalation_reason = EscalationReason::parse_opt(&escalation_reason_raw)?;
+            let awaiting_attestation = state == ReviewLoopStatus::Escalated
+                && escalation_reason == Some(EscalationReason::AwaitingAttestation);
+            Ok(ReviewLoopSummary {
                 task_id: r.get(0),
                 task_title: r.get(1),
-                task_status: r.get(2),
-                state: r.get(3),
+                task_status,
+                state,
                 current_round: r.get(4),
                 max_rounds: r.get(5),
                 last_head_sha: r.get(6),
                 reviewer_role: r.get(7),
+                escalation_reason,
                 escalated_why,
                 awaiting_attestation,
                 updated_at: format_system_time_rfc3339(updated_at),
-            }
+            })
         })
-        .collect())
+        .collect()
 }
 
 async fn fetch_review_loop(
@@ -1464,6 +1606,8 @@ async fn fetch_review_loop_summaries(
 
 fn scan_review_round(row: &Row) -> Result<ReviewRound, StoreError> {
     let requested_at: SystemTime = row.get(8);
+    let verdict_raw: String = row.get(10);
+    let verdict = ReviewVerdict::parse(&verdict_raw)?;
     let raw_findings: String = row.get(12);
     let findings: Vec<ReviewFinding> = serde_json::from_str(&raw_findings).unwrap_or_default();
     let verdict_at: Option<SystemTime> = row.get(14);
@@ -1479,7 +1623,7 @@ fn scan_review_round(row: &Row) -> Result<ReviewRound, StoreError> {
         matched_security_paths: row.get(7),
         requested_at: format_system_time_rfc3339(requested_at),
         requested_by: row.get(9),
-        verdict: row.get(10),
+        verdict,
         summary: row.get(11),
         findings,
         later_items: row.get(13),

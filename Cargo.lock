@@ -665,6 +665,7 @@ dependencies = [
  "hex",
  "qm-core",
  "qm-herdr",
+ "qm-orchestrator",
  "qm-store",
  "serde",
  "serde_json",
@@ -708,12 +709,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "qm-orchestrator"
+version = "0.1.0"
+dependencies = [
+ "qm-core",
+ "qm-herdr",
+ "qm-store",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-postgres",
+]
+
+[[package]]
 name = "qm-schedule-runner"
 version = "0.1.0"
 dependencies = [
  "clap",
  "qm-core",
  "qm-herdr",
+ "qm-orchestrator",
  "qm-store",
  "serde",
  "serde_json",

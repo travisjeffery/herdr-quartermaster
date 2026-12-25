@@ -602,6 +602,18 @@ auto_dispatch = true
         lint_detail.claim.claimed_by.is_empty(),
         "failed dispatch must roll back newly acquired claim"
     );
+    assert_eq!(
+        lint_detail.status,
+        qm_store::TaskStatus::NeedsMe,
+        "post-pane launch failure must record needs_me via unified DispatchService"
+    );
+    assert!(
+        lint_detail
+            .notes
+            .iter()
+            .any(|n| n.body.starts_with(qm_store::DISPATCH_FAILED_NOTE_PREFIX)),
+        "post-pane launch failure must append DISPATCH FAILED: note"
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }

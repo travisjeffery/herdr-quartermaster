@@ -360,7 +360,7 @@ port = 5432
         }
         let init_json: Value =
             serde_json::from_slice(&init_out.stdout).map_err(|e| e.to_string())?;
-        if init_json["max_version"] != 3 {
+        if init_json["max_version"] != 4 {
             return Err(format!("unexpected init json: {init_json}"));
         }
 
@@ -390,7 +390,7 @@ port = 5432
         let doc: Value = serde_json::from_slice(&doc_out.stdout).map_err(|e| e.to_string())?;
         if doc["ok"] != true
             || doc["connection"]["read_only"] != true
-            || doc["schema"]["max_version"] != 3
+            || doc["schema"]["max_version"] != 4
             || doc["counts"]["tasks"] != snap["counts"]["tasks"]
             || doc["counts"]["notes"] != snap["counts"]["task_notes"]
         {
@@ -7842,7 +7842,7 @@ async fn ready_cli_verify_projections_and_cleanup_sweep_lock_via_cli() {
             .expect("spawn quartermaster-rs")
     };
 
-    // 1. init applies migrations 1..=3.
+    // 1. init applies migrations 1..=4.
     let init = run(&["init", "--json"]);
     assert!(
         init.status.success(),
@@ -7850,7 +7850,7 @@ async fn ready_cli_verify_projections_and_cleanup_sweep_lock_via_cli() {
         String::from_utf8_lossy(&init.stderr)
     );
     let init_json: Value = serde_json::from_slice(&init.stdout).expect("valid init json");
-    assert_eq!(init_json["max_version"], json!(3));
+    assert_eq!(init_json["max_version"], json!(4));
 
     // 2. Create ready task, externally blocked task, and claimed task via CLI.
     let c_ready = run(&[

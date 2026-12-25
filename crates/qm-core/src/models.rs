@@ -10,9 +10,10 @@ use crate::error::DomainError;
 use crate::messages::{Message, SiblingActivityItem};
 use crate::prime::{ActiveDispatch, DispatchRecord};
 use crate::review::{AwaitingAttestationTask, ReviewLoopSummary};
+use crate::state::{DepType, LeaseOutcome, LeaseState, TaskKind, TaskStatus, VerdictKind};
 
 /// Current Rust-owned schema version (`qm.schema_migrations`).
-pub const CURRENT_SCHEMA_VERSION: i32 = 3;
+pub const CURRENT_SCHEMA_VERSION: i32 = 4;
 
 /// Clean task lifecycle statuses (pause/deferral/hold live on the task's hold fields).
 pub const VALID_TASK_STATUSES: &[&str] = &["open", "in_progress", "blocked", "needs_me", "closed"];
@@ -57,13 +58,7 @@ pub fn is_valid_task_status(status: &str) -> bool {
 }
 
 pub fn validate_writable_status(status: &str) -> Result<&str, DomainError> {
-    let trimmed = status.trim();
-    match trimmed {
-        "closed" => Err(DomainError::CloseNotSupported),
-        "paused" => Err(DomainError::PausedRemoved),
-        s if is_valid_task_status(s) => Ok(s),
-        other => Err(DomainError::InvalidStatus(other.to_string())),
-    }
+    Ok(TaskStatus::parse_writable(status)?.as_str())
 }
 
 pub fn is_valid_task_kind(kind: &str) -> bool {
@@ -182,7 +177,7 @@ pub struct UnclaimTaskInput {
 pub struct CloseVerdict {
     pub id: String,
     pub task_id: String,
-    pub kind: String,
+    pub kind: VerdictKind,
     pub actor: String,
     pub reason: String,
     pub evidence: Value,
@@ -193,7 +188,7 @@ pub struct CloseVerdict {
 pub struct TaskSummary {
     pub id: String,
     pub title: String,
-    pub status: String,
+    pub status: TaskStatus,
     pub priority: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
@@ -208,7 +203,7 @@ pub struct TaskSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub close_verdict_kind: Option<String>,
+    pub close_verdict_kind: Option<VerdictKind>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -216,9 +211,9 @@ pub struct TaskDependency {
     pub id: i64,
     pub depends_on: String,
     pub is_external: bool,
-    pub dep_type: String,
+    pub dep_type: DepType,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub depends_on_status: Option<String>,
+    pub depends_on_status: Option<TaskStatus>,
     pub created_at: String,
 }
 
@@ -235,10 +230,10 @@ pub struct TaskNote {
 pub struct TaskDetail {
     pub id: String,
     pub title: String,
-    pub status: String,
+    pub status: TaskStatus,
     pub priority: i32,
     pub issue_type: String,
-    pub task_kind: String,
+    pub task_kind: TaskKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
     pub parent_id: Option<String>,
@@ -308,7 +303,7 @@ pub struct Lease {
     pub lease_id: String,
     pub holder_task_id: String,
     pub fencing: i64,
-    pub state: String,
+    pub state: LeaseState,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub purpose: String,
     pub ttl_seconds: i64,
@@ -329,7 +324,7 @@ pub struct Lease {
 pub struct LeaseResult {
     #[serde(flatten)]
     pub lease: Lease,
-    pub outcome: String,
+    pub outcome: LeaseOutcome,
     #[serde(default, skip_serializing_if = "is_false")]
     pub deduped: bool,
 }
@@ -403,7 +398,7 @@ pub struct OpenDecision {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub task_status: Option<String>,
+    pub task_status: Option<TaskStatus>,
     pub subject: String,
     pub class: i32,
     pub question: String,

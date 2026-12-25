@@ -1,27 +1,26 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 use qm_herdr::{
-    canonical_or_clean_path, ensure_agy_trusted_workspace_for_agent, git_common_dir_async,
-    inspect_git_checkout_async, list_git_worktrees_async, prepare_task_worktree,
-    prepare_task_worktree_async, start_and_deliver_prompt, transient_readiness_error_kind,
-    BoxFuture, HerdrBackend, HerdrError, LaunchFailureStage, OpenPaneRequest, PaneFenceProbe,
-    ReadinessPolicy, StartAgentRequest, WorktreePrep, DEFAULT_AGENT_START_TIMEOUT_MS,
-    TRANSIENT_RPC_CODE_AGENT_NOT_READY, TRANSIENT_RPC_CODE_AGENT_PANE_BUSY,
+    canonical_or_clean_path, git_common_dir_async, inspect_git_checkout_async,
+    list_git_worktrees_async, HerdrBackend, HerdrError, PaneFenceProbe, ReadinessPolicy,
 };
+use qm_orchestrator::{
+    DispatchLaunchRequest, DispatchService, DispatchSpec, OrchestratorError, WorkdirSpec,
+};
+pub use qm_orchestrator::{GitWorktreePreparer, WorktreePreparer};
 use qm_store::{
     agent_name_for_task, branch_for_task, clean_posix_path, detect_foreign_task_id,
     extract_model_from_argv, is_branch_for_task, is_verify_agent_name_for_task, resolve_repo_path,
     short_title, validate_agent_kind, validate_claim_ttl, AttachFenceState, ClaimTaskInput,
     ConfigError, DispatchMode, DispatchRecord, DispatchRetrySummary, DomainError, QmConfig,
-    RecordDispatchAttachInput, RecordDispatchFailureInput, RecordDispatchInput, Store, StoreError,
-    UnclaimTaskInput, WriteStore, QM_WORKER_TASK_ENV,
+    RecordDispatchAttachInput, RecordDispatchInput, Store, StoreError, WriteStore,
+    QM_WORKER_TASK_ENV,
 };
 use serde::Serialize;
 
-use crate::herdr_metadata::{
-    pane_metadata_from_prime_data, pane_metadata_from_task_detail, report_pane_metadata_best_effort,
-};
+use crate::herdr_metadata::{pane_metadata_from_task_detail, report_pane_metadata_best_effort};
 use crate::render::render_dispatch_brief;
 
 /// Unified error type across store and Herdr operations in `qm-cli`.
@@ -73,91 +72,12 @@ impl From<HerdrError> for CliError {
     }
 }
 
-/// Thin seam for preparing or reusing a local git worktree during dispatch.
-pub trait WorktreePreparer: Send + Sync {
-    fn prepare(
-        &self,
-        repo_path: &Path,
-        worktree_root: &Path,
-        branch_prefix: &str,
-        base_branch: &str,
-        task_id: &str,
-        task_title: &str,
-    ) -> Result<WorktreePrep, HerdrError>;
-
-    /// Async-safe entry point (default delegates to [`Self::prepare`];
-    /// [`GitWorktreePreparer`] overrides this with `spawn_blocking`).
-    fn prepare_async<'a>(
-        &'a self,
-        repo_path: &'a Path,
-        worktree_root: &'a Path,
-        branch_prefix: &'a str,
-        base_branch: &'a str,
-        task_id: &'a str,
-        task_title: &'a str,
-    ) -> BoxFuture<'a, Result<WorktreePrep, HerdrError>> {
-        let res = self.prepare(
-            repo_path,
-            worktree_root,
-            branch_prefix,
-            base_branch,
-            task_id,
-            task_title,
-        );
-        Box::pin(async move { res })
-    }
-}
-
-/// Default [`WorktreePreparer`] invoking `git worktree` via `qm-herdr`.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct GitWorktreePreparer;
-
-impl WorktreePreparer for GitWorktreePreparer {
-    fn prepare(
-        &self,
-        repo_path: &Path,
-        worktree_root: &Path,
-        branch_prefix: &str,
-        base_branch: &str,
-        task_id: &str,
-        task_title: &str,
-    ) -> Result<WorktreePrep, HerdrError> {
-        prepare_task_worktree(
-            repo_path,
-            worktree_root,
-            branch_prefix,
-            base_branch,
-            task_id,
-            task_title,
-        )
-    }
-
-    fn prepare_async<'a>(
-        &'a self,
-        repo_path: &'a Path,
-        worktree_root: &'a Path,
-        branch_prefix: &'a str,
-        base_branch: &'a str,
-        task_id: &'a str,
-        task_title: &'a str,
-    ) -> BoxFuture<'a, Result<WorktreePrep, HerdrError>> {
-        let repo_path = repo_path.to_path_buf();
-        let worktree_root = worktree_root.to_path_buf();
-        let branch_prefix = branch_prefix.to_string();
-        let base_branch = base_branch.to_string();
-        let task_id = task_id.to_string();
-        let task_title = task_title.to_string();
-        Box::pin(async move {
-            prepare_task_worktree_async(
-                repo_path,
-                worktree_root,
-                branch_prefix,
-                base_branch,
-                task_id,
-                task_title,
-            )
-            .await
-        })
+impl From<OrchestratorError> for CliError {
+    fn from(err: OrchestratorError) -> Self {
+        match err {
+            OrchestratorError::Store(e) => Self::Store(e),
+            OrchestratorError::Herdr(e) => Self::Herdr(e),
+        }
     }
 }
 
@@ -463,299 +383,46 @@ pub async fn execute_dispatch_with_options(
         })
         .await?;
 
-    let launch_result = launch_claimed_task(
-        writer,
-        cfg,
-        &repo_path,
-        worktree_root,
-        herdr,
-        worktrees,
-        LaunchContext {
-            task_id: &claim_res.task.id,
-            task_title: &claim_res.task.title,
-            actor: &actor,
-            agent_name: &agent_name,
-            agent_kind: &agent_kind,
-            model: model.as_deref(),
-            mode: req.mode,
-            focus: req.focus,
-            fencing: claim_res.fencing,
-            notes_limit: req.notes_limit,
-            readiness: options.readiness,
-            agy_settings_path: options.agy_settings_path.as_deref(),
-        },
-    )
-    .await;
-
-    match launch_result {
-        Ok(output) => Ok(output),
-        Err(LaunchError::PrimeNotDelivered { err, failure }) => {
-            // Persist the loud failure record (event + note + needs_me) BEFORE
-            // releasing the claim. If recording fails, do not silently release.
-            writer.record_dispatch_failure(&failure).await?;
-            if let Ok(detail) = writer.task_detail(&claim_res.task.id, 0).await {
-                let meta = pane_metadata_from_task_detail(
-                    &detail,
-                    Some(failure.mode),
-                    None,
-                    Some(&failure.agent_name),
-                );
-                report_pane_metadata_best_effort(herdr, &failure.pane_id, &meta).await;
-            }
-            if claim_res.acquired_new_claim {
-                let _ = writer
-                    .unclaim_task(&UnclaimTaskInput {
-                        task_id: claim_res.task.id.clone(),
-                        actor: actor.clone(),
-                        expected_fencing: Some(claim_res.fencing),
-                    })
-                    .await;
-            }
-            Err(err)
-        }
-        Err(LaunchError::BeforePane(err) | LaunchError::RecordDispatchFailed(err)) => {
-            if claim_res.acquired_new_claim {
-                let _ = writer
-                    .unclaim_task(&UnclaimTaskInput {
-                        task_id: claim_res.task.id.clone(),
-                        actor: actor.clone(),
-                        expected_fencing: Some(claim_res.fencing),
-                    })
-                    .await;
-            }
-            Err(err)
-        }
-    }
-}
-
-enum LaunchError {
-    BeforePane(CliError),
-    PrimeNotDelivered {
-        err: CliError,
-        failure: Box<RecordDispatchFailureInput>,
-    },
-    RecordDispatchFailed(CliError),
-}
-
-struct LaunchContext<'a> {
-    task_id: &'a str,
-    task_title: &'a str,
-    actor: &'a str,
-    agent_name: &'a str,
-    agent_kind: &'a str,
-    model: Option<&'a str>,
-    mode: DispatchMode,
-    focus: bool,
-    fencing: i64,
-    notes_limit: i64,
-    readiness: ReadinessPolicy,
-    agy_settings_path: Option<&'a Path>,
-}
-
-async fn launch_claimed_task(
-    writer: &WriteStore,
-    cfg: &QmConfig,
-    repo_path: &Path,
-    worktree_root: &Path,
-    herdr: &dyn HerdrBackend,
-    worktrees: &dyn WorktreePreparer,
-    ctx: LaunchContext<'_>,
-) -> Result<DispatchOutput, LaunchError> {
-    let wt = worktrees
-        .prepare_async(
+    let dispatch_service = DispatchService::new(writer, cfg, herdr, worktrees);
+    let launch_req = DispatchLaunchRequest {
+        spec: DispatchSpec::Work { mode: req.mode },
+        task_id: claim_res.task.id.clone(),
+        task_title: claim_res.task.title.clone(),
+        actor: actor.clone(),
+        agent_name: agent_name.clone(),
+        agent_kind: agent_kind.clone(),
+        model: model.clone(),
+        claim_fencing: claim_res.fencing,
+        focus: req.focus,
+        notes_limit: req.notes_limit,
+        tab_label: short_title(&claim_res.task.title, 34),
+        workdir: WorkdirSpec::GitWorktree {
             repo_path,
-            worktree_root,
-            cfg.branch_prefix(),
-            cfg.base_branch(),
-            ctx.task_id,
-            ctx.task_title,
-        )
-        .await
-        .map_err(|e| LaunchError::BeforePane(e.into()))?;
-    let worktree_path = wt.path.to_string_lossy().to_string();
-
-    // Seed `agy` folder trust for the exact worktree path before opening the
-    // pane or starting the agent. Non-`agy` kinds skip this without touching
-    // the `agy` settings file.
-    ensure_agy_trusted_workspace_for_agent(ctx.agent_kind, &wt.path, ctx.agy_settings_path)
-        .map_err(|e| LaunchError::BeforePane(e.into()))?;
-
-    // Render the prime output AS the worker (with QUARTERMASTER_TASK=<id>) so
-    // the delivered brief plainly surfaces the Phase 3 worker attestation fence.
-    let prime_data = writer
-        .task_prime_data(ctx.task_id, ctx.notes_limit, Some(ctx.task_id))
-        .await
-        .map_err(|e| LaunchError::BeforePane(e.into()))?;
-    let brief_text = render_dispatch_brief(
-        ctx.mode,
-        &prime_data,
-        &worktree_path,
-        &wt.branch,
-        ctx.fencing,
-    );
-
-    let mut pane_env = cfg.agent_env(ctx.agent_kind);
-    pane_env.insert("QUARTERMASTER_ACTOR".to_string(), ctx.actor.to_string());
-    // Arm the Phase 3 worker fence in the pane environment unconditionally.
-    pane_env.insert(QM_WORKER_TASK_ENV.to_string(), ctx.task_id.to_string());
-
-    let opened = herdr
-        .open_or_reuse_pane(&OpenPaneRequest {
-            worktree_path: worktree_path.clone(),
-            agent_name: ctx.agent_name.to_string(),
-            tab_label: short_title(ctx.task_title, 34),
-            env: pane_env,
-            focus: ctx.focus,
-        })
-        .await
-        .map_err(|e| LaunchError::BeforePane(e.into()))?;
-
-    let args = cfg.agent_args(ctx.agent_kind, ctx.model);
-    let start_req = StartAgentRequest {
-        agent_name: ctx.agent_name.to_string(),
-        kind: ctx.agent_kind.to_string(),
-        pane_id: opened.pane_id.clone(),
-        args,
-        timeout_ms: DEFAULT_AGENT_START_TIMEOUT_MS,
+            worktree_root: worktree_root.to_path_buf(),
+        },
+        extra_env: BTreeMap::new(),
+        readiness: options.readiness,
+        state_dir: None,
+        agy_settings_path: options.agy_settings_path.clone(),
+        unclaim_on_failure: claim_res.acquired_new_claim,
     };
 
-    let launch_outcome = match start_and_deliver_prompt(
-        herdr,
-        &start_req,
-        &brief_text,
-        ctx.readiness,
-    )
-    .await
-    {
-        Ok(outcome) => outcome,
-        Err(launch_err) => {
-            let underlying = launch_err.error.to_string();
-            let rpc_method = match launch_err.stage {
-                LaunchFailureStage::AgentStart => "agent.start".to_string(),
-                LaunchFailureStage::Readiness => "agent.get".to_string(),
-                LaunchFailureStage::PromptDelivery => "agent.prompt".to_string(),
-            };
-            let cli_err: CliError = match transient_readiness_error_kind(&launch_err.error) {
-                    Some(TRANSIENT_RPC_CODE_AGENT_PANE_BUSY) => HerdrError::Rpc {
-                        method: rpc_method,
-                        code: TRANSIENT_RPC_CODE_AGENT_PANE_BUSY.to_string(),
-                        message: format!(
-                            "prime was never delivered after {} attempt(s) ({}): pane {} (workspace {}) remained busy (not an available shell): {}; task {} marked needs_me — inspect the pane in Herdr and re-run dispatch or `quartermaster-rs prime {}`",
-                            launch_err.attempts,
-                            launch_err.stage.as_str(),
-                            opened.pane_id,
-                            opened.workspace_id,
-                            underlying,
-                            ctx.task_id,
-                            ctx.task_id
-                        ),
-                    }
-                    .into(),
-                    Some(TRANSIENT_RPC_CODE_AGENT_NOT_READY) => HerdrError::Rpc {
-                        method: rpc_method,
-                        code: TRANSIENT_RPC_CODE_AGENT_NOT_READY.to_string(),
-                        message: format!(
-                            "prime was never delivered after {} attempt(s) ({}): pane {} (workspace {}) did not become interactive-ready (may be waiting at a startup/folder-trust prompt): {}; task {} marked needs_me — confirm it in Herdr and re-run dispatch or `quartermaster-rs prime {}`",
-                            launch_err.attempts,
-                            launch_err.stage.as_str(),
-                            opened.pane_id,
-                            opened.workspace_id,
-                            underlying,
-                            ctx.task_id,
-                            ctx.task_id
-                        ),
-                    }
-                    .into(),
-                    _ if launch_err.stage == LaunchFailureStage::Readiness => HerdrError::Rpc {
-                        method: rpc_method,
-                        code: TRANSIENT_RPC_CODE_AGENT_NOT_READY.to_string(),
-                        message: format!(
-                            "prime was never delivered after {} attempt(s) ({}): pane {} (workspace {}) did not become interactive-ready (may be waiting at a startup/folder-trust prompt): {}; task {} marked needs_me — confirm it in Herdr and re-run dispatch or `quartermaster-rs prime {}`",
-                            launch_err.attempts,
-                            launch_err.stage.as_str(),
-                            opened.pane_id,
-                            opened.workspace_id,
-                            underlying,
-                            ctx.task_id,
-                            ctx.task_id
-                        ),
-                    }
-                    .into(),
-                    _ => HerdrError::Protocol(format!(
-                        "prime was never delivered after {} attempt(s) ({}) for pane {} (workspace {}): {}",
-                        launch_err.attempts,
-                        launch_err.stage.as_str(),
-                        opened.pane_id,
-                        opened.workspace_id,
-                        underlying
-                    ))
-                    .into(),
-                };
-
-            return Err(LaunchError::PrimeNotDelivered {
-                err: cli_err,
-                failure: Box::new(RecordDispatchFailureInput {
-                    task_id: ctx.task_id.to_string(),
-                    actor: ctx.actor.to_string(),
-                    agent_name: ctx.agent_name.to_string(),
-                    agent_kind: ctx.agent_kind.to_string(),
-                    model: ctx.model.map(ToString::to_string),
-                    mode: ctx.mode,
-                    workspace_id: opened.workspace_id.clone(),
-                    pane_id: opened.pane_id.clone(),
-                    tab_id: opened.tab_id.clone(),
-                    worktree_path: worktree_path.clone(),
-                    branch: wt.branch.clone(),
-                    claim_fencing: ctx.fencing,
-                    stage: launch_err.stage.as_str().to_string(),
-                    attempts: launch_err.attempts,
-                    retries: launch_err.retries,
-                    error: underlying,
-                    now: None,
-                }),
-            });
-        }
-    };
-
-    let record = writer
-        .record_dispatch(&RecordDispatchInput {
-            task_id: ctx.task_id.to_string(),
-            actor: ctx.actor.to_string(),
-            agent_name: ctx.agent_name.to_string(),
-            agent_kind: ctx.agent_kind.to_string(),
-            model: ctx.model.map(ToString::to_string),
-            mode: ctx.mode,
-            workspace_id: opened.workspace_id.clone(),
-            pane_id: opened.pane_id.clone(),
-            tab_id: opened.tab_id.clone(),
-            worktree_path: worktree_path.clone(),
-            branch: wt.branch.clone(),
-            claim_fencing: ctx.fencing,
-            retries: launch_outcome.retries,
-            now: None,
+    let mode = req.mode;
+    let fencing = claim_res.fencing;
+    let launched = dispatch_service
+        .launch(&launch_req, |prime_data, prepared| {
+            Ok(render_dispatch_brief(
+                mode,
+                prime_data,
+                &prepared.path_str,
+                &prepared.branch,
+                fencing,
+            ))
         })
         .await
-        .map_err(|e| LaunchError::RecordDispatchFailed(e.into()))?;
+        .map_err(|err| CliError::from(*err.error))?;
 
-    // Messages already included in the opening prime brief should not echo back
-    // on the worker's very first tool call; clear any stale dirty flag too.
-    if ctx.mode == DispatchMode::Work {
-        let _ = writer
-            .mark_brief_messages_hook_delivered(ctx.task_id, Some(ctx.actor), None)
-            .await;
-        if let Ok(state_dir) = qm_store::default_state_dir() {
-            crate::messages::clear_inbox_dirty(&state_dir, ctx.task_id);
-        }
-    }
-
-    let pane_meta = pane_metadata_from_prime_data(
-        &prime_data,
-        Some(record.mode),
-        None,
-        Some(&record.agent_name),
-    );
-    report_pane_metadata_best_effort(herdr, &record.pane_id, &pane_meta).await;
-
+    let record = launched.record;
     Ok(DispatchOutput {
         task_id: record.task_id,
         already_running: false,
@@ -767,12 +434,12 @@ async fn launch_claimed_task(
         pane_id: record.pane_id,
         tab_id: record.tab_id,
         worktree_path: record.worktree_path,
-        worktree_reused: wt.reused,
-        workspace_reused: opened.reused_workspace,
+        worktree_reused: launched.worktree_reused,
+        workspace_reused: launched.workspace_reused,
         branch: record.branch,
         claim_fencing: record.claim_fencing,
         event_id: Some(record.event_id),
-        focused: ctx.focus,
+        focused: req.focus,
         attached: false,
         attach_event_id: None,
         fence: None,
@@ -1474,8 +1141,8 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use qm_herdr::{
-        AgentInfo, AgentReadiness, BoxFuture, InspectedPane, OpenedPane, PaneFenceProbe,
-        RunningAgent, StartedAgent,
+        AgentInfo, AgentReadiness, BoxFuture, InspectedPane, OpenPaneRequest, OpenedPane,
+        PaneFenceProbe, RunningAgent, StartAgentRequest, StartedAgent, WorktreePrep,
     };
     use qm_store::{
         clean_posix_path, AgentSection, AttachFenceStatus, CatchupData, ClaimTaskInput,

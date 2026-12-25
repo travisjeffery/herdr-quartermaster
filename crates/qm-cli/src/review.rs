@@ -1,26 +1,26 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use qm_herdr::{
-    ensure_agy_trusted_workspace_for_agent, start_and_deliver_prompt, HerdrBackend, HerdrError,
-    OpenPaneRequest, ReadinessPolicy, RunningAgent, StartAgentRequest,
-    DEFAULT_AGENT_START_TIMEOUT_MS,
+use qm_herdr::{HerdrBackend, HerdrError, ReadinessPolicy, RunningAgent};
+use qm_orchestrator::{
+    DispatchLaunchRequest, DispatchService, DispatchSpec, GitWorktreePreparer, WorkdirSpec,
 };
 use qm_store::{
     agent_name_for_task, is_idle_or_done_worker_status, is_live_worker_status, is_valid_head_sha,
     require_head_sha, resolve_repo_path, resolve_role_instructions, reviewer_agent_name_for_task,
     short_title, validate_agent_kind, DispatchMode, DispatchRetrySummary, DomainError,
-    DoorbellOutcome, QmConfig, RecordDispatchInput, RequestReviewInput, RequestReviewOutcome,
-    ReviewAskInput, ReviewAskResult, ReviewLoop, ReviewVerdictInput, ReviewVerdictResult,
-    StoreError, TaskCleanupReport, WriteStore, DEFAULT_REVIEWER_ROLE, QM_WORKER_TASK_ENV,
+    DoorbellOutcome, QmConfig, RequestReviewInput, RequestReviewOutcome, ReviewAskInput,
+    ReviewAskResult, ReviewLoop, ReviewVerdictInput, ReviewVerdictResult, StoreError,
+    TaskCleanupReport, TaskStatus, WriteStore, DEFAULT_REVIEWER_ROLE,
 };
 use serde::Serialize;
 
 use crate::cleanup::run_post_close_cleanup;
 use crate::dispatch::CliError;
 use crate::herdr_metadata::{
-    pane_metadata_from_prime_data, pane_metadata_from_task_detail, refresh_task_panes_with_backend,
+    pane_metadata_from_task_detail, refresh_task_panes_with_backend,
     report_pane_metadata_best_effort,
 };
 use crate::messages::{mark_inbox_dirty_default, ring_doorbell_for_task};
@@ -197,7 +197,7 @@ pub async fn execute_review_start_with_policy(
     }
 
     let task = writer.task_detail(&req.task_id, 0).await?;
-    if task.status == "closed" {
+    if task.status == TaskStatus::Closed {
         return Err(StoreError::InvalidTransition(format!(
             "cannot start review on closed task {}",
             task.id
@@ -449,91 +449,65 @@ pub async fn execute_review_start_with_policy(
         task.repo.as_deref(),
         work_dispatch.as_ref(),
     )?;
-    let workdir_str = workdir.to_string_lossy().to_string();
-
-    ensure_agy_trusted_workspace_for_agent(&kind, &workdir, None)?;
-
-    // Re-read prime_data after recording the review round so the brief includes
-    // the newly opened review loop/round + fresh evaluation skeleton.
-    let fresh_prime = writer
-        .task_prime_data(&task.id, req.notes_limit, Some(&task.id))
-        .await?;
     let role_instructions =
         resolve_role_instructions(cfg, &round_res.round.reviewer_role).map_err(StoreError::from)?;
-    let brief_text = render_review_dispatch_brief(ReviewDispatchBrief {
-        data: &fresh_prime,
-        round: round_res.round.round,
-        max_rounds: round_res.loop_state.max_rounds,
-        head_sha: &round_res.round.head_sha,
-        reviewer_actor: &reviewer_actor,
-        reviewer_role: &round_res.round.reviewer_role,
-        role_instructions: role_instructions.as_deref(),
-        workdir: &workdir_str,
-        branch: &branch,
-    });
 
-    let mut pane_env = cfg.agent_env(&kind);
-    pane_env.insert("QUARTERMASTER_ACTOR".to_string(), reviewer_actor.clone());
-    pane_env.insert(
-        "QUARTERMASTER_REVIEW_ROUND".to_string(),
-        round_res.round.round.to_string(),
-    );
-    // Unconditionally arm the Phase 3 worker attestation fence in the reviewer pane:
-    // reviewers produce evaluations (`close --eval` / `review verdict`), NEVER attestations.
-    pane_env.insert(QM_WORKER_TASK_ENV.to_string(), task.id.clone());
-
-    let opened = herdr
-        .open_or_reuse_pane(&OpenPaneRequest {
-            worktree_path: workdir_str.clone(),
-            agent_name: final_agent_name.clone(),
-            tab_label: format!(
-                "rev r{}: {}",
-                round_res.round.round,
-                short_title(&task.title, 24)
-            ),
-            env: pane_env,
-            focus: req.focus,
-        })
-        .await?;
-
-    let args = cfg.agent_args(&kind, model.as_deref());
-    let start_req = StartAgentRequest {
-        agent_name: final_agent_name.clone(),
-        kind: kind.clone(),
-        pane_id: opened.pane_id.clone(),
-        args,
-        timeout_ms: DEFAULT_AGENT_START_TIMEOUT_MS,
+    let worktrees = GitWorktreePreparer;
+    let dispatch_service = DispatchService::new(writer, cfg, herdr, &worktrees);
+    let launch_req = DispatchLaunchRequest {
+        spec: DispatchSpec::Review {
+            round: round_res.round.round,
+            head_sha: round_res.round.head_sha.clone(),
+            reviewer_role: round_res.round.reviewer_role.clone(),
+        },
+        task_id: task.id.clone(),
+        task_title: task.title.clone(),
+        actor: reviewer_actor.clone(),
+        agent_name: final_agent_name,
+        agent_kind: kind,
+        model: model.clone(),
+        claim_fencing: task.claim.fencing,
+        focus: req.focus,
+        notes_limit: req.notes_limit,
+        tab_label: format!(
+            "rev r{}: {}",
+            round_res.round.round,
+            short_title(&task.title, 24)
+        ),
+        workdir: WorkdirSpec::ExistingDir {
+            dir: workdir,
+            branch,
+        },
+        extra_env: BTreeMap::new(),
+        readiness,
+        state_dir: Some(state_dir.to_path_buf()),
+        agy_settings_path: None,
+        // Independent reviewer launches never own the worker's claim.
+        unclaim_on_failure: false,
     };
-    let launch_outcome = start_and_deliver_prompt(herdr, &start_req, &brief_text, readiness)
-        .await
-        .map_err(|launch_err| launch_err.error)?;
 
-    let record = writer
-        .record_dispatch(&RecordDispatchInput {
-            task_id: task.id.clone(),
-            actor: reviewer_actor.clone(),
-            agent_name: final_agent_name.clone(),
-            agent_kind: kind.clone(),
-            model: model.clone(),
-            mode: DispatchMode::Verify,
-            workspace_id: opened.workspace_id.clone(),
-            pane_id: opened.pane_id.clone(),
-            tab_id: opened.tab_id.clone(),
-            worktree_path: workdir_str.clone(),
-            branch: branch.clone(),
-            claim_fencing: task.claim.fencing,
-            retries: launch_outcome.retries,
-            now: None,
+    let round_num = round_res.round.round;
+    let max_rounds = round_res.loop_state.max_rounds;
+    let head_sha_ref = round_res.round.head_sha.as_str();
+    let reviewer_actor_ref = reviewer_actor.as_str();
+    let reviewer_role_ref = round_res.round.reviewer_role.as_str();
+    let launched = dispatch_service
+        .launch(&launch_req, |fresh_prime, prepared| {
+            Ok(render_review_dispatch_brief(ReviewDispatchBrief {
+                data: fresh_prime,
+                round: round_num,
+                max_rounds,
+                head_sha: head_sha_ref,
+                reviewer_actor: reviewer_actor_ref,
+                reviewer_role: reviewer_role_ref,
+                role_instructions: role_instructions.as_deref(),
+                workdir: &prepared.path_str,
+                branch: &prepared.branch,
+            }))
         })
-        .await?;
-
-    let pane_meta = pane_metadata_from_prime_data(
-        &fresh_prime,
-        Some(DispatchMode::Verify),
-        Some(round_res.round.round),
-        Some(&record.agent_name),
-    );
-    report_pane_metadata_best_effort(herdr, &record.pane_id, &pane_meta).await;
+        .await
+        .map_err(|err| CliError::from(*err.error))?;
+    let record = launched.record;
 
     Ok(ReviewStartOutput {
         task_id: task.id,
@@ -576,7 +550,7 @@ pub async fn execute_review_ask(
         &ask.message.to_task_id,
         &ask.message.from_actor,
         &ask.message.id,
-        &ask.message.kind,
+        ask.message.kind.as_str(),
         false,
         doorbell,
     )
@@ -616,7 +590,7 @@ pub async fn execute_review_verdict(
             &fb.to_task_id,
             &fb.from_actor,
             &fb.id,
-            &fb.kind,
+            fb.kind.as_str(),
             false,
             doorbell,
         )

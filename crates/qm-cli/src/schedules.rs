@@ -7,8 +7,7 @@ use qm_store::{
     has_current_round_ready_for_verification_note, parse_rfc3339_utc, reviewer_agent_name_for_task,
     ActiveScheduledTaskRecord, DispatchMode, DomainError, QmConfig, RecordScheduleStuckInput,
     ReviewLoop, ScheduledPaneState, WriteStore, DEFAULT_REVIEWER_ROLE,
-    ESCALATION_AWAITING_ATTESTATION, REVIEW_STATE_CAN_MERGE, REVIEW_STATE_CHANGES_REQUESTED,
-    REVIEW_STATE_ESCALATED, REVIEW_STATE_PENDING,
+    REVIEW_STATE_CHANGES_REQUESTED,
 };
 use serde::Serialize;
 
@@ -238,8 +237,8 @@ async fn reconcile_one_task(
     //    wedged reviewer is detected immediately rather than treated as running.
     let review_loop = writer.review_loop(&task.id).await?;
     if let Some(ref lp) = review_loop {
-        match lp.state.as_str() {
-            REVIEW_STATE_PENDING => {
+        match lp.typed_state() {
+            qm_store::ReviewLoopState::Pending { round: _ } => {
                 let pending_round = lp
                     .pending_round()
                     .map(|r| r.round)
@@ -331,20 +330,34 @@ async fn reconcile_one_task(
                         )
                         .await
                     }
+                    ScheduledPaneState::Unknown => {
+                        let summary = format!(
+                            "reviewer round {pending_round} pane status is unclassified/unknown without a verdict"
+                        );
+                        record_stuck_item(
+                            writer,
+                            req,
+                            task,
+                            "reviewer_status_unknown",
+                            &summary,
+                            Some(pane_state.as_str()),
+                            Some(pending_round),
+                        )
+                        .await
+                    }
                 };
             }
-            REVIEW_STATE_ESCALATED => {
-                let (reason_code, summary) = if lp.escalated_why == ESCALATION_AWAITING_ATTESTATION
-                {
-                    (
+            qm_store::ReviewLoopState::Escalated { round, reason } => {
+                let (reason_code, summary) = match reason {
+                    qm_store::EscalationReason::AwaitingAttestation => (
                         "awaiting_attestation",
                         "review routed to operator for attestation",
-                    )
-                } else {
-                    (
+                    ),
+                    qm_store::EscalationReason::MaxRoundsReached
+                    | qm_store::EscalationReason::Other => (
                         "review_escalated",
                         "review loop escalated for operator attention",
-                    )
+                    ),
                 };
                 return record_stuck_item(
                     writer,
@@ -353,11 +366,11 @@ async fn reconcile_one_task(
                     reason_code,
                     summary,
                     None,
-                    Some(lp.current_round),
+                    Some(round),
                 )
                 .await;
             }
-            REVIEW_STATE_CAN_MERGE => {
+            qm_store::ReviewLoopState::CanMerge { round } => {
                 return record_stuck_item(
                     writer,
                     req,
@@ -365,16 +378,16 @@ async fn reconcile_one_task(
                     "review_passed_unclosed",
                     "review passed but scheduled task is still non-closed",
                     None,
-                    Some(lp.current_round),
+                    Some(round),
                 )
                 .await;
             }
-            REVIEW_STATE_CHANGES_REQUESTED => {
+            qm_store::ReviewLoopState::ChangesRequested { .. }
+            | qm_store::ReviewLoopState::Uninitialized => {
                 // Handled below: allow a fresh review round only if the worker
                 // posted a new current-round READY FOR VERIFICATION note after
                 // the latest verdict; otherwise treat as stalled.
             }
-            _ => {}
         }
     }
 
@@ -430,6 +443,18 @@ async fn reconcile_one_task(
                 task,
                 "worker_blocked",
                 "worker pane is blocked",
+                Some(worker_state.as_str()),
+                review_loop.as_ref().map(|l| l.current_round),
+            )
+            .await;
+        }
+        ScheduledPaneState::Unknown => {
+            return record_stuck_item(
+                writer,
+                req,
+                task,
+                "worker_status_unknown",
+                "worker pane status is unclassified/unknown",
                 Some(worker_state.as_str()),
                 review_loop.as_ref().map(|l| l.current_round),
             )
@@ -1040,7 +1065,7 @@ worktree = false
             task_id: "t-stk111".to_string(),
             schedule_name: "daily-sweep".to_string(),
             title: "Daily sweep".to_string(),
-            status: "in_progress".to_string(),
+            status: qm_store::TaskStatus::InProgress,
             reason_code: "reviewer_idle_without_verdict".to_string(),
             summary: "reviewer round 1 pane is idle without a verdict".to_string(),
             detected_at: "2026-12-24T22:00:00Z".to_string(),
@@ -1703,6 +1728,37 @@ worktree = false
         assert_eq!(
             by_id(&r4, &t_rewedge.id).reason_code,
             "reviewer_exited_without_verdict"
+        );
+
+        // Unclassified "unknown" Herdr status must NEVER be treated as Working
+        // or clear stuck alerts (for either reviewer or worker panes).
+        herdr.set_agent(&rw_rev_name, "unknown", "w1:p-rev-idle");
+        herdr.set_agent(&agent_name_for_task(&t_working.id), "unknown", "w1:p-work");
+        let r5 = execute_schedule_reconcile_with_policy(
+            &writer,
+            &cfg,
+            &state_dir,
+            &herdr,
+            &reconcile_req(false),
+            fast_policy(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            by_id(&r5, &t_rewedge.id).action,
+            ScheduleReconcileAction::StuckAlerted
+        );
+        assert_eq!(
+            by_id(&r5, &t_rewedge.id).reason_code,
+            "reviewer_status_unknown"
+        );
+        assert_eq!(
+            by_id(&r5, &t_working.id).action,
+            ScheduleReconcileAction::StuckAlerted
+        );
+        assert_eq!(
+            by_id(&r5, &t_working.id).reason_code,
+            "worker_status_unknown"
         );
 
         let _ = fs::remove_dir_all(&tmp);
