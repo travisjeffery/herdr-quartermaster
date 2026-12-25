@@ -185,7 +185,7 @@ impl Sprint3Harness {
             .await
             .expect("connect writer");
         let status = writer.migrate().await.expect("migrate sprint3 schema");
-        assert_eq!(status.versions, vec![1, 2, 3, 4, 5]);
+        assert_eq!(status.versions, vec![1, 2, 3, 4, 5, 6]);
         assert_eq!(status.max_version, CURRENT_SCHEMA_VERSION);
         let reader = Store::connect(cfg.clone()).await.expect("connect reader");
 
@@ -1134,6 +1134,7 @@ async fn evidence_artifacts_and_submissions_persist_and_verify_projection_parity
             duration_ms: 420,
             actor: "review-gate".to_string(),
             review_round: Some(1),
+            cwd: String::new(),
             now: None,
         })
         .await
@@ -1209,6 +1210,7 @@ async fn evidence_artifacts_and_submissions_persist_and_verify_projection_parity
             duration_ms: 310,
             actor: "review-gate".to_string(),
             review_round: Some(1),
+            cwd: String::new(),
             now: None,
         })
         .await

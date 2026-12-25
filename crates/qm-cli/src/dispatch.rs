@@ -3,8 +3,9 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use qm_herdr::{
-    canonical_or_clean_path, git_common_dir_async, inspect_git_checkout_async,
-    list_git_worktrees_async, HerdrBackend, HerdrError, PaneFenceProbe, ReadinessPolicy,
+    apply_handoff_checkpoint_to_worktree_async, canonical_or_clean_path, git_common_dir_async,
+    inspect_git_checkout_async, list_git_worktrees_async, HerdrBackend, HerdrError, PaneFenceProbe,
+    ReadinessPolicy,
 };
 use qm_orchestrator::{
     DispatchLaunchRequest, DispatchService, DispatchSpec, OrchestratorError, WorkdirSpec,
@@ -14,12 +15,14 @@ use qm_store::{
     agent_name_for_task, branch_for_task, clean_posix_path, detect_foreign_task_id,
     extract_model_from_argv, is_branch_for_task, is_verify_agent_name_for_task, resolve_repo_path,
     short_title, validate_agent_kind, validate_claim_ttl, AttachFenceState, ClaimTaskInput,
-    ConfigError, DispatchMode, DispatchRecord, DispatchRetrySummary, DomainError, QmConfig,
-    RecordDispatchAttachInput, RecordDispatchInput, Store, StoreError, WriteStore,
+    ConfigError, DispatchMode, DispatchRecord, DispatchRetrySummary, DomainError,
+    HandoffCheckpoint, HandoffResumeStatus, MessageKind, MessageState, PickupHandoffInput,
+    QmConfig, RecordDispatchAttachInput, RecordDispatchInput, Store, StoreError, WriteStore,
     QM_WORKER_TASK_ENV,
 };
 use serde::Serialize;
 
+use crate::frontier::render_handoff_resume_section;
 use crate::herdr_metadata::{pane_metadata_from_task_detail, report_pane_metadata_best_effort};
 use crate::render::render_dispatch_brief;
 
@@ -141,6 +144,8 @@ pub struct DispatchOutput {
     pub fence: Option<AttachFenceState>,
     #[serde(default, skip_serializing_if = "DispatchRetrySummary::is_empty")]
     pub retries: DispatchRetrySummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<HandoffResumeStatus>,
 }
 
 /// Structured output returned by `quartermaster-rs focus <id>`.
@@ -162,6 +167,8 @@ pub struct DispatchOptions {
     /// Optional explicit path to the `agy` settings file (used in tests so
     /// automated runs never touch the operator's real settings file).
     pub agy_settings_path: Option<PathBuf>,
+    /// Optional `handoff` message ID (`msg-<12 hex>`) to resume from (T3.4).
+    pub from_handoff: Option<String>,
 }
 
 /// Orchestrates `dispatch <id>`:
@@ -207,6 +214,7 @@ pub async fn execute_dispatch(
         DispatchOptions {
             readiness: ReadinessPolicy::from_env(),
             agy_settings_path: None,
+            from_handoff: None,
         },
     )
     .await
@@ -233,6 +241,7 @@ pub async fn execute_dispatch_with_policy(
         DispatchOptions {
             readiness,
             agy_settings_path: None,
+            from_handoff: None,
         },
     )
     .await
@@ -373,6 +382,45 @@ pub async fn execute_dispatch_with_options(
         .into());
     }
 
+    // Resolve optional `--from-handoff <msg-id>` before claiming so invalid
+    // handoff IDs fail fast with zero store mutations.
+    let handoff_ctx = if let Some(raw_id) = options
+        .from_handoff
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let msg = writer.get_message(raw_id).await?;
+        if msg.kind != MessageKind::Handoff {
+            return Err(DomainError::InvalidInput(format!(
+                "message {} has kind {}, expected handoff",
+                msg.id, msg.kind
+            ))
+            .into());
+        }
+        if msg.state == MessageState::Withdrawn {
+            return Err(StoreError::InvalidTransition(format!(
+                "cannot resume from withdrawn handoff {}",
+                msg.id
+            ))
+            .into());
+        }
+        if msg.state == MessageState::PickedUp
+            && msg.picked_up_by_task.as_deref() != Some(preflight.task.id.as_str())
+        {
+            return Err(StoreError::Conflict(format!(
+                "handoff {} was already picked up by task {}",
+                msg.id,
+                msg.picked_up_by_task.as_deref().unwrap_or("unknown")
+            ))
+            .into());
+        }
+        let cp = HandoffCheckpoint::from_message(&msg);
+        Some((msg, cp))
+    } else {
+        None
+    };
+
     // Atomically claim the task using Phase 2 fenced claim semantics.
     let claim_res = writer
         .claim_for_dispatch(&ClaimTaskInput {
@@ -382,6 +430,78 @@ pub async fn execute_dispatch_with_options(
             now: None,
         })
         .await?;
+
+    let mut extra_env = BTreeMap::new();
+    let mut workdir_spec = WorkdirSpec::GitWorktree {
+        repo_path: repo_path.clone(),
+        worktree_root: worktree_root.to_path_buf(),
+    };
+    let mut handoff_resume: Option<(
+        qm_store::Message,
+        Option<HandoffCheckpoint>,
+        HandoffResumeStatus,
+    )> = None;
+    let mut worktree_reused_override: Option<bool> = None;
+
+    if let Some((handoff_msg, cp)) = handoff_ctx {
+        // Prepare the worktree up front so we can apply the handoff WIP patch
+        // before `DispatchService` inspects git state and renders the brief.
+        let wt = worktrees
+            .prepare_async(
+                &repo_path,
+                worktree_root,
+                cfg.branch_prefix(),
+                cfg.base_branch(),
+                &claim_res.task.id,
+                &claim_res.task.title,
+            )
+            .await?;
+        worktree_reused_override = Some(wt.reused);
+
+        let (wip_applied, wip_note) = if let Some(ref checkpoint) = cp {
+            if wt.path.is_dir() && checkpoint.wip_patch.is_some() {
+                apply_handoff_checkpoint_to_worktree_async(wt.path.clone(), checkpoint.clone())
+                    .await
+                    .unwrap_or_else(|e| (false, format!("WIP patch apply failed: {e}")))
+            } else {
+                (false, String::new())
+            }
+        } else {
+            (false, String::new())
+        };
+
+        let picked_up = if handoff_msg.state == MessageState::PickedUp {
+            true
+        } else {
+            writer
+                .pickup_handoff(&PickupHandoffInput {
+                    message_id: handoff_msg.id.clone(),
+                    task_id: claim_res.task.id.clone(),
+                    actor: actor.clone(),
+                    now: None,
+                })
+                .await
+                .is_ok()
+        };
+
+        extra_env.insert(
+            "QUARTERMASTER_HANDOFF_ID".to_string(),
+            handoff_msg.id.clone(),
+        );
+        let status = HandoffResumeStatus {
+            handoff_message_id: handoff_msg.id.clone(),
+            source_branch: cp.as_ref().and_then(|c| c.branch.clone()),
+            source_head_sha: cp.as_ref().and_then(|c| c.head_sha.clone()),
+            wip_patch_applied: wip_applied,
+            wip_patch_note: wip_note,
+            picked_up,
+        };
+        workdir_spec = WorkdirSpec::ExistingDir {
+            dir: wt.path,
+            branch: wt.branch,
+        };
+        handoff_resume = Some((handoff_msg, cp, status));
+    }
 
     let dispatch_service = DispatchService::new(writer, cfg, herdr, worktrees);
     let launch_req = DispatchLaunchRequest {
@@ -396,11 +516,8 @@ pub async fn execute_dispatch_with_options(
         focus: req.focus,
         notes_limit: req.notes_limit,
         tab_label: short_title(&claim_res.task.title, 34),
-        workdir: WorkdirSpec::GitWorktree {
-            repo_path,
-            worktree_root: worktree_root.to_path_buf(),
-        },
-        extra_env: BTreeMap::new(),
+        workdir: workdir_spec,
+        extra_env,
         readiness: options.readiness,
         state_dir: None,
         agy_settings_path: options.agy_settings_path.clone(),
@@ -409,15 +526,21 @@ pub async fn execute_dispatch_with_options(
 
     let mode = req.mode;
     let fencing = claim_res.fencing;
+    let handoff_for_brief = handoff_resume.as_ref();
     let launched = dispatch_service
         .launch(&launch_req, |prime_data, prepared| {
-            Ok(render_dispatch_brief(
+            let mut brief = render_dispatch_brief(
                 mode,
                 prime_data,
                 &prepared.path_str,
                 &prepared.branch,
                 fencing,
-            ))
+            );
+            if let Some((msg, cp, st)) = handoff_for_brief {
+                let section = render_handoff_resume_section(msg, cp.as_ref(), st);
+                brief = format!("{section}{brief}");
+            }
+            Ok(brief)
         })
         .await
         .map_err(|err| CliError::from(*err.error))?;
@@ -434,7 +557,7 @@ pub async fn execute_dispatch_with_options(
         pane_id: record.pane_id,
         tab_id: record.tab_id,
         worktree_path: record.worktree_path,
-        worktree_reused: launched.worktree_reused,
+        worktree_reused: worktree_reused_override.unwrap_or(launched.worktree_reused),
         workspace_reused: launched.workspace_reused,
         branch: record.branch,
         claim_fencing: record.claim_fencing,
@@ -444,6 +567,7 @@ pub async fn execute_dispatch_with_options(
         attach_event_id: None,
         fence: None,
         retries: record.retries,
+        handoff: handoff_resume.map(|(_, _, st)| st),
     })
 }
 
@@ -503,6 +627,7 @@ fn already_running_output(
         attached: false,
         attach_event_id: None,
         fence: None,
+        handoff: None,
     }
 }
 
@@ -1058,6 +1183,7 @@ pub async fn execute_dispatch_attach(
         attach_event_id: Some(res.attach_event_id),
         fence: Some(res.fence),
         retries: res.dispatch.retries,
+        handoff: None,
     })
 }
 
@@ -2850,6 +2976,7 @@ mod tests {
                 DispatchOptions {
                     readiness: fast_policy,
                     agy_settings_path: Some(settings_path.clone()),
+                    from_handoff: None,
                 },
             )
             .await
@@ -2891,6 +3018,7 @@ mod tests {
             DispatchOptions {
                 readiness: fast_policy,
                 agy_settings_path: Some(settings_path.clone()),
+                from_handoff: None,
             },
         )
         .await
@@ -2948,6 +3076,7 @@ mod tests {
             DispatchOptions {
                 readiness: fast_policy,
                 agy_settings_path: Some(settings_path.clone()),
+                from_handoff: None,
             },
         )
         .await
@@ -2990,6 +3119,7 @@ mod tests {
             DispatchOptions {
                 readiness: fast_policy,
                 agy_settings_path: Some(settings_path.clone()),
+                from_handoff: None,
             },
         )
         .await
@@ -3037,6 +3167,7 @@ mod tests {
             DispatchOptions {
                 readiness: fast_policy,
                 agy_settings_path: Some(settings_path.clone()),
+                from_handoff: None,
             },
         )
         .await
@@ -3683,6 +3814,170 @@ mod tests {
         assert!(target_detail.claim.claimed_by.is_empty());
         assert_eq!(target_detail.claim.fencing, 0);
         assert!(target_detail.latest_dispatch.is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = admin
+            .execute("SELECT pg_advisory_unlock($1)", &[&DISPATCH_UNIT_LOCK_KEY])
+            .await;
+    }
+
+    #[tokio::test]
+    async fn dispatch_from_handoff_applies_wip_patch_picks_up_and_bootstraps_brief() {
+        let Some((_store, writer, admin, _driver)) = setup_unit_store(
+            "dispatch_from_handoff_applies_wip_patch_picks_up_and_bootstraps_brief",
+        )
+        .await
+        else {
+            return;
+        };
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp =
+            std::env::temp_dir().join(format!("qm-handoff-resume-{}-{nanos}", std::process::id()));
+        let repo = tmp.join("demo");
+        let wt_root = tmp.join("worktrees");
+        fs::create_dir_all(&repo).unwrap();
+
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["config", "user.name", "Test"]);
+        git(&repo, &["config", "user.email", "test@example.com"]);
+        fs::write(repo.join("code.rs"), "pub fn answer() -> i32 { 1 }\n").unwrap();
+        git(&repo, &["add", "code.rs"]);
+        git(&repo, &["commit", "-m", "init"]);
+
+        let source_wt = qm_herdr::prepare_task_worktree(
+            &repo,
+            &wt_root,
+            "tj/",
+            "main",
+            "t-src001",
+            "Source task",
+        )
+        .unwrap();
+        fs::write(
+            source_wt.path.join("code.rs"),
+            "pub fn answer() -> i32 { 42 }\n",
+        )
+        .unwrap();
+        let mut cp = qm_herdr::capture_handoff_git_snapshot(&source_wt.path).unwrap();
+        cp.failing_tests = vec!["tests::edge_case".to_string()];
+
+        let task = writer
+            .create_task(&CreateTaskInput {
+                title: "Resume from handoff task".to_string(),
+                repo: Some("demo".to_string()),
+                actor: "tj".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let ho = writer
+            .create_handoff(&qm_store::HandoffInput {
+                to_task_id: task.id.clone(),
+                from_task_id: None,
+                from_actor: "claude".to_string(),
+                summary: "Implemented answer=42; edge_case test still failing".to_string(),
+                proven: "core unit test passes".to_string(),
+                unproven: "edge_case test fails".to_string(),
+                stopped_at: "code.rs:1".to_string(),
+                branch: None,
+                head_sha: None,
+                worktree_path: None,
+                checkpoint: Some(cp),
+                within_seconds: Some(3600),
+                urgent: false,
+                now: None,
+            })
+            .await
+            .unwrap();
+
+        let mut cfg = QmConfig::default();
+        cfg.repos
+            .insert("demo".to_string(), repo.to_string_lossy().to_string());
+        let herdr = FakeHerdr::default();
+        let worktrees = GitWorktreePreparer;
+        let fast_policy = ReadinessPolicy {
+            timeout: std::time::Duration::from_secs(2),
+            initial_backoff: std::time::Duration::from_millis(1),
+            max_backoff: std::time::Duration::from_millis(5),
+        };
+
+        let out = execute_dispatch_with_options(
+            &writer,
+            &cfg,
+            &wt_root,
+            &herdr,
+            &worktrees,
+            &DispatchRequest {
+                task_id: task.id.clone(),
+                agent_kind: Some("codex".to_string()),
+                model: None,
+                mode: DispatchMode::Work,
+                focus: false,
+                actor: None,
+                ttl_seconds: None,
+                notes_limit: 20,
+            },
+            DispatchOptions {
+                readiness: fast_policy,
+                agy_settings_path: None,
+                from_handoff: Some(ho.id.clone()),
+            },
+        )
+        .await
+        .unwrap();
+
+        let resume = out.handoff.expect("handoff resume status present");
+        assert_eq!(resume.handoff_message_id, ho.id);
+        assert!(resume.picked_up);
+        assert!(resume.wip_patch_applied, "note: {}", resume.wip_patch_note);
+
+        // Verify the continuation worktree actually received the WIP patch!
+        assert_eq!(
+            fs::read_to_string(Path::new(&out.worktree_path).join("code.rs")).unwrap(),
+            "pub fn answer() -> i32 { 42 }\n"
+        );
+
+        // Verify QUARTERMASTER_HANDOFF_ID was injected into pane env and brief contains handoff context.
+        {
+            let st = herdr.state.lock().unwrap();
+            assert_eq!(
+                st.open_requests[0]
+                    .env
+                    .get("QUARTERMASTER_HANDOFF_ID")
+                    .map(String::as_str),
+                Some(ho.id.as_str())
+            );
+            assert!(st.prompts[0].1.contains("## Resuming from Handoff"));
+            assert!(st.prompts[0].1.contains("tests::edge_case"));
+            assert!(st.prompts[0].1.contains("code.rs:1"));
+        }
+
+        // Verify handoff message was marked picked_up in Postgres.
+        let msg_after = writer.get_message(&ho.id).await.unwrap();
+        assert_eq!(msg_after.state, MessageState::PickedUp);
+        assert_eq!(
+            msg_after.picked_up_by_task.as_deref(),
+            Some(task.id.as_str())
+        );
 
         let _ = fs::remove_dir_all(&tmp);
         let _ = admin

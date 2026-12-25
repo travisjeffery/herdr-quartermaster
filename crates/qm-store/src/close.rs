@@ -3,14 +3,15 @@ use std::time::SystemTime;
 use qm_core::{
     advisory_lock_id, authorize_attest_with_session, authorize_operator_close_with_session,
     authorize_review_action_with_session, criteria_digest, enumerate_criteria, evaluate_criteria,
-    evaluation_context_digest, extract_evidence_pointers, format_system_time_rfc3339,
-    is_valid_verdict_id, mint_protocol_id, require_task_id, transition_task, truncate_to_micros,
-    validate_attestation, validate_weak_criteria, AttestCloseInput, CloseOutcome, CloseResult,
-    CloseVerdict, DomainError, EvaluateCloseInput, EvaluationOutcome, EvaluationRecord,
-    OperatorCloseInput, PendingAttestation, StoreSideEffect, TaskAggregate, TaskCommand,
-    TaskEvaluationEntry, TaskNote, TaskStatus, TaskVerificationState, VerdictKind,
-    WeakCriteriaCloseInput, EVENT_TASK_CLOSED, EVENT_VERIFY_FAILED, EVENT_VERIFY_UNVERIFIABLE,
-    EVENT_VERIFY_WEAK, VERDICT_KIND_ATTESTED, VERDICT_KIND_OPERATOR, VERDICT_KIND_VERIFIED,
+    evaluation_context_digest, format_system_time_rfc3339, is_valid_verdict_id, mint_protocol_id,
+    require_task_id, transition_task, truncate_to_micros, validate_attestation,
+    validate_criterion_artifact_bindings, validate_weak_criteria, AttestCloseInput, CloseOutcome,
+    CloseResult, CloseVerdict, CriterionEvaluation, CriterionStatus, DomainError,
+    EvaluateCloseInput, EvaluationOutcome, EvaluationRecord, OperatorCloseInput,
+    PendingAttestation, StoreSideEffect, TaskAggregate, TaskCommand, TaskEvaluationEntry, TaskNote,
+    TaskStatus, TaskVerificationState, VerdictKind, WeakCriteriaCloseInput, EVENT_TASK_CLOSED,
+    EVENT_VERIFY_FAILED, EVENT_VERIFY_UNVERIFIABLE, EVENT_VERIFY_WEAK, VERDICT_KIND_ATTESTED,
+    VERDICT_KIND_OPERATOR, VERDICT_KIND_VERIFIED,
 };
 use serde_json::{json, Value};
 use tokio_postgres::{IsolationLevel, Row, Transaction};
@@ -25,7 +26,9 @@ use crate::review::{
     sync_pending_review_round_tx, sync_review_loop_on_operator_close_tx,
 };
 use crate::store::{load_task_dag_tx, Store};
-use crate::submit::resolve_required_session_tx;
+use crate::submit::{
+    load_evidence_artifacts_tx, load_evidence_pointers_tx, resolve_required_session_tx,
+};
 use crate::write::{
     append_event_with_seq_tx, load_task_aggregate_for_update_tx, persist_task_aggregate_tx,
     release_task_leases_on_close_tx, WriteStore,
@@ -101,6 +104,17 @@ impl WriteStore {
         &self,
         input: &EvaluateCloseInput,
     ) -> Result<CloseResult, StoreError> {
+        self.evaluate_close_with_options(input, false).await
+    }
+
+    /// Variant of [`Self::evaluate_close`] that optionally requires every
+    /// `passed` criterion's `source` to cite a verified passing evidence
+    /// artifact (`art-<12 hex>`) recorded in `qm.evidence_artifacts`.
+    pub async fn evaluate_close_with_options(
+        &self,
+        input: &EvaluateCloseInput,
+        require_artifact_sources: bool,
+    ) -> Result<CloseResult, StoreError> {
         let task_id = require_task_id(&input.task_id, "task id")?;
         let actor = input.actor.trim().to_string();
         let now = truncate_to_micros(input.now.unwrap_or_else(|| self.now()));
@@ -118,7 +132,7 @@ impl WriteStore {
         lock_task_notes_tx(&tx, &task_id).await?;
         let mut effective_input = input.clone();
         effective_input.now = Some(now);
-        let result = evaluate_close_in_tx(&tx, &effective_input).await?;
+        let result = evaluate_close_in_tx(&tx, &effective_input, require_artifact_sources).await?;
         let _ = sync_pending_review_round_tx(&tx, &task_id, &actor, "", &[], &result, now).await?;
 
         tx.commit().await.map_err(|source| StoreError::Query {
@@ -177,7 +191,7 @@ impl WriteStore {
         let criteria_set = enumerate_criteria(&task.acceptance_criteria);
         let weak = validate_weak_criteria(&criteria_set, &input.weak)?;
         let notes = load_task_notes_asc_tx(&tx, &task_id).await?;
-        let pointers = extract_evidence_pointers(&notes);
+        let pointers = load_evidence_pointers_tx(&tx, &task_id, &notes).await?;
         let crit_digest = criteria_digest(&criteria_set)?;
         let ctx_digest =
             evaluation_context_digest(&task.title, &task.description, &criteria_set, &pointers)?;
@@ -195,6 +209,7 @@ impl WriteStore {
             reason: reason.clone(),
             awaiting_attestation: false,
             blocked_by_failure_event_id: None,
+            bound_artifacts: Vec::new(),
         };
         let payload = serialize_eval_record(&record)?;
         let (event_id, event_seq) = append_event_with_seq_tx(
@@ -359,7 +374,7 @@ impl WriteStore {
 
         let criteria_set = enumerate_criteria(&task.acceptance_criteria);
         let notes = load_task_notes_asc_tx(&tx, &task_id).await?;
-        let pointers = extract_evidence_pointers(&notes);
+        let pointers = load_evidence_pointers_tx(&tx, &task_id, &notes).await?;
         let current_ctx_digest =
             evaluation_context_digest(&task.title, &task.description, &criteria_set, &pointers)?;
         if record.context_digest != current_ctx_digest {
@@ -384,6 +399,19 @@ impl WriteStore {
             &record.passed_criteria,
             &record.blocked_criteria,
         )?;
+        let task_artifacts = load_evidence_artifacts_tx(&tx, &task_id, None, 1000).await?;
+        let attest_eval_view: Vec<CriterionEvaluation> = attested
+            .iter()
+            .map(|a| CriterionEvaluation {
+                criterion: a.criterion.clone(),
+                status: CriterionStatus::Passed,
+                evidence: a.evidence.clone(),
+                source: a.source.clone(),
+                blocked_by: String::new(),
+            })
+            .collect();
+        let bound_artifacts =
+            validate_criterion_artifact_bindings(&attest_eval_view, &task_artifacts, false)?;
 
         let verdict_id = mint_protocol_id("vrd")?;
         let blocked_checks: Vec<Value> = record
@@ -396,7 +424,7 @@ impl WriteStore {
                 })
             })
             .collect();
-        let evidence = json!({
+        let mut evidence = json!({
             "derived": record.derived,
             "criteria_digest": record.criteria_digest,
             "context_digest": record.context_digest,
@@ -405,6 +433,9 @@ impl WriteStore {
             "blocked_checks": blocked_checks,
             "attested_criteria": attested,
         });
+        if !bound_artifacts.is_empty() {
+            evidence["bound_artifacts"] = json!(bound_artifacts);
+        }
 
         let verdict = insert_close_verdict_tx(
             &tx,
@@ -741,7 +772,7 @@ pub(crate) async fn fetch_verification_state(
 
     let criteria = enumerate_criteria(&acceptance_criteria);
     let notes = load_task_notes_asc_tx(&tx, &task_id).await?;
-    let pointers = extract_evidence_pointers(&notes);
+    let pointers = load_evidence_pointers_tx(&tx, &task_id, &notes).await?;
     let context_digest = evaluation_context_digest(&title, &description, &criteria, &pointers)?;
 
     let verdict_rows = tx
@@ -930,7 +961,7 @@ pub(crate) async fn load_task_detail_verification_tx(
             None => {
                 let criteria = enumerate_criteria(acceptance_criteria);
                 let notes = load_task_notes_asc_tx(tx, task_id).await?;
-                let pointers = extract_evidence_pointers(&notes);
+                let pointers = load_evidence_pointers_tx(tx, task_id, &notes).await?;
                 evaluation_context_digest(title, description, &criteria, &pointers)?
             }
         };
@@ -961,6 +992,7 @@ pub(crate) async fn load_task_detail_verification_tx(
 pub(crate) async fn evaluate_close_in_tx(
     tx: &Transaction<'_>,
     input: &EvaluateCloseInput,
+    require_artifact_sources: bool,
 ) -> Result<CloseResult, StoreError> {
     let task_id = require_task_id(&input.task_id, "task id")?;
     let actor = input.actor.trim().to_string();
@@ -994,8 +1026,14 @@ pub(crate) async fn evaluate_close_in_tx(
 
     let criteria_set = enumerate_criteria(&task.acceptance_criteria);
     let validated = evaluate_criteria(&criteria_set, &input.evaluation)?;
+    let task_artifacts = load_evidence_artifacts_tx(tx, &task_id, None, 1000).await?;
+    let bound_artifacts = validate_criterion_artifact_bindings(
+        &validated.criteria,
+        &task_artifacts,
+        require_artifact_sources,
+    )?;
     let notes = load_task_notes_asc_tx(tx, &task_id).await?;
-    let pointers = extract_evidence_pointers(&notes);
+    let pointers = load_evidence_pointers_tx(tx, &task_id, &notes).await?;
     let crit_digest = criteria_digest(&criteria_set)?;
     let ctx_digest =
         evaluation_context_digest(&task.title, &task.description, &criteria_set, &pointers)?;
@@ -1003,12 +1041,15 @@ pub(crate) async fn evaluate_close_in_tx(
     let result = match validated.outcome {
         EvaluationOutcome::Passed => {
             let verdict_id = mint_protocol_id("vrd")?;
-            let evidence = json!({
+            let mut evidence = json!({
                 "derived": validated.derived,
                 "criteria_digest": crit_digest,
                 "context_digest": ctx_digest,
                 "criteria": validated.criteria,
             });
+            if !bound_artifacts.is_empty() {
+                evidence["bound_artifacts"] = json!(bound_artifacts);
+            }
             let verdict = insert_close_verdict_tx(
                 tx,
                 &verdict_id,
@@ -1107,6 +1148,7 @@ pub(crate) async fn evaluate_close_in_tx(
                 reason: reason.clone(),
                 awaiting_attestation: false,
                 blocked_by_failure_event_id: None,
+                bound_artifacts: bound_artifacts.clone(),
             };
             let payload = serialize_eval_record(&record)?;
             let (event_id, event_seq) = append_event_with_seq_tx(
@@ -1168,6 +1210,7 @@ pub(crate) async fn evaluate_close_in_tx(
                 reason: reason.clone(),
                 awaiting_attestation: false,
                 blocked_by_failure_event_id: None,
+                bound_artifacts: bound_artifacts.clone(),
             };
             let payload = serialize_eval_record(&record)?;
             let (event_id, event_seq) = append_event_with_seq_tx(
@@ -1231,6 +1274,7 @@ pub(crate) async fn evaluate_close_in_tx(
                 reason: reason.clone(),
                 awaiting_attestation,
                 blocked_by_failure_event_id: standing_failure.clone(),
+                bound_artifacts,
             };
             let payload = serialize_eval_record(&record)?;
             let (event_id, event_seq) = append_event_with_seq_tx(

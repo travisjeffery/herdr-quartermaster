@@ -12,8 +12,10 @@ extern "C" {
 }
 
 use qm_core::{
-    branch_for_task, clean_posix_path, is_branch_for_task, require_head_sha, sanitize_slug,
-    sanitize_worktree_branch, GitWorktreeState, WorktreePreserveReason,
+    branch_for_task, candidate_branch_name, clean_posix_path, is_branch_for_task, require_head_sha,
+    sanitize_slug, sanitize_worktree_branch, sha256_hex, truncate_snippet, GitWorktreeState,
+    HandoffCheckpoint, WorktreePreserveReason, HANDOFF_MAX_DIFFSTAT_BYTES, HANDOFF_MAX_LIST_ITEMS,
+    HANDOFF_MAX_WIP_PATCH_BYTES,
 };
 
 use crate::error::HerdrError;
@@ -1646,6 +1648,409 @@ pub async fn delete_merged_branch_async(
         })?
 }
 
+// ---------------------------------------------------------------------------
+// Speculative multi-candidate worktree helpers (T3.2)
+// ---------------------------------------------------------------------------
+
+/// Prepares (or reuses) an isolated linked git worktree for speculative
+/// candidate `candidate_index` (1-indexed) under
+/// `<worktree_root>/<repo>/<sanitized_branch>-c<index>`.
+pub fn prepare_candidate_worktree(
+    repo_path: &Path,
+    worktree_root: &Path,
+    branch_prefix: &str,
+    base_branch: &str,
+    task_id: &str,
+    task_title: &str,
+    candidate_index: usize,
+) -> Result<WorktreePrep, HerdrError> {
+    if !repo_path.is_dir() {
+        return Err(HerdrError::InvalidInput(format!(
+            "repository path does not exist or is not a directory: {}",
+            repo_path.display()
+        )));
+    }
+    if candidate_index == 0 {
+        return Err(HerdrError::InvalidInput(
+            "candidate_index must be >= 1".to_string(),
+        ));
+    }
+
+    let branch = candidate_branch_name(branch_prefix, task_id, task_title, candidate_index);
+    let target_path = worktree_target_path(worktree_root, repo_path, &branch)?;
+    let main_canon = canonical_or_clean(repo_path);
+    let target_canon = canonical_or_clean(&target_path);
+
+    let existing = list_git_worktrees(repo_path)?;
+    for wt in &existing {
+        if wt.is_bare || wt.is_prunable || !wt.path.is_dir() {
+            continue;
+        }
+        let wt_canon = canonical_or_clean(&wt.path);
+        if wt_canon == main_canon {
+            continue;
+        }
+        if wt.branch.as_deref() == Some(branch.as_str()) || wt_canon == target_canon {
+            return Ok(WorktreePrep {
+                path: wt.path.clone(),
+                branch: wt.branch.clone().unwrap_or(branch),
+                reused: true,
+            });
+        }
+    }
+
+    if let Some(parent) = target_path.parent() {
+        fs::create_dir_all(parent).map_err(|source| HerdrError::Io {
+            context: format!("create candidate worktree parent {}", parent.display()),
+            source,
+        })?;
+    }
+
+    let target_str = target_path.to_string_lossy().to_string();
+    if local_branch_exists(repo_path, &branch)? {
+        run_git(repo_path, &["worktree", "add", &target_str, &branch])?;
+    } else {
+        let base_ref = resolve_base_ref(repo_path, base_branch)?;
+        run_git(
+            repo_path,
+            &["worktree", "add", "-b", &branch, &target_str, &base_ref],
+        )?;
+    }
+
+    Ok(WorktreePrep {
+        path: target_path,
+        branch,
+        reused: false,
+    })
+}
+
+/// Async-safe wrapper for [`prepare_candidate_worktree`].
+pub async fn prepare_candidate_worktree_async(
+    repo_path: PathBuf,
+    worktree_root: PathBuf,
+    branch_prefix: String,
+    base_branch: String,
+    task_id: String,
+    task_title: String,
+    candidate_index: usize,
+) -> Result<WorktreePrep, HerdrError> {
+    tokio::task::spawn_blocking(move || {
+        prepare_candidate_worktree(
+            &repo_path,
+            &worktree_root,
+            &branch_prefix,
+            &base_branch,
+            &task_id,
+            &task_title,
+            candidate_index,
+        )
+    })
+    .await
+    .map_err(|err| {
+        HerdrError::Protocol(format!(
+            "prepare_candidate_worktree blocking task panicked/cancelled: {err}"
+        ))
+    })?
+}
+
+/// Reports whether `branch` ends with the speculative candidate suffix `-c<digit>`.
+pub fn is_candidate_branch_name(branch: &str) -> bool {
+    let trimmed = branch.trim();
+    let Some(idx) = trimmed.rfind("-c") else {
+        return false;
+    };
+    let tail = &trimmed[idx + 2..];
+    !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Removes an explicitly eliminated losing candidate's linked worktree and
+/// deletes its candidate branch using atomic compare-and-swap `update-ref -d`.
+///
+/// Hard rails:
+/// - Refuses main checkouts (must be a linked worktree).
+/// - Refuses protected/non-candidate branches (must match `-c<digit>`).
+pub fn remove_eliminated_candidate_worktree(
+    repo_root: &Path,
+    worktree_path: &Path,
+    branch: &str,
+    base_branch: &str,
+) -> Result<(bool, bool), HerdrError> {
+    let branch = branch.trim();
+    if !branch.is_empty()
+        && (is_protected_branch(repo_root, branch, base_branch)
+            || !is_candidate_branch_name(branch))
+    {
+        return Err(HerdrError::InvalidInput(format!(
+            "refusing to delete non-candidate or protected branch {branch:?}"
+        )));
+    }
+
+    let mut worktree_removed = false;
+    if worktree_path.exists() {
+        let main_canon = canonical_or_clean(repo_root);
+        let target_canon = canonical_or_clean(worktree_path);
+        if main_canon == target_canon {
+            return Err(HerdrError::InvalidInput(format!(
+                "refusing to remove main repository checkout {}",
+                worktree_path.display()
+            )));
+        }
+        if let Some(info) = inspect_git_checkout(worktree_path) {
+            if !info.is_linked_worktree {
+                return Err(HerdrError::InvalidInput(format!(
+                    "refusing to remove non-linked checkout {}",
+                    worktree_path.display()
+                )));
+            }
+        }
+        let path_str = worktree_path.to_string_lossy().to_string();
+        if run_git(repo_root, &["worktree", "remove", "--force", &path_str]).is_ok() {
+            worktree_removed = true;
+        } else if worktree_path.exists() {
+            fs::remove_dir_all(worktree_path).map_err(|source| HerdrError::Io {
+                context: format!(
+                    "remove eliminated candidate dir {}",
+                    worktree_path.display()
+                ),
+                source,
+            })?;
+            let _ = prune_worktrees(repo_root);
+            worktree_removed = true;
+        }
+    }
+
+    let mut branch_deleted = false;
+    if !branch.is_empty() && local_branch_exists(repo_root, branch)? {
+        let full_ref = format!("refs/heads/{branch}");
+        let oid = run_git(
+            repo_root,
+            &["rev-parse", "--verify", &format!("{full_ref}^{{commit}}")],
+        )?
+        .trim()
+        .to_string();
+        run_git(repo_root, &["update-ref", "-d", &full_ref, &oid])?;
+        branch_deleted = true;
+    }
+
+    Ok((worktree_removed, branch_deleted))
+}
+
+/// Async-safe wrapper for [`remove_eliminated_candidate_worktree`].
+pub async fn remove_eliminated_candidate_worktree_async(
+    repo_root: PathBuf,
+    worktree_path: PathBuf,
+    branch: String,
+    base_branch: String,
+) -> Result<(bool, bool), HerdrError> {
+    tokio::task::spawn_blocking(move || {
+        remove_eliminated_candidate_worktree(&repo_root, &worktree_path, &branch, &base_branch)
+    })
+    .await
+    .map_err(|err| {
+        HerdrError::Protocol(format!(
+            "remove_eliminated_candidate_worktree blocking task panicked/cancelled: {err}"
+        ))
+    })?
+}
+
+/// Computes `git diff --stat <base_ref>...<head_sha>` for comparative review briefs.
+pub fn diffstat_against_base(
+    repo_root: &Path,
+    base_branch: &str,
+    head_sha: &str,
+) -> Option<String> {
+    let base_ref = resolve_base_ref(repo_root, base_branch).ok()?;
+    let range = format!("{base_ref}...{head_sha}");
+    let out = run_git(repo_root, &["diff", "--stat", &range]).ok()?;
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(truncate_snippet(trimmed, HANDOFF_MAX_DIFFSTAT_BYTES))
+    }
+}
+
+/// Async-safe wrapper for [`diffstat_against_base`].
+pub async fn diffstat_against_base_async(
+    repo_root: PathBuf,
+    base_branch: String,
+    head_sha: String,
+) -> Option<String> {
+    tokio::task::spawn_blocking(move || diffstat_against_base(&repo_root, &base_branch, &head_sha))
+        .await
+        .ok()
+        .flatten()
+}
+
+// ---------------------------------------------------------------------------
+// Rich checkpoint/resume handoff helpers (T3.4)
+// ---------------------------------------------------------------------------
+
+/// Captures a structured [`HandoffCheckpoint`] (branch, 40-char HEAD SHA,
+/// worktree path, diffstat, untracked files, bounded WIP patch + SHA-256)
+/// from an existing git worktree directory.
+pub fn capture_handoff_git_snapshot(workdir: &Path) -> Result<HandoffCheckpoint, HerdrError> {
+    let Some(info) = inspect_git_checkout(workdir) else {
+        return Err(HerdrError::InvalidInput(format!(
+            "{} is not a git worktree",
+            workdir.display()
+        )));
+    };
+    let head_sha = run_git(&info.toplevel, &["rev-parse", "--verify", "HEAD^{commit}"])
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 40);
+
+    let diffstat = run_git(&info.toplevel, &["diff", "--stat", "HEAD"])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_snippet(&s, HANDOFF_MAX_DIFFSTAT_BYTES));
+
+    let untracked_files: Vec<String> = run_git(
+        &info.toplevel,
+        &["ls-files", "--others", "--exclude-standard"],
+    )
+    .ok()
+    .map(|raw| {
+        raw.lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .take(HANDOFF_MAX_LIST_ITEMS)
+            .map(ToString::to_string)
+            .collect()
+    })
+    .unwrap_or_default();
+
+    let raw_patch = run_git(&info.toplevel, &["diff", "HEAD"]).unwrap_or_default();
+    let (wip_patch, wip_patch_sha256, wip_patch_truncated) = if raw_patch.is_empty() {
+        (None, None, false)
+    } else {
+        let digest = sha256_hex(raw_patch.as_bytes());
+        if raw_patch.len() > HANDOFF_MAX_WIP_PATCH_BYTES {
+            let mut end = HANDOFF_MAX_WIP_PATCH_BYTES;
+            while end > 0 && !raw_patch.is_char_boundary(end) {
+                end -= 1;
+            }
+            (Some(raw_patch[..end].to_string()), Some(digest), true)
+        } else {
+            (Some(raw_patch), Some(digest), false)
+        }
+    };
+
+    Ok(HandoffCheckpoint {
+        branch: info.branch,
+        head_sha,
+        worktree_path: Some(clean_posix_path(&info.toplevel.to_string_lossy())),
+        diffstat,
+        untracked_files,
+        wip_patch,
+        wip_patch_sha256,
+        wip_patch_truncated,
+        failing_tests: Vec::new(),
+        receipt_ids: Vec::new(),
+    })
+}
+
+/// Async-safe wrapper for [`capture_handoff_git_snapshot`].
+pub async fn capture_handoff_git_snapshot_async(
+    workdir: PathBuf,
+) -> Result<HandoffCheckpoint, HerdrError> {
+    tokio::task::spawn_blocking(move || capture_handoff_git_snapshot(&workdir))
+        .await
+        .map_err(|err| {
+            HerdrError::Protocol(format!(
+                "capture_handoff_git_snapshot blocking task panicked/cancelled: {err}"
+            ))
+        })?
+}
+
+/// Safely applies a [`HandoffCheckpoint`]'s WIP patch onto a clean continuation
+/// worktree. Never overwrites dirty changes and degrades cleanly (returning
+/// `Ok((false, reason))`) when a patch is truncated or conflicts with HEAD.
+pub fn apply_handoff_checkpoint_to_worktree(
+    worktree_path: &Path,
+    checkpoint: &HandoffCheckpoint,
+) -> Result<(bool, String), HerdrError> {
+    let Some(ref patch) = checkpoint.wip_patch else {
+        return Ok((false, "handoff has no WIP patch to apply".to_string()));
+    };
+    if patch.is_empty() {
+        return Ok((false, "handoff WIP patch is empty".to_string()));
+    }
+    if checkpoint.wip_patch_truncated {
+        return Ok((
+            false,
+            "handoff WIP patch was truncated (>64 KiB); inspect source branch/worktree manually"
+                .to_string(),
+        ));
+    }
+    if let Some(ref expected_sha) = checkpoint.wip_patch_sha256 {
+        let actual = sha256_hex(patch.as_bytes());
+        if &actual != expected_sha {
+            return Ok((
+                false,
+                "handoff WIP patch SHA-256 mismatch; skipped auto-apply".to_string(),
+            ));
+        }
+    }
+
+    let dirty = inspect_worktree_dirty(worktree_path)?;
+    if dirty.is_dirty() {
+        return Ok((
+            false,
+            format!(
+                "continuation worktree already has local changes ({}); skipped auto-apply to avoid clobbering",
+                dirty.describe()
+            ),
+        ));
+    }
+
+    // Write patch to a temporary file inside the system temp dir and apply cleanly.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let patch_file =
+        std::env::temp_dir().join(format!("qm-handoff-{}-{nanos}.patch", std::process::id()));
+    fs::write(&patch_file, patch.as_bytes()).map_err(|source| HerdrError::Io {
+        context: format!("write temp handoff patch {}", patch_file.display()),
+        source,
+    })?;
+    let patch_path_str = patch_file.to_string_lossy().to_string();
+
+    let apply_res = run_git(worktree_path, &["apply", "--3way", &patch_path_str])
+        .or_else(|_| run_git(worktree_path, &["apply", &patch_path_str]));
+    let _ = fs::remove_file(&patch_file);
+
+    match apply_res {
+        Ok(_) => Ok((
+            true,
+            "applied handoff WIP patch cleanly to continuation worktree".to_string(),
+        )),
+        Err(err) => Ok((
+            false,
+            format!("could not cleanly auto-apply handoff WIP patch: {err}"),
+        )),
+    }
+}
+
+/// Async-safe wrapper for [`apply_handoff_checkpoint_to_worktree`].
+pub async fn apply_handoff_checkpoint_to_worktree_async(
+    worktree_path: PathBuf,
+    checkpoint: HandoffCheckpoint,
+) -> Result<(bool, String), HerdrError> {
+    tokio::task::spawn_blocking(move || {
+        apply_handoff_checkpoint_to_worktree(&worktree_path, &checkpoint)
+    })
+    .await
+    .map_err(|err| {
+        HerdrError::Protocol(format!(
+            "apply_handoff_checkpoint_to_worktree blocking task panicked/cancelled: {err}"
+        ))
+    })?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1861,6 +2266,188 @@ prunable gitdir file points to non-existent location
         assert_eq!(gs.untracked, 1);
         assert!(!gs.recent_commits.is_empty());
         assert!(gs.recent_commits[0].contains("worker commit"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn candidate_worktrees_isolate_branches_and_safely_remove_eliminated_losers() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("qm-cand-wt-test-{}-{nanos}", std::process::id()));
+        let repo = base.join("demo");
+        let wt_root = base.join("worktrees");
+        fs::create_dir_all(&repo).unwrap();
+
+        let git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["config", "user.name", "Test"]);
+        git(&repo, &["config", "user.email", "test@example.com"]);
+        fs::write(repo.join("lib.rs"), "pub fn v() -> i32 { 0 }\n").unwrap();
+        git(&repo, &["add", "lib.rs"]);
+        git(&repo, &["commit", "-m", "initial"]);
+
+        let c1 = prepare_candidate_worktree(
+            &repo,
+            &wt_root,
+            "tj/",
+            "main",
+            "t-cnd001",
+            "Build cache",
+            1,
+        )
+        .unwrap();
+        let c2 = prepare_candidate_worktree(
+            &repo,
+            &wt_root,
+            "tj/",
+            "main",
+            "t-cnd001",
+            "Build cache",
+            2,
+        )
+        .unwrap();
+        assert!(!c1.reused);
+        assert!(!c2.reused);
+        assert_ne!(c1.path, c2.path);
+        assert!(c1.branch.ends_with("-c1"));
+        assert!(c2.branch.ends_with("-c2"));
+        assert!(is_candidate_branch_name(&c1.branch));
+        assert!(!is_candidate_branch_name("main"));
+        assert!(!is_candidate_branch_name("tj/t-cnd001-build-cache"));
+
+        // Re-running reuses existing candidate worktree.
+        let c1_reused = prepare_candidate_worktree(
+            &repo,
+            &wt_root,
+            "tj/",
+            "main",
+            "t-cnd001",
+            "Build cache",
+            1,
+        )
+        .unwrap();
+        assert!(c1_reused.reused);
+        assert_eq!(c1_reused.path, c1.path);
+
+        // Hard rail: refuses removing main checkout or non-candidate branch.
+        assert!(remove_eliminated_candidate_worktree(&repo, &repo, "main", "main").is_err());
+        assert!(
+            remove_eliminated_candidate_worktree(&repo, &c1.path, "tj/regular-branch", "main")
+                .is_err()
+        );
+
+        // Commit on c1 and verify diffstat_against_base works, then remove eliminated c1.
+        fs::write(c1.path.join("lib.rs"), "pub fn v() -> i32 { 42 }\n").unwrap();
+        git(&c1.path, &["add", "lib.rs"]);
+        git(&c1.path, &["commit", "-m", "candidate 1 impl"]);
+        let c1_head = run_git(&c1.path, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let ds = diffstat_against_base(&repo, "main", &c1_head).expect("diffstat");
+        assert!(ds.contains("lib.rs"));
+
+        let (wt_rm, br_del) =
+            remove_eliminated_candidate_worktree(&repo, &c1.path, &c1.branch, "main").unwrap();
+        assert!(wt_rm);
+        assert!(br_del);
+        assert!(!c1.path.exists());
+        assert!(!local_branch_exists(&repo, &c1.branch).unwrap());
+        // Winner c2 remains intact.
+        assert!(c2.path.exists());
+        assert!(local_branch_exists(&repo, &c2.branch).unwrap());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn handoff_git_snapshot_captures_and_applies_wip_patch_safely() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("qm-handoff-wt-test-{}-{nanos}", std::process::id()));
+        let repo = base.join("demo");
+        let wt_root = base.join("worktrees");
+        fs::create_dir_all(&repo).unwrap();
+
+        let git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["config", "user.name", "Test"]);
+        git(&repo, &["config", "user.email", "test@example.com"]);
+        fs::write(repo.join("app.rs"), "fn main() { println!(\"v1\"); }\n").unwrap();
+        git(&repo, &["add", "app.rs"]);
+        git(&repo, &["commit", "-m", "init"]);
+
+        let wt1 =
+            prepare_task_worktree(&repo, &wt_root, "tj/", "main", "t-ho0001", "Source").unwrap();
+        fs::write(
+            wt1.path.join("app.rs"),
+            "fn main() { println!(\"v2 wip\"); }\n",
+        )
+        .unwrap();
+        fs::write(wt1.path.join("notes.tmp"), "scratch\n").unwrap();
+
+        let cp = capture_handoff_git_snapshot(&wt1.path).unwrap();
+        assert_eq!(cp.branch.as_deref(), Some(wt1.branch.as_str()));
+        assert_eq!(cp.head_sha.as_ref().map(String::len), Some(40));
+        assert!(cp.diffstat.as_deref().unwrap_or("").contains("app.rs"));
+        assert!(cp.untracked_files.contains(&"notes.tmp".to_string()));
+        assert!(cp.wip_patch.as_deref().unwrap_or("").contains("v2 wip"));
+        assert!(cp.wip_patch_sha256.is_some());
+        assert!(!cp.wip_patch_truncated);
+
+        // Apply onto a fresh clean continuation worktree -> succeeds!
+        let wt2 =
+            prepare_task_worktree(&repo, &wt_root, "tj/", "main", "t-ho0002", "Continue").unwrap();
+        let (applied, note) = apply_handoff_checkpoint_to_worktree(&wt2.path, &cp).unwrap();
+        assert!(applied, "expected WIP patch apply, got: {note}");
+        assert_eq!(
+            fs::read_to_string(wt2.path.join("app.rs")).unwrap(),
+            "fn main() { println!(\"v2 wip\"); }\n"
+        );
+
+        // Applying again to a now-dirty worktree refuses to clobber and returns Ok((false, ...)).
+        let (applied_again, skip_note) =
+            apply_handoff_checkpoint_to_worktree(&wt2.path, &cp).unwrap();
+        assert!(!applied_again);
+        assert!(skip_note.contains("already has local changes"));
+
+        // Tampered SHA-256 refuses auto-apply.
+        let wt3 =
+            prepare_task_worktree(&repo, &wt_root, "tj/", "main", "t-ho0003", "Tampered").unwrap();
+        let mut bad_cp = cp.clone();
+        bad_cp.wip_patch_sha256 = Some("0".repeat(64));
+        let (bad_applied, bad_note) =
+            apply_handoff_checkpoint_to_worktree(&wt3.path, &bad_cp).unwrap();
+        assert!(!bad_applied);
+        assert!(bad_note.contains("SHA-256 mismatch"));
 
         let _ = fs::remove_dir_all(&base);
     }

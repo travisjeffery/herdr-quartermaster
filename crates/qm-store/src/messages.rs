@@ -1142,15 +1142,75 @@ impl WriteStore {
         let _ = settle_overdue_messages_tx(&tx, Some(&touch), now).await?;
 
         let msg_id = mint_protocol_id("msg")?;
+        let cp = input.checkpoint.as_ref();
+        let branch_val = input
+            .branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                cp.and_then(|c| c.branch.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        let head_val = input
+            .head_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                cp.and_then(|c| c.head_sha.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        let worktree_val = input
+            .worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                cp.and_then(|c| c.worktree_path.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
         let mut metadata = json!({
             "proven": proven,
             "unproven": unproven,
             "stopped_at": stopped_at,
-            "branch": input.branch.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-            "head_sha": input.head_sha.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-            "worktree_path": input.worktree_path.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            "branch": branch_val,
+            "head_sha": head_val,
+            "worktree_path": worktree_val,
             "within_seconds": within,
         });
+        if let Some(cp) = cp {
+            if let Some(ref ds) = cp.diffstat {
+                if !ds.trim().is_empty() {
+                    metadata["diffstat"] = Value::String(ds.clone());
+                }
+            }
+            if !cp.untracked_files.is_empty() {
+                metadata["untracked_files"] = json!(cp.untracked_files);
+            }
+            if let Some(ref patch) = cp.wip_patch {
+                if !patch.is_empty() {
+                    metadata["wip_patch"] = Value::String(patch.clone());
+                }
+            }
+            if let Some(ref sha) = cp.wip_patch_sha256 {
+                if !sha.trim().is_empty() {
+                    metadata["wip_patch_sha256"] = Value::String(sha.clone());
+                }
+            }
+            if cp.wip_patch_truncated {
+                metadata["wip_patch_truncated"] = Value::Bool(true);
+            }
+            if !cp.failing_tests.is_empty() {
+                metadata["failing_tests"] = json!(cp.failing_tests);
+            }
+            if !cp.receipt_ids.is_empty() {
+                metadata["receipt_ids"] = json!(cp.receipt_ids);
+            }
+        }
         if input.urgent {
             metadata[MSG_META_URGENT] = Value::Bool(true);
         }

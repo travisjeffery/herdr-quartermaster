@@ -6,12 +6,22 @@
 //! reviews share one launch pipeline with identical failure recording,
 //! `agy` trust seeding, hook-delivery clearing, and Herdr pane metadata updates.
 
+pub mod candidates;
 pub mod dispatch;
 pub mod gates;
 pub mod inbox_dirty;
+pub mod receipts;
 pub mod reconcile;
 pub mod telemetry;
+pub mod trace;
 
+pub use candidates::{
+    execute_candidate_evaluate_and_review, execute_candidate_select_and_cleanup,
+    execute_multi_candidate_dispatch, execute_multi_candidate_dispatch_with_clock,
+    CandidateEvaluateReport, CandidateEvaluateRequest, CandidateGateOutcome, CandidateSelectReport,
+    CandidateWorktreePreparer, GitCandidateWorktreePreparer, MultiCandidateDispatchReport,
+    MultiCandidateDispatchRequest,
+};
 pub use dispatch::{
     DispatchLaunchError, DispatchLaunchOutcome, DispatchLaunchRequest, DispatchService,
     DispatchSpec, GitWorktreePreparer, OrchestratorError, PreparedWorkdir, WorkdirSpec,
@@ -23,6 +33,9 @@ pub use gates::{
 pub use inbox_dirty::{
     clear_inbox_dirty, inbox_dirty_file_path, mark_inbox_dirty, mark_inbox_dirty_default,
     read_inbox_dirty_snapshot, sync_inbox_dirty_after_drain, InboxDirtySnapshot,
+};
+pub use receipts::{
+    execute_command_with_receipt, ExecReceiptOutput, ExecReceiptRequest, DEFAULT_EXEC_TIMEOUT,
 };
 pub use reconcile::{
     compute_next_wakeup, compute_reconcile_plan, observe_snapshot, PaneSyncTarget, ReconcileAction,
@@ -36,3 +49,4 @@ pub use telemetry::{
     record_hook_tool_telemetry, save_telemetry_state_atomic, telemetry_file_path,
     telemetry_recently_active,
 };
+pub use trace::{load_enriched_task_trace, run_offline_replay_eval};

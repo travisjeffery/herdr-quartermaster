@@ -9,6 +9,7 @@ use crate::envelope::VersionedEnvelope;
 use crate::error::DomainError;
 use crate::models::{CloseVerdict, TaskNote};
 use crate::state::TaskStatus;
+use crate::submit::BoundEvidenceArtifact;
 
 /// Derived criterion evaluated when a task has no explicit `acceptance_criteria`.
 pub const DERIVED_GOAL_CRITERION: &str = "the task's goal, as its description states it, is met";
@@ -57,6 +58,8 @@ pub struct EvidencePointers {
     pub pr_urls: Vec<String>,
     pub run_urls: Vec<String>,
     pub ran_lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifact_ids: Vec<String>,
 }
 
 /// Per-criterion evaluation status.
@@ -240,6 +243,8 @@ pub struct EvaluationRecord {
     pub awaiting_attestation: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_by_failure_event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bound_artifacts: Vec<BoundEvidenceArtifact>,
 }
 
 /// One historical evaluation event attached to a task.
@@ -489,6 +494,7 @@ pub fn extract_evidence_pointers(notes: &[TaskNote]) -> EvidencePointers {
         pr_urls,
         run_urls,
         ran_lines,
+        artifact_ids: Vec::new(),
     }
 }
 
@@ -563,7 +569,7 @@ pub fn evaluation_context_digest(
     criteria: &CriteriaSet,
     pointers: &EvidencePointers,
 ) -> Result<String, DomainError> {
-    let payload = if criteria.derived {
+    let mut payload = if criteria.derived {
         json!({
             "kind": "evaluation_context",
             "derived": true,
@@ -584,6 +590,9 @@ pub fn evaluation_context_digest(
             "ran_lines": pointers.ran_lines,
         })
     };
+    if !pointers.artifact_ids.is_empty() {
+        payload["artifact_ids"] = json!(pointers.artifact_ids);
+    }
     VersionedEnvelope::v1(payload).canonical_sha256()
 }
 

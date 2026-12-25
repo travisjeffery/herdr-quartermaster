@@ -8,6 +8,7 @@
 //! build-from-anywhere release flow. The store-behaviour and import
 //! integration tests carry the safety instead.
 
+pub mod candidates;
 pub mod cleanup;
 pub mod close;
 pub mod config;
@@ -23,6 +24,7 @@ pub mod review;
 pub mod schedules;
 pub mod store;
 pub mod submit;
+pub mod trace;
 pub mod write;
 
 pub use cleanup::CleanupSweepLock;
