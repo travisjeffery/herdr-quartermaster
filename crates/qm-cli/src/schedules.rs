@@ -1155,6 +1155,8 @@ worktree = false
             })
             .await
             .unwrap();
+        let ready_dir = state_dir.join("roles").join(&t_ready.id);
+        fs::create_dir_all(&ready_dir).unwrap();
         let work_t = UNIX_EPOCH + Duration::from_secs(1_766_570_000);
         writer
             .record_dispatch(&RecordDispatchInput {
@@ -1167,7 +1169,7 @@ worktree = false
                 workspace_id: "w1".to_string(),
                 pane_id: "w1:p-ready".to_string(),
                 tab_id: Some("w1:t1".to_string()),
-                worktree_path: state_dir.display().to_string(),
+                worktree_path: ready_dir.display().to_string(),
                 branch: String::new(),
                 claim_fencing: claim.fencing,
                 retries: Default::default(),
@@ -1253,6 +1255,8 @@ worktree = false
             )
             .await
             .unwrap();
+        let stale_dir = state_dir.join("roles").join(&t_stale.id);
+        fs::create_dir_all(&stale_dir).unwrap();
         let later_dispatch = SystemTime::now() + Duration::from_secs(60);
         writer
             .record_dispatch(&RecordDispatchInput {
@@ -1265,7 +1269,7 @@ worktree = false
                 workspace_id: "w1".to_string(),
                 pane_id: "w1:p-stale".to_string(),
                 tab_id: Some("w1:t1".to_string()),
-                worktree_path: state_dir.display().to_string(),
+                worktree_path: stale_dir.display().to_string(),
                 branch: String::new(),
                 claim_fencing: stale_claim.fencing,
                 retries: Default::default(),

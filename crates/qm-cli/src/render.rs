@@ -2984,6 +2984,13 @@ pub fn render_cleanup_report(report: &TaskCleanupReport) -> String {
 
 pub fn render_cleanup_sweep_report(sweep: &CleanupSweepReport) -> String {
     let mut out = String::new();
+    if sweep.skipped_locked {
+        let _ = writeln!(
+            out,
+            "Cleanup sweep skipped: another cleanup --sweep currently holds the sweep lock."
+        );
+        return out;
+    }
     let mode = if sweep.dry_run { " (dry-run)" } else { "" };
     let _ = writeln!(
         out,

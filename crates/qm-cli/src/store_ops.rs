@@ -18,7 +18,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Subcommand};
-use qm_store::DomainError;
+use qm_store::{DomainError, Store};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -104,6 +104,8 @@ pub enum StoreCommand {
         #[arg(long)]
         no_health: bool,
     },
+    /// Verify materialized projection tables match replay of qm.events / qm.messages (read-only)
+    VerifyProjections,
 }
 
 #[derive(Debug, Subcommand)]
@@ -228,6 +230,40 @@ pub async fn execute(cmd: StoreCommand, as_json: bool) -> Result<ExitCode, CliEr
                 res.parity_rows_checked
             );
             Ok(ExitCode::SUCCESS)
+        }
+        StoreCommand::VerifyProjections => {
+            let store = Store::connect_env().await?;
+            let report = store.verify_projections().await?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| invalid(e.to_string()))?
+                );
+            } else {
+                for t in &report.tables {
+                    let status = if t.ok { "ok" } else { "MISMATCH" };
+                    println!(
+                        "  [{status}] {:<28} expected={} actual={} mismatches={}",
+                        t.table, t.expected_rows, t.actual_rows, t.mismatch_count
+                    );
+                }
+                if report.ok {
+                    println!(
+                        "All {} materialized projection tables match event replay.",
+                        report.tables.len()
+                    );
+                } else {
+                    println!("Found {} projection mismatch(es):", report.mismatches.len());
+                    for m in &report.mismatches {
+                        println!("  - {} [{}]: {}", m.table, m.key, m.detail);
+                    }
+                }
+            }
+            if report.ok {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::FAILURE)
+            }
         }
     }
 }

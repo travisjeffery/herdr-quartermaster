@@ -2,12 +2,12 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use qm_herdr::{
-    canonical_or_clean_path, ensure_agy_trusted_workspace_for_agent, git_common_dir,
-    inspect_git_checkout, list_git_worktrees, prepare_task_worktree, start_and_deliver_prompt,
-    transient_readiness_error_kind, HerdrBackend, HerdrError, LaunchFailureStage, OpenPaneRequest,
-    PaneFenceProbe, ReadinessPolicy, StartAgentRequest, WorktreePrep,
-    DEFAULT_AGENT_START_TIMEOUT_MS, TRANSIENT_RPC_CODE_AGENT_NOT_READY,
-    TRANSIENT_RPC_CODE_AGENT_PANE_BUSY,
+    canonical_or_clean_path, ensure_agy_trusted_workspace_for_agent, git_common_dir_async,
+    inspect_git_checkout_async, list_git_worktrees_async, prepare_task_worktree,
+    prepare_task_worktree_async, start_and_deliver_prompt, transient_readiness_error_kind,
+    BoxFuture, HerdrBackend, HerdrError, LaunchFailureStage, OpenPaneRequest, PaneFenceProbe,
+    ReadinessPolicy, StartAgentRequest, WorktreePrep, DEFAULT_AGENT_START_TIMEOUT_MS,
+    TRANSIENT_RPC_CODE_AGENT_NOT_READY, TRANSIENT_RPC_CODE_AGENT_PANE_BUSY,
 };
 use qm_store::{
     agent_name_for_task, branch_for_task, clean_posix_path, detect_foreign_task_id,
@@ -84,6 +84,28 @@ pub trait WorktreePreparer: Send + Sync {
         task_id: &str,
         task_title: &str,
     ) -> Result<WorktreePrep, HerdrError>;
+
+    /// Async-safe entry point (default delegates to [`Self::prepare`];
+    /// [`GitWorktreePreparer`] overrides this with `spawn_blocking`).
+    fn prepare_async<'a>(
+        &'a self,
+        repo_path: &'a Path,
+        worktree_root: &'a Path,
+        branch_prefix: &'a str,
+        base_branch: &'a str,
+        task_id: &'a str,
+        task_title: &'a str,
+    ) -> BoxFuture<'a, Result<WorktreePrep, HerdrError>> {
+        let res = self.prepare(
+            repo_path,
+            worktree_root,
+            branch_prefix,
+            base_branch,
+            task_id,
+            task_title,
+        );
+        Box::pin(async move { res })
+    }
 }
 
 /// Default [`WorktreePreparer`] invoking `git worktree` via `qm-herdr`.
@@ -108,6 +130,34 @@ impl WorktreePreparer for GitWorktreePreparer {
             task_id,
             task_title,
         )
+    }
+
+    fn prepare_async<'a>(
+        &'a self,
+        repo_path: &'a Path,
+        worktree_root: &'a Path,
+        branch_prefix: &'a str,
+        base_branch: &'a str,
+        task_id: &'a str,
+        task_title: &'a str,
+    ) -> BoxFuture<'a, Result<WorktreePrep, HerdrError>> {
+        let repo_path = repo_path.to_path_buf();
+        let worktree_root = worktree_root.to_path_buf();
+        let branch_prefix = branch_prefix.to_string();
+        let base_branch = base_branch.to_string();
+        let task_id = task_id.to_string();
+        let task_title = task_title.to_string();
+        Box::pin(async move {
+            prepare_task_worktree_async(
+                repo_path,
+                worktree_root,
+                branch_prefix,
+                base_branch,
+                task_id,
+                task_title,
+            )
+            .await
+        })
     }
 }
 
@@ -512,7 +562,7 @@ async fn launch_claimed_task(
     ctx: LaunchContext<'_>,
 ) -> Result<DispatchOutput, LaunchError> {
     let wt = worktrees
-        .prepare(
+        .prepare_async(
             repo_path,
             worktree_root,
             cfg.branch_prefix(),
@@ -520,6 +570,7 @@ async fn launch_claimed_task(
             ctx.task_id,
             ctx.task_title,
         )
+        .await
         .map_err(|e| LaunchError::BeforePane(e.into()))?;
     let worktree_path = wt.path.to_string_lossy().to_string();
 
@@ -1010,7 +1061,7 @@ pub async fn execute_dispatch_attach(
         .into());
     }
 
-    let git_info = inspect_git_checkout(Path::new(raw_cwd));
+    let git_info = inspect_git_checkout_async(PathBuf::from(raw_cwd)).await;
     let worktree_path = if let Some(ref gi) = git_info {
         clean_posix_path(&gi.toplevel.to_string_lossy())
     } else if let Some(wtp) = pane
@@ -1121,7 +1172,7 @@ pub async fn execute_dispatch_attach(
             }
         }
 
-        if let Some(repo_common) = git_common_dir(&repo_path) {
+        if let Some(repo_common) = git_common_dir_async(repo_path.clone()).await {
             let repo_common_canon = canonical_or_clean_path(&repo_common);
             if let Some(ref gi) = git_info {
                 if canonical_or_clean_path(&gi.common_dir) != repo_common_canon {
@@ -1143,7 +1194,7 @@ pub async fn execute_dispatch_attach(
                 .into());
             }
 
-            if let Ok(existing_wts) = list_git_worktrees(&repo_path) {
+            if let Ok(existing_wts) = list_git_worktrees_async(repo_path.clone()).await {
                 let expected_branch = branch_for_task(cfg.branch_prefix(), &task.id, &task.title);
                 let expected_target_canon =
                     qm_herdr::worktree_target_path(worktree_root, &repo_path, &expected_branch)

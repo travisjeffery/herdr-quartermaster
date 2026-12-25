@@ -16,11 +16,14 @@ use serde_json::{json, Value};
 use tokio_postgres::{IsolationLevel, Row, Transaction};
 
 use crate::error::StoreError;
+use crate::projections::{
+    mark_task_dispatches_closed_tx, upsert_verification_state_tx, UpsertVerificationProjection,
+};
 use crate::review::{
     check_self_review_tx, mark_review_loop_attested_closed_tx, sync_pending_review_round_tx,
 };
 use crate::store::Store;
-use crate::write::{append_event_tx, WriteStore};
+use crate::write::{append_event_tx, append_event_with_seq_tx, WriteStore};
 
 const VERIFICATION_EVENT_KINDS: &[&str] = &[
     EVENT_VERIFY_FAILED,
@@ -171,7 +174,7 @@ impl WriteStore {
             blocked_by_failure_event_id: None,
         };
         let payload = serialize_eval_record(&record)?;
-        let event_id = append_event_tx(
+        let (event_id, event_seq) = append_event_with_seq_tx(
             &tx,
             EVENT_VERIFY_WEAK,
             "task",
@@ -179,6 +182,21 @@ impl WriteStore {
             &actor,
             &payload,
             now,
+        )
+        .await?;
+        upsert_verification_state_tx(
+            &tx,
+            UpsertVerificationProjection {
+                task_id: &task_id,
+                event_seq,
+                event_id: &event_id,
+                event_kind: EVENT_VERIFY_WEAK,
+                actor: &actor,
+                created_at: now,
+                record_json: Some(&payload),
+                context_digest: Some(&record.context_digest),
+                awaiting_attestation: false,
+            },
         )
         .await?;
         let note_body = format_weak_note(&actor, &weak, &reason);
@@ -379,7 +397,7 @@ impl WriteStore {
             &reason,
         );
         let note = append_note_tx(&tx, &task_id, &actor, &note_body, now).await?;
-        let event_id = append_event_tx(
+        let (event_id, event_seq) = append_event_with_seq_tx(
             &tx,
             EVENT_TASK_CLOSED,
             "task",
@@ -395,6 +413,22 @@ impl WriteStore {
                 "attested_count": attested.len(),
             }),
             now,
+        )
+        .await?;
+        mark_task_dispatches_closed_tx(&tx, &task_id, now).await?;
+        upsert_verification_state_tx(
+            &tx,
+            UpsertVerificationProjection {
+                task_id: &task_id,
+                event_seq,
+                event_id: &event_id,
+                event_kind: EVENT_TASK_CLOSED,
+                actor: &actor,
+                created_at: now,
+                record_json: None,
+                context_digest: None,
+                awaiting_attestation: false,
+            },
         )
         .await?;
 
@@ -471,7 +505,7 @@ impl WriteStore {
         .await?;
         close_task_row_tx(&tx, &task_id, &verdict.id, &reason, now).await?;
 
-        let event_id = append_event_tx(
+        let (event_id, event_seq) = append_event_with_seq_tx(
             &tx,
             EVENT_TASK_CLOSED,
             "task",
@@ -483,6 +517,22 @@ impl WriteStore {
                 "reason": reason,
             }),
             now,
+        )
+        .await?;
+        mark_task_dispatches_closed_tx(&tx, &task_id, now).await?;
+        upsert_verification_state_tx(
+            &tx,
+            UpsertVerificationProjection {
+                task_id: &task_id,
+                event_seq,
+                event_id: &event_id,
+                event_kind: EVENT_TASK_CLOSED,
+                actor: &actor,
+                created_at: now,
+                record_json: None,
+                context_digest: None,
+                awaiting_attestation: false,
+            },
         )
         .await?;
 
@@ -720,7 +770,13 @@ pub(crate) async fn fetch_verification_state(
 }
 
 /// Loads close verdict + latest evaluation + pending attestation inside an
-/// existing read-only snapshot transaction (used by `fetch_task_detail`).
+/// existing read-only snapshot transaction (used by `fetch_task_detail` and
+/// `fetch_task_prime_data`).
+///
+/// Reads from `qm.task_verification_state` (PK lookup, no `qm.events` scan).
+/// When `precomputed_context_digest` is supplied (as in `prime`), skips
+/// reloading notes entirely.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn load_task_detail_verification_tx(
     tx: &Transaction<'_>,
     task_id: &str,
@@ -729,6 +785,7 @@ pub(crate) async fn load_task_detail_verification_tx(
     acceptance_criteria: &str,
     status: &str,
     close_verdict_id: Option<&str>,
+    precomputed_context_digest: Option<&str>,
 ) -> Result<
     (
         Option<CloseVerdict>,
@@ -760,18 +817,15 @@ pub(crate) async fn load_task_detail_verification_tx(
 
     let latest_row = tx
         .query_opt(
-            "SELECT seq, event_id, kind, actor, payload::text, created_at \
-             FROM qm.events \
-             WHERE entity_type = 'task' \
-               AND entity_id = $1 \
-               AND kind = ANY($2) \
-             ORDER BY seq DESC \
-             LIMIT 1",
-            &[&task_id, &VERIFICATION_EVENT_KINDS],
+            "SELECT latest_event_seq, latest_event_id, latest_event_kind, \
+                    latest_actor, latest_record_json::text, latest_created_at \
+             FROM qm.task_verification_state \
+             WHERE task_id = $1",
+            &[&task_id],
         )
         .await
         .map_err(|source| StoreError::Query {
-            context: "read latest verification event",
+            context: "read qm.task_verification_state projection",
             source,
         })?;
 
@@ -780,20 +834,40 @@ pub(crate) async fn load_task_detail_verification_tx(
     };
     let latest_kind: String = latest_row.get(2);
     if latest_kind == EVENT_TASK_CLOSED {
-        // Also surface the latest non-closed evaluation entry if any exists? No:
-        // once closed, `close_verdict` carries the closing proof.
         return Ok((close_verdict, None, None));
     }
+    let raw_payload: Option<String> = latest_row.get(4);
+    let Some(raw_payload) = raw_payload else {
+        return Ok((close_verdict, None, None));
+    };
+    let record: EvaluationRecord = serde_json::from_str(&raw_payload).map_err(|err| {
+        DomainError::InvalidInput(format!(
+            "corrupt verification projection record json: {err}"
+        ))
+    })?;
+    let created_at: SystemTime = latest_row.get(5);
+    let latest_eval = TaskEvaluationEntry {
+        seq: latest_row.get(0),
+        event_id: latest_row.get(1),
+        kind: latest_kind.clone(),
+        actor: latest_row.get(3),
+        created_at: format_system_time_rfc3339(created_at),
+        record,
+    };
 
-    let latest_eval = scan_evaluation_entry(&latest_row)?;
     let pending_attestation = if status != "closed"
         && latest_kind == EVENT_VERIFY_UNVERIFIABLE
         && latest_eval.record.awaiting_attestation
     {
-        let criteria = enumerate_criteria(acceptance_criteria);
-        let notes = load_task_notes_asc_tx(tx, task_id).await?;
-        let pointers = extract_evidence_pointers(&notes);
-        let current_ctx = evaluation_context_digest(title, description, &criteria, &pointers)?;
+        let current_ctx = match precomputed_context_digest {
+            Some(ctx) => ctx.to_string(),
+            None => {
+                let criteria = enumerate_criteria(acceptance_criteria);
+                let notes = load_task_notes_asc_tx(tx, task_id).await?;
+                let pointers = extract_evidence_pointers(&notes);
+                evaluation_context_digest(title, description, &criteria, &pointers)?
+            }
+        };
         if latest_eval.record.context_digest == current_ctx {
             Some(PendingAttestation {
                 event_id: latest_eval.event_id.clone(),
@@ -869,7 +943,7 @@ pub(crate) async fn evaluate_close_in_tx(
 
             let note_body = format_verified_note(&actor, &validated.passed, &reason);
             let note = append_note_tx(tx, &task_id, &actor, &note_body, now).await?;
-            let event_id = append_event_tx(
+            let (event_id, event_seq) = append_event_with_seq_tx(
                 tx,
                 EVENT_TASK_CLOSED,
                 "task",
@@ -885,6 +959,22 @@ pub(crate) async fn evaluate_close_in_tx(
                     "context_digest": ctx_digest,
                 }),
                 now,
+            )
+            .await?;
+            mark_task_dispatches_closed_tx(tx, &task_id, now).await?;
+            upsert_verification_state_tx(
+                tx,
+                UpsertVerificationProjection {
+                    task_id: &task_id,
+                    event_seq,
+                    event_id: &event_id,
+                    event_kind: EVENT_TASK_CLOSED,
+                    actor: &actor,
+                    created_at: now,
+                    record_json: None,
+                    context_digest: Some(&ctx_digest),
+                    awaiting_attestation: false,
+                },
             )
             .await?;
 
@@ -916,7 +1006,7 @@ pub(crate) async fn evaluate_close_in_tx(
                 blocked_by_failure_event_id: None,
             };
             let payload = serialize_eval_record(&record)?;
-            let event_id = append_event_tx(
+            let (event_id, event_seq) = append_event_with_seq_tx(
                 tx,
                 EVENT_VERIFY_FAILED,
                 "task",
@@ -924,6 +1014,21 @@ pub(crate) async fn evaluate_close_in_tx(
                 &actor,
                 &payload,
                 now,
+            )
+            .await?;
+            upsert_verification_state_tx(
+                tx,
+                UpsertVerificationProjection {
+                    task_id: &task_id,
+                    event_seq,
+                    event_id: &event_id,
+                    event_kind: EVENT_VERIFY_FAILED,
+                    actor: &actor,
+                    created_at: now,
+                    record_json: Some(&payload),
+                    context_digest: Some(&record.context_digest),
+                    awaiting_attestation: false,
+                },
             )
             .await?;
             let note_body = format_failed_note(&actor, &validated, &reason);
@@ -962,7 +1067,7 @@ pub(crate) async fn evaluate_close_in_tx(
                 blocked_by_failure_event_id: None,
             };
             let payload = serialize_eval_record(&record)?;
-            let event_id = append_event_tx(
+            let (event_id, event_seq) = append_event_with_seq_tx(
                 tx,
                 EVENT_VERIFY_WEAK,
                 "task",
@@ -970,6 +1075,21 @@ pub(crate) async fn evaluate_close_in_tx(
                 &actor,
                 &payload,
                 now,
+            )
+            .await?;
+            upsert_verification_state_tx(
+                tx,
+                UpsertVerificationProjection {
+                    task_id: &task_id,
+                    event_seq,
+                    event_id: &event_id,
+                    event_kind: EVENT_VERIFY_WEAK,
+                    actor: &actor,
+                    created_at: now,
+                    record_json: Some(&payload),
+                    context_digest: Some(&record.context_digest),
+                    awaiting_attestation: false,
+                },
             )
             .await?;
             let note_body = format_weak_note(&actor, &weak, &reason);
@@ -1010,7 +1130,7 @@ pub(crate) async fn evaluate_close_in_tx(
                 blocked_by_failure_event_id: standing_failure.clone(),
             };
             let payload = serialize_eval_record(&record)?;
-            let event_id = append_event_tx(
+            let (event_id, event_seq) = append_event_with_seq_tx(
                 tx,
                 EVENT_VERIFY_UNVERIFIABLE,
                 "task",
@@ -1018,6 +1138,21 @@ pub(crate) async fn evaluate_close_in_tx(
                 &actor,
                 &payload,
                 now,
+            )
+            .await?;
+            upsert_verification_state_tx(
+                tx,
+                UpsertVerificationProjection {
+                    task_id: &task_id,
+                    event_seq,
+                    event_id: &event_id,
+                    event_kind: EVENT_VERIFY_UNVERIFIABLE,
+                    actor: &actor,
+                    created_at: now,
+                    record_json: Some(&payload),
+                    context_digest: Some(&record.context_digest),
+                    awaiting_attestation,
+                },
             )
             .await?;
             let note_body = format_unverifiable_note(
@@ -1154,27 +1289,28 @@ async fn load_latest_verification_event_tx(
 ) -> Result<Option<RawVerificationEvent>, StoreError> {
     let row = tx
         .query_opt(
-            "SELECT event_id, kind, payload::text \
-             FROM qm.events \
-             WHERE entity_type = 'task' \
-               AND entity_id = $1 \
-               AND kind = ANY($2) \
-             ORDER BY seq DESC \
-             LIMIT 1",
-            &[&task_id, &VERIFICATION_EVENT_KINDS],
+            "SELECT latest_event_id, latest_event_kind, latest_record_json::text \
+             FROM qm.task_verification_state \
+             WHERE task_id = $1",
+            &[&task_id],
         )
         .await
         .map_err(|source| StoreError::Query {
-            context: "load latest verification event",
+            context: "load latest verification state projection",
             source,
         })?;
     let Some(row) = row else {
         return Ok(None);
     };
-    let raw_payload: String = row.get(2);
-    let payload: Value = serde_json::from_str(&raw_payload).map_err(|err| {
-        DomainError::InvalidInput(format!("corrupt verification event payload json: {err}"))
-    })?;
+    let raw_payload: Option<String> = row.get(2);
+    let payload: Value = match raw_payload {
+        Some(raw) => serde_json::from_str(&raw).map_err(|err| {
+            DomainError::InvalidInput(format!(
+                "corrupt verification projection record json: {err}"
+            ))
+        })?,
+        None => Value::Null,
+    };
     Ok(Some(RawVerificationEvent {
         event_id: row.get(0),
         kind: row.get(1),
@@ -1187,6 +1323,35 @@ async fn find_standing_failure_for_context_tx(
     task_id: &str,
     context_digest: &str,
 ) -> Result<Option<String>, StoreError> {
+    // O(1) fast path via materialized qm.task_verification_state projection.
+    let proj = tx
+        .query_opt(
+            "SELECT standing_failure_event_id, standing_failure_digest \
+             FROM qm.task_verification_state \
+             WHERE task_id = $1",
+            &[&task_id],
+        )
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "check standing failure in verification projection",
+            source,
+        })?;
+    match proj {
+        None => return Ok(None),
+        Some(row) => {
+            let sf_id: Option<String> = row.get(0);
+            let sf_digest: Option<String> = row.get(1);
+            if sf_id.is_none() {
+                return Ok(None);
+            }
+            if sf_digest.as_deref() == Some(context_digest) {
+                return Ok(sf_id);
+            }
+        }
+    }
+
+    // Fallback when a standing failure exists for a different digest (e.g.
+    // criteria changed and later reverted back to an earlier failed context).
     let last_closed_seq: i64 = tx
         .query_one(
             "SELECT COALESCE(MAX(seq), 0) \

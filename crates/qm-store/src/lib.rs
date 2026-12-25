@@ -16,11 +16,13 @@ pub mod error;
 pub mod import;
 pub mod messages;
 pub mod migrate;
+pub mod projections;
 pub mod review;
 pub mod schedules;
 pub mod store;
 pub mod write;
 
+pub use cleanup::CleanupSweepLock;
 pub use config::{
     check_config, default_config_path, default_schedules_dir, default_state_dir, expand_home,
     load_config, load_config_from_path, resolve_repo_path, resolve_role_instructions,
@@ -75,7 +77,8 @@ pub use qm_core::{
     LeaseAcquireInput, LeaseReleaseInput, LeaseRenewInput, LeaseResult, Message, NeedsYouTask,
     OpenDecision, OperatorCloseInput, PaneMetadata, PaneMetadataInput, ParsedAgentTaskIdentity,
     PassedCriterion, PendingAttestation, PendingCleanupTask, PickupHandoffInput, PrimeData,
-    PrimeDependency, PrimeSiblingInbox, ProfileEntry, ProfileGroup, QmConfig, RecordCleanupInput,
+    PrimeDependency, PrimeSiblingInbox, ProfileEntry, ProfileGroup, ProjectionMismatch,
+    ProjectionTableCheck, ProjectionVerificationReport, QmConfig, RecordCleanupInput,
     RecordDispatchAttachInput, RecordDispatchFailureInput, RecordDispatchInput, RecordedCleanup,
     ReleaseFileClaimInput, RequestReviewInput, RequestReviewOutcome, RequestReviewResult,
     ReviewAskInput, ReviewAskResult, ReviewFinding, ReviewLoop, ReviewLoopSummary, ReviewRound,

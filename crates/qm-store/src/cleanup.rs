@@ -6,15 +6,51 @@ use qm_core::{
     summarize_pending_cleanup_reason, truncate_to_micros, ActiveDispatch, BranchCleanupOutcome,
     CleanupEventSummary, CleanupOutcomeFingerprint, CleanupOverallOutcome, ClosedDispatchedTask,
     DispatchRecord, DomainError, HerdrCleanupOutcome, PendingCleanupTask, RecordCleanupInput,
-    RecordedCleanup, WorktreeCleanupOutcome, EVENT_TASK_CLEANUP, EVENT_TASK_DISPATCHED,
+    RecordedCleanup, WorktreeCleanupOutcome, EVENT_TASK_CLEANUP,
 };
 use serde_json::{json, Value};
-use tokio_postgres::{IsolationLevel, Transaction};
+use tokio_postgres::{Client, Config as PgConfig, IsolationLevel, NoTls, Transaction};
 
-use crate::dispatch::{decode_dispatch_record, load_active_dispatches_tx};
+use crate::dispatch::load_active_dispatches_tx;
 use crate::error::StoreError;
+use crate::projections::{
+    scan_dispatch_projection_row, upsert_cleanup_state_tx, UpsertCleanupProjection,
+};
 use crate::store::Store;
-use crate::write::{append_event_tx, WriteStore};
+use crate::write::{append_event_tx, append_event_with_seq_tx, WriteStore};
+
+/// Dedicated session-level PostgreSQL advisory lock held across a live
+/// `cleanup --sweep` run so overlapping hourly timer and manual sweeps cannot
+/// race Herdr/git teardown or record conflicting cleanup events.
+pub struct CleanupSweepLock {
+    client: Option<Client>,
+    lock_id: i64,
+    conn_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl CleanupSweepLock {
+    /// Explicitly unlocks the advisory lock and closes the dedicated session.
+    pub async fn release(mut self) {
+        if let Some(client) = self.client.take() {
+            let _ = client
+                .execute("SELECT pg_advisory_unlock($1)", &[&self.lock_id])
+                .await;
+            drop(client);
+        }
+        if let Some(handle) = self.conn_handle.take() {
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for CleanupSweepLock {
+    fn drop(&mut self) {
+        drop(self.client.take());
+        if let Some(handle) = self.conn_handle.take() {
+            handle.abort();
+        }
+    }
+}
 
 impl Store {
     /// Lists all recorded `task.dispatched` events for `task_id`, newest first.
@@ -86,6 +122,56 @@ impl WriteStore {
     ) -> Result<Vec<ClosedDispatchedTask>, StoreError> {
         let mut client = self.get_conn().await?;
         fetch_closed_dispatched_tasks(&mut client, repo, limit).await
+    }
+
+    /// Tries to acquire the global session-level advisory lock for
+    /// `cleanup --sweep` on a dedicated Postgres connection (outside the shared
+    /// pool). Returns `Ok(None)` when another cleanup sweep already holds the
+    /// lock.
+    pub async fn try_acquire_cleanup_sweep_lock(
+        &self,
+    ) -> Result<Option<CleanupSweepLock>, StoreError> {
+        let cfg = self.config();
+        let mut pg_cfg = PgConfig::new();
+        pg_cfg.host(&cfg.host);
+        pg_cfg.dbname(&cfg.dbname);
+        pg_cfg.user(&cfg.user);
+        let (client, connection) =
+            pg_cfg
+                .connect(NoTls)
+                .await
+                .map_err(|source| StoreError::Query {
+                    context: "connect dedicated cleanup sweep lock session",
+                    source,
+                })?;
+        let conn_handle = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+
+        let lock_id = advisory_lock_id("cleanup_sweep", "global");
+        let acquired: bool = client
+            .query_one("SELECT pg_try_advisory_lock($1)", &[&lock_id])
+            .await
+            .map_err(|source| {
+                conn_handle.abort();
+                StoreError::Query {
+                    context: "try acquire cleanup sweep advisory lock",
+                    source,
+                }
+            })?
+            .get(0);
+
+        if !acquired {
+            drop(client);
+            conn_handle.abort();
+            return Ok(None);
+        }
+
+        Ok(Some(CleanupSweepLock {
+            client: Some(client),
+            lock_id,
+            conn_handle: Some(conn_handle),
+        }))
     }
 
     /// Appends a durable `task.cleanup` event and a single-line `CLEANUP:` note
@@ -165,7 +251,7 @@ impl WriteStore {
             "warnings": input.report.warnings,
         });
 
-        let event_id = append_event_tx(
+        let (event_id, event_seq) = append_event_with_seq_tx(
             &tx,
             EVENT_TASK_CLEANUP,
             "task",
@@ -173,6 +259,34 @@ impl WriteStore {
             actor,
             &payload,
             now,
+        )
+        .await?;
+
+        let fingerprint = input.report.outcome_fingerprint();
+        let pending_reason = summarize_pending_cleanup_reason(
+            &input.report.herdr,
+            &input.report.worktree,
+            &input.report.branch,
+        );
+        upsert_cleanup_state_tx(
+            &tx,
+            UpsertCleanupProjection {
+                task_id: &task_id,
+                event_id: &event_id,
+                event_seq,
+                actor,
+                latest_dispatch_event_id: input
+                    .report
+                    .dispatch_event_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                outcome: input.report.outcome,
+                fingerprint: Some(&fingerprint),
+                pending_reason: pending_reason.as_deref(),
+                payload: &payload,
+                cleaned_at: now,
+            },
         )
         .await?;
 
@@ -262,17 +376,18 @@ async fn fetch_task_dispatches(
 
     let rows = tx
         .query(
-            "SELECT event_id, actor, payload::text, created_at \
-             FROM qm.events \
-             WHERE entity_type = 'task' \
-               AND entity_id = $1 \
-               AND kind = $2 \
-             ORDER BY seq DESC",
-            &[&task_id, &EVENT_TASK_DISPATCHED],
+            "SELECT task_id, event_id, dispatched_at, actor, agent_name, agent_kind, \
+                    model, mode, workspace_id, pane_id, tab_id, worktree_path, \
+                    branch, claim_fencing, retries_json::text \
+             FROM qm.task_dispatches \
+             WHERE task_id = $1 \
+               AND state <> 'failed' \
+             ORDER BY event_seq DESC",
+            &[&task_id],
         )
         .await
         .map_err(|source| StoreError::Query {
-            context: "list task.dispatched events",
+            context: "list task dispatch projections",
             source,
         })?;
 
@@ -281,21 +396,10 @@ async fn fetch_task_dispatches(
         source,
     })?;
 
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let event_id: String = row.get(0);
-        let actor: String = row.get(1);
-        let raw_payload: String = row.get(2);
-        let created_at: SystemTime = row.get(3);
-        out.push(decode_dispatch_record(
-            &task_id,
-            event_id,
-            actor,
-            &raw_payload,
-            created_at,
-        )?);
-    }
-    Ok(out)
+    Ok(rows
+        .iter()
+        .map(|r| scan_dispatch_projection_row(r, 0))
+        .collect())
 }
 
 async fn fetch_latest_cleanup_event(
@@ -372,13 +476,12 @@ async fn fetch_closed_dispatched_tasks(
          WHERE t.status = 'closed' \
            AND EXISTS ( \
                SELECT 1 \
-               FROM qm.events e \
-               WHERE e.entity_type = 'task' \
-                 AND e.entity_id = t.id \
-                 AND e.kind = $1 \
+               FROM qm.task_dispatches d \
+               WHERE d.task_id = t.id \
+                 AND d.state <> 'failed' \
            )",
     );
-    let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&EVENT_TASK_DISPATCHED];
+    let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = Vec::new();
     let repo_param;
     let limit_param;
 
@@ -416,55 +519,48 @@ async fn fetch_closed_dispatched_tasks(
 
     let dispatch_rows = tx
         .query(
-            "SELECT entity_id, event_id, actor, payload::text, created_at \
-             FROM qm.events \
-             WHERE entity_type = 'task' \
-               AND entity_id = ANY($1) \
-               AND kind = $2 \
-             ORDER BY seq DESC",
-            &[&task_ids, &EVENT_TASK_DISPATCHED],
+            "SELECT task_id, event_id, dispatched_at, actor, agent_name, agent_kind, \
+                    model, mode, workspace_id, pane_id, tab_id, worktree_path, \
+                    branch, claim_fencing, retries_json::text \
+             FROM qm.task_dispatches \
+             WHERE task_id = ANY($1) \
+               AND state <> 'failed' \
+             ORDER BY event_seq DESC",
+            &[&task_ids],
         )
         .await
         .map_err(|source| StoreError::Query {
-            context: "load dispatches for closed tasks",
+            context: "load dispatches for closed tasks from projection",
             source,
         })?;
 
     let mut dispatches_by_task: HashMap<String, Vec<DispatchRecord>> = HashMap::new();
-    for row in dispatch_rows {
-        let task_id: String = row.get(0);
-        let event_id: String = row.get(1);
-        let actor: String = row.get(2);
-        let raw_payload: String = row.get(3);
-        let created_at: SystemTime = row.get(4);
-        let record = decode_dispatch_record(&task_id, event_id, actor, &raw_payload, created_at)?;
-        dispatches_by_task.entry(task_id).or_default().push(record);
+    for row in &dispatch_rows {
+        let record = scan_dispatch_projection_row(row, 0);
+        dispatches_by_task
+            .entry(record.task_id.clone())
+            .or_default()
+            .push(record);
     }
 
     let cleanup_rows = tx
         .query(
-            "SELECT DISTINCT ON (entity_id) entity_id, event_id, actor, payload::text, created_at \
-             FROM qm.events \
-             WHERE entity_type = 'task' \
-               AND entity_id = ANY($1) \
-               AND kind = $2 \
-             ORDER BY entity_id, seq DESC",
-            &[&task_ids, &EVENT_TASK_CLEANUP],
+            "SELECT task_id, event_id, actor, latest_dispatch_event_id, outcome, \
+                    fingerprint_json::text, payload_json::text, cleaned_at \
+             FROM qm.task_cleanup_state \
+             WHERE task_id = ANY($1)",
+            &[&task_ids],
         )
         .await
         .map_err(|source| StoreError::Query {
-            context: "load latest cleanup events for closed tasks",
+            context: "load latest cleanup state for closed tasks",
             source,
         })?;
 
     let mut latest_cleanups: HashMap<String, CleanupEventSummary> = HashMap::new();
     for row in cleanup_rows {
         let task_id: String = row.get(0);
-        let event_id: String = row.get(1);
-        let actor: String = row.get(2);
-        let raw_payload: String = row.get(3);
-        let created_at: SystemTime = row.get(4);
-        if let Some(summary) = decode_cleanup_event(event_id, actor, &raw_payload, created_at) {
+        if let Some(summary) = scan_cleanup_state_summary(&row, 1) {
             latest_cleanups.insert(task_id, summary);
         }
     }
@@ -501,97 +597,124 @@ async fn load_latest_cleanup_event_tx(
 ) -> Result<Option<CleanupEventSummary>, StoreError> {
     let row = tx
         .query_opt(
-            "SELECT event_id, actor, payload::text, created_at \
-             FROM qm.events \
-             WHERE entity_type = 'task' \
-               AND entity_id = $1 \
-               AND kind = $2 \
-             ORDER BY seq DESC \
-             LIMIT 1",
-            &[&task_id, &EVENT_TASK_CLEANUP],
+            "SELECT event_id, actor, latest_dispatch_event_id, outcome, \
+                    fingerprint_json::text, payload_json::text, cleaned_at \
+             FROM qm.task_cleanup_state \
+             WHERE task_id = $1",
+            &[&task_id],
         )
         .await
         .map_err(|source| StoreError::Query {
-            context: "read latest task.cleanup event",
+            context: "read qm.task_cleanup_state",
             source,
         })?;
     let Some(row) = row else {
         return Ok(None);
     };
-    let event_id: String = row.get(0);
-    let actor: String = row.get(1);
-    let raw_payload: String = row.get(2);
-    let created_at: SystemTime = row.get(3);
-    Ok(decode_cleanup_event(
-        event_id,
-        actor,
-        &raw_payload,
-        created_at,
-    ))
+    Ok(scan_cleanup_state_summary(&row, 0))
 }
 
-/// Loads closed tasks whose latest recorded `task.cleanup` event is still
+/// Loads closed tasks whose latest recorded cleanup outcome is still
 /// pending retry (`skipped_live_worker`, `partial`, or `failed`), ordered
-/// most-recently-closed first. Used by `Store::catchup`.
+/// most-recently-closed first. Uses the partial index on `qm.task_cleanup_state`
+/// (O(pending count) instead of scanning all closed task history).
 pub(crate) async fn load_pending_cleanups_tx(
     tx: &Transaction<'_>,
 ) -> Result<Vec<PendingCleanupTask>, StoreError> {
     let rows = tx
         .query(
             "SELECT t.id, t.title, t.repo, t.closed_at, \
-                    lc.event_id, lc.payload::text, lc.created_at \
-             FROM qm.tasks t \
-             JOIN ( \
-                 SELECT DISTINCT ON (entity_id) entity_id, event_id, payload, created_at \
-                 FROM qm.events \
-                 WHERE entity_type = 'task' \
-                   AND kind = $1 \
-                 ORDER BY entity_id, seq DESC \
-             ) lc ON lc.entity_id = t.id \
+                    c.event_id, c.latest_dispatch_event_id, c.outcome, \
+                    c.pending_reason, c.payload_json::text, c.cleaned_at \
+             FROM qm.task_cleanup_state c \
+             JOIN qm.tasks t ON t.id = c.task_id \
              WHERE t.status = 'closed' \
+               AND c.outcome IN ('skipped_live_worker', 'partial', 'failed') \
              ORDER BY t.closed_at DESC NULLS LAST, t.id ASC",
-            &[&EVENT_TASK_CLEANUP],
+            &[],
         )
         .await
         .map_err(|source| StoreError::Query {
-            context: "load pending cleanups for catchup",
+            context: "load pending cleanups for catchup from projection",
             source,
         })?;
 
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let task_id: String = row.get(0);
         let title: String = row.get(1);
         let repo: Option<String> = row.get(2);
         let closed_at: Option<SystemTime> = row.get(3);
         let event_id: String = row.get(4);
-        let raw_payload: String = row.get(5);
-        let created_at: SystemTime = row.get(6);
+        let dispatch_event_id: Option<String> = row.get(5);
+        let outcome_raw: String = row.get(6);
+        let stored_reason: Option<String> = row.get(7);
+        let raw_payload: String = row.get(8);
+        let cleaned_at: SystemTime = row.get(9);
 
-        let Some(decoded) = decode_cleanup_payload(&raw_payload) else {
-            continue;
-        };
-        if !decoded.outcome.is_pending_cleanup() {
+        let outcome = parse_cleanup_outcome(&outcome_raw);
+        if !outcome.is_pending_cleanup() {
             continue;
         }
+        let reason = stored_reason
+            .or_else(|| decode_cleanup_payload(&raw_payload).and_then(|d| d.pending_reason));
         out.push(PendingCleanupTask {
             task_id,
             title,
             repo,
             closed_at: closed_at.map(format_system_time_rfc3339),
-            outcome: decoded.outcome,
-            cleaned_at: format_system_time_rfc3339(created_at),
+            outcome,
+            cleaned_at: format_system_time_rfc3339(cleaned_at),
             event_id,
-            dispatch_event_id: decoded.dispatch_event_id,
-            reason: decoded.pending_reason,
+            dispatch_event_id,
+            reason,
         });
     }
     Ok(out)
 }
 
+fn parse_cleanup_outcome(raw: &str) -> CleanupOverallOutcome {
+    match raw {
+        "cleaned" => CleanupOverallOutcome::Cleaned,
+        "already_clean" => CleanupOverallOutcome::AlreadyClean,
+        "preserved" => CleanupOverallOutcome::Preserved,
+        "skipped_live_worker" => CleanupOverallOutcome::SkippedLiveWorker,
+        "partial" => CleanupOverallOutcome::Partial,
+        "no_dispatch" => CleanupOverallOutcome::NoDispatch,
+        "dry_run" => CleanupOverallOutcome::DryRun,
+        _ => CleanupOverallOutcome::Failed,
+    }
+}
+
+fn scan_cleanup_state_summary(
+    row: &tokio_postgres::Row,
+    offset: usize,
+) -> Option<CleanupEventSummary> {
+    let event_id: String = row.get(offset);
+    let actor: String = row.get(offset + 1);
+    let dispatch_event_id: Option<String> = row.get(offset + 2);
+    let outcome_raw: String = row.get(offset + 3);
+    let fp_raw: Option<String> = row.get(offset + 4);
+    let payload_raw: String = row.get(offset + 5);
+    let cleaned_at: SystemTime = row.get(offset + 6);
+
+    let outcome = parse_cleanup_outcome(&outcome_raw);
+    let fingerprint = fp_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<CleanupOutcomeFingerprint>(s).ok())
+        .or_else(|| decode_cleanup_payload(&payload_raw).and_then(|d| d.fingerprint));
+
+    Some(CleanupEventSummary {
+        event_id,
+        cleaned_at: format_system_time_rfc3339(cleaned_at),
+        actor,
+        dispatch_event_id,
+        outcome,
+        fingerprint,
+    })
+}
+
 struct DecodedCleanupPayload {
-    outcome: CleanupOverallOutcome,
-    dispatch_event_id: Option<String>,
     fingerprint: Option<CleanupOutcomeFingerprint>,
     pending_reason: Option<String>,
 }
@@ -631,26 +754,7 @@ fn decode_cleanup_payload(raw_payload: &str) -> Option<DecodedCleanupPayload> {
     };
 
     Some(DecodedCleanupPayload {
-        outcome,
-        dispatch_event_id,
         fingerprint,
         pending_reason,
-    })
-}
-
-fn decode_cleanup_event(
-    event_id: String,
-    actor: String,
-    raw_payload: &str,
-    created_at: SystemTime,
-) -> Option<CleanupEventSummary> {
-    let decoded = decode_cleanup_payload(raw_payload)?;
-    Some(CleanupEventSummary {
-        event_id,
-        cleaned_at: format_system_time_rfc3339(created_at),
-        actor,
-        dispatch_event_id: decoded.dispatch_event_id,
-        outcome: decoded.outcome,
-        fingerprint: decoded.fingerprint,
     })
 }

@@ -262,46 +262,31 @@ pub async fn execute_herdr_sync(
     dry_run: bool,
 ) -> Result<HerdrSyncReport, CliError> {
     let agents = herdr.list_agents().await?;
-    let active_dispatches = store.list_active_dispatches().await?;
-    let closed_dispatches = store.list_closed_dispatched_tasks(None, None).await?;
+    let live_pane_ids: Vec<String> = agents
+        .iter()
+        .map(|a| a.pane_id.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+    let matched_dispatches = store.list_dispatches_by_pane_ids(&live_pane_ids).await?;
 
-    // Map pane_id -> latest known dispatch identity (closed first, then active
-    // so an active task always takes precedence if a pane ID were ever matched).
-    let mut by_pane: HashMap<String, MatchedPaneTask> = HashMap::new();
-    for closed in closed_dispatches {
-        for disp in closed.dispatches {
-            let pid = disp.pane_id.trim();
-            if pid.is_empty() {
-                continue;
-            }
-            let parsed_round =
-                parse_task_id_from_agent_name(&disp.agent_name).and_then(|p| p.review_round);
-            by_pane.insert(
-                pid.to_string(),
-                MatchedPaneTask {
-                    task_id: closed.task_id.clone(),
-                    mode: Some(disp.mode),
-                    review_round: parsed_round,
-                    display_agent: (!disp.agent_name.trim().is_empty()).then_some(disp.agent_name),
-                },
-            );
-        }
-    }
-    for active in active_dispatches {
-        let pid = active.dispatch.pane_id.trim();
+    // Map pane_id -> latest dispatch identity (list_dispatches_by_pane_ids
+    // already prioritizes active non-closed tasks over closed tasks).
+    let mut by_pane: HashMap<String, MatchedPaneTask> =
+        HashMap::with_capacity(matched_dispatches.len());
+    for disp in matched_dispatches {
+        let pid = disp.pane_id.trim();
         if pid.is_empty() {
             continue;
         }
         let parsed_round =
-            parse_task_id_from_agent_name(&active.dispatch.agent_name).and_then(|p| p.review_round);
+            parse_task_id_from_agent_name(&disp.agent_name).and_then(|p| p.review_round);
         by_pane.insert(
             pid.to_string(),
             MatchedPaneTask {
-                task_id: active.task_id,
-                mode: Some(active.dispatch.mode),
+                task_id: disp.task_id,
+                mode: Some(disp.mode),
                 review_round: parsed_round,
-                display_agent: (!active.dispatch.agent_name.trim().is_empty())
-                    .then_some(active.dispatch.agent_name),
+                display_agent: (!disp.agent_name.trim().is_empty()).then_some(disp.agent_name),
             },
         );
     }

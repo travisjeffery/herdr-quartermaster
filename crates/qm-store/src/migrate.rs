@@ -24,6 +24,11 @@ pub const MIGRATIONS: &[EmbeddedMigration] = &[
         name: "0002_messages",
         sql: include_str!("../migrations/0002_messages.sql"),
     },
+    EmbeddedMigration {
+        version: 3,
+        name: "0003_projections",
+        sql: include_str!("../migrations/0003_projections.sql"),
+    },
 ];
 
 /// Applies any unapplied Rust-owned migrations to the target database, verifying

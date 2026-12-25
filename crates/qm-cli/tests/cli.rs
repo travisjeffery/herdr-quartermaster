@@ -360,7 +360,7 @@ port = 5432
         }
         let init_json: Value =
             serde_json::from_slice(&init_out.stdout).map_err(|e| e.to_string())?;
-        if init_json["max_version"] != 2 {
+        if init_json["max_version"] != 3 {
             return Err(format!("unexpected init json: {init_json}"));
         }
 
@@ -390,7 +390,7 @@ port = 5432
         let doc: Value = serde_json::from_slice(&doc_out.stdout).map_err(|e| e.to_string())?;
         if doc["ok"] != true
             || doc["connection"]["read_only"] != true
-            || doc["schema"]["max_version"] != 2
+            || doc["schema"]["max_version"] != 3
             || doc["counts"]["tasks"] != snap["counts"]["tasks"]
             || doc["counts"]["notes"] != snap["counts"]["task_notes"]
         {
@@ -7783,5 +7783,190 @@ async fn herdr_sort_sets_and_clears_recent_agent_view_via_cli() {
     assert_eq!(recorded[1].1["source"], "quartermaster");
 
     server_task.abort();
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn ready_cli_verify_projections_and_cleanup_sweep_lock_via_cli() {
+    let Some((host, user)) =
+        scratch_socket_or_skip("ready_cli_verify_projections_and_cleanup_sweep_lock_via_cli")
+    else {
+        return;
+    };
+    if !ensure_database(&host, &user, DEFAULT_CLI_TEST_DB)
+        .await
+        .expect("ensure cli test db")
+    {
+        eprintln!(
+            "skipping ready_cli_verify_projections_and_cleanup_sweep_lock_via_cli: cannot connect to {host}"
+        );
+        return;
+    }
+
+    let mut pg_cfg = PgConfig::new();
+    pg_cfg.host(&host);
+    pg_cfg.dbname(DEFAULT_CLI_TEST_DB);
+    pg_cfg.user(&user);
+    let (admin, conn) = pg_cfg.connect(NoTls).await.expect("connect cli admin");
+    let _driver = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    admin
+        .execute("SELECT pg_advisory_lock($1)", &[&CLI_TEST_LOCK_KEY])
+        .await
+        .expect("acquire cli test lock");
+    admin
+        .batch_execute("DROP SCHEMA IF EXISTS qm CASCADE")
+        .await
+        .expect("reset qm schema");
+
+    let tmp = make_temp_dir("ready-vp-sweep");
+    let repo_dir = tmp.join("repo-alpha");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let cfg_path = tmp.join("config.toml");
+    fs::write(
+        &cfg_path,
+        format!("[repos]\nrepo-alpha = \"{}\"\n", repo_dir.display()),
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(bin_path())
+            .args(args)
+            .env("QM_CONFIG", &cfg_path)
+            .env("QM_PG_SOCKET", &host)
+            .env("QM_PG_DB", DEFAULT_CLI_TEST_DB)
+            .env("QM_PG_USER", &user)
+            .output()
+            .expect("spawn quartermaster-rs")
+    };
+
+    // 1. init applies migrations 1..=3.
+    let init = run(&["init", "--json"]);
+    assert!(
+        init.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let init_json: Value = serde_json::from_slice(&init.stdout).expect("valid init json");
+    assert_eq!(init_json["max_version"], json!(3));
+
+    // 2. Create ready task, externally blocked task, and claimed task via CLI.
+    let c_ready = run(&[
+        "create",
+        "Ready CLI task",
+        "--repo",
+        "repo-alpha",
+        "--actor",
+        "tj",
+        "--json",
+    ]);
+    assert!(
+        c_ready.status.success(),
+        "create ready failed: {}",
+        String::from_utf8_lossy(&c_ready.stderr)
+    );
+    let ready_id = serde_json::from_slice::<Value>(&c_ready.stdout).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let c_ext = run(&[
+        "create",
+        "External blocked CLI task",
+        "--repo",
+        "repo-alpha",
+        "--dep",
+        "external:INF-42",
+        "--actor",
+        "tj",
+        "--json",
+    ]);
+    assert!(
+        c_ext.status.success(),
+        "create ext failed: {}",
+        String::from_utf8_lossy(&c_ext.stderr)
+    );
+
+    let c_claimed = run(&[
+        "create",
+        "Claimed CLI task",
+        "--repo",
+        "repo-alpha",
+        "--claimed-by",
+        "claude",
+        "--actor",
+        "tj",
+        "--json",
+    ]);
+    assert!(
+        c_claimed.status.success(),
+        "create claimed failed: {}",
+        String::from_utf8_lossy(&c_claimed.stderr)
+    );
+
+    // 3. `quartermaster-rs ready --json` returns only the ready task.
+    let ready_out = run(&["ready", "--repo", "repo-alpha", "--json"]);
+    assert!(
+        ready_out.status.success(),
+        "ready failed: {}",
+        String::from_utf8_lossy(&ready_out.stderr)
+    );
+    let ready_arr: Vec<Value> = serde_json::from_slice(&ready_out.stdout).expect("ready json");
+    assert_eq!(ready_arr.len(), 1);
+    assert_eq!(ready_arr[0]["id"], json!(ready_id));
+
+    let ready_human = run(&["ready"]);
+    assert!(ready_human.status.success());
+    let ready_text = String::from_utf8_lossy(&ready_human.stdout);
+    assert!(ready_text.contains(&ready_id));
+
+    // 4. `quartermaster-rs store verify-projections --json` passes.
+    let vp_out = run(&["store", "verify-projections", "--json"]);
+    assert!(
+        vp_out.status.success(),
+        "store verify-projections failed: {}",
+        String::from_utf8_lossy(&vp_out.stderr)
+    );
+    let vp_json: Value = serde_json::from_slice(&vp_out.stdout).expect("verify-projections json");
+    assert_eq!(vp_json["ok"], json!(true));
+    assert_eq!(vp_json["tables"].as_array().unwrap().len(), 5);
+
+    // 5. While cleanup sweep lock is held, live `cleanup --sweep --json` skips cleanly with skipped_locked=true,
+    //    while `cleanup --sweep --dry-run --json` still runs without taking the lock.
+    let writer = qm_store::WriteStore::connect(qm_store::ConnectConfig::new(
+        host.clone(),
+        DEFAULT_CLI_TEST_DB,
+        user.clone(),
+    ))
+    .await
+    .expect("connect writer");
+    let sweep_lock = writer
+        .try_acquire_cleanup_sweep_lock()
+        .await
+        .expect("acquire sweep lock")
+        .expect("sweep lock available");
+
+    let locked_sweep = run(&["cleanup", "--sweep", "--json"]);
+    assert!(
+        locked_sweep.status.success(),
+        "locked cleanup --sweep failed: {}",
+        String::from_utf8_lossy(&locked_sweep.stderr)
+    );
+    let locked_json: Value =
+        serde_json::from_slice(&locked_sweep.stdout).expect("locked sweep json");
+    assert_eq!(locked_json["skipped_locked"], json!(true));
+
+    let dry_sweep = run(&["cleanup", "--sweep", "--dry-run", "--json"]);
+    assert!(
+        dry_sweep.status.success(),
+        "dry-run cleanup --sweep failed: {}",
+        String::from_utf8_lossy(&dry_sweep.stderr)
+    );
+    let dry_json: Value = serde_json::from_slice(&dry_sweep.stdout).expect("dry sweep json");
+    assert_ne!(dry_json["skipped_locked"], json!(true));
+
+    sweep_lock.release().await;
     let _ = fs::remove_dir_all(&tmp);
 }

@@ -354,9 +354,9 @@ fn repo_systemd_units_match_five_schedules_and_preserve_digest_units() {
         assert!(raw.contains("WantedBy=timers.target"));
     }
 
-    // Hourly digest units remain untouched and uncollided.
-    assert!(systemd_dir.join("quartermaster-digest.timer").is_file());
-    assert!(systemd_dir.join("quartermaster-digest.service").is_file());
+    // Broken Go-era hourly digest units (`quartermaster digest` does not exist) are retired.
+    assert!(!systemd_dir.join("quartermaster-digest.timer").exists());
+    assert!(!systemd_dir.join("quartermaster-digest.service").exists());
 }
 
 #[tokio::test]

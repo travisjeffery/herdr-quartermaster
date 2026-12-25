@@ -254,6 +254,14 @@ impl Store {
     }
 
     pub async fn list_ready_tasks(&self, limit: i64) -> Result<Vec<TaskSummary>, StoreError> {
+        self.list_ready_tasks_filtered(None, limit).await
+    }
+
+    pub async fn list_ready_tasks_filtered(
+        &self,
+        repo: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<TaskSummary>, StoreError> {
         if limit < 0 {
             return Err(DomainError::InvalidInput("limit must be non-negative".to_string()).into());
         }
@@ -267,8 +275,21 @@ impl Store {
                 context: "begin read-only transaction",
                 source,
             })?;
-        let rows = tx
-            .query(
+        let repo_clean = repo.map(str::trim).filter(|s| !s.is_empty());
+        let rows = if let Some(repo_key) = repo_clean {
+            tx.query(
+                "SELECT id, title, status, priority, repo, parent_id, claimed_by, claim_fencing, \
+                        FALSE AS held, hold_until, created_at, updated_at, closed_at, \
+                        NULL::text AS close_verdict_kind \
+                 FROM qm.ready_tasks \
+                 WHERE repo = $1 \
+                 ORDER BY priority ASC, created_at ASC, id ASC \
+                 LIMIT $2",
+                &[&repo_key, &limit],
+            )
+            .await
+        } else {
+            tx.query(
                 "SELECT id, title, status, priority, repo, parent_id, claimed_by, claim_fencing, \
                         FALSE AS held, hold_until, created_at, updated_at, closed_at, \
                         NULL::text AS close_verdict_kind \
@@ -278,10 +299,11 @@ impl Store {
                 &[&limit],
             )
             .await
-            .map_err(|source| StoreError::Query {
-                context: "list ready tasks",
-                source,
-            })?;
+        }
+        .map_err(|source| StoreError::Query {
+            context: "list ready tasks",
+            source,
+        })?;
         tx.commit().await.map_err(|source| StoreError::Query {
             context: "commit read-only transaction",
             source,
@@ -915,6 +937,7 @@ pub(crate) async fn fetch_task_detail(
         &acceptance_criteria,
         &status,
         close_verdict_id.as_deref(),
+        None,
     )
     .await?;
 
@@ -1298,7 +1321,13 @@ mod tests {
         };
         assert!(validate_schema_status(&ok).is_ok());
 
-        for bad in [0, 1, 3, 16] {
+        for bad in [
+            0,
+            1,
+            CURRENT_SCHEMA_VERSION - 1,
+            CURRENT_SCHEMA_VERSION + 1,
+            16,
+        ] {
             let status = SchemaStatus {
                 versions: vec![bad],
                 migrations: Vec::new(),
