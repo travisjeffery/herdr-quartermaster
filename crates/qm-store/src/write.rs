@@ -1,15 +1,16 @@
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
 use qm_core::{
-    advisory_lock_id, clean_labels, format_system_time_rfc3339, generate_task_id,
-    is_valid_dep_type, is_valid_idempotency_key, is_valid_lease_id, is_valid_lease_resource,
-    is_valid_task_kind, mint_protocol_id, require_task_id, transition_task, truncate_to_micros,
-    validate_claim_ttl, validate_lease_purpose, validate_lease_ttl, ClaimState, ClaimTaskInput,
-    CreateTaskInput, DomainError, DomainEvent, Event, HoldState, ImportReport, Lease,
-    LeaseAcquireInput, LeaseOutcome, LeaseReleaseInput, LeaseRenewInput, LeaseResult, LeaseState,
-    SchemaStatus, SetHoldInput, TaskAggregate, TaskCommand, TaskDetail, TaskHold, TaskNote,
-    TaskStatus, UnclaimTaskInput, VersionedEnvelope, DEFAULT_TASK_ISSUE_TYPE,
+    advisory_lock_id, clean_labels, format_system_time_rfc3339, is_valid_dep_type,
+    is_valid_idempotency_key, is_valid_lease_id, is_valid_lease_resource, is_valid_task_kind,
+    mint_protocol_id, require_task_id, transition_task, truncate_to_micros, validate_claim_ttl,
+    validate_lease_purpose, validate_lease_ttl, ClaimState, ClaimTaskInput, Clock, CreateTaskInput,
+    DomainError, DomainEvent, Event, HoldState, IdSource, ImportReport, Lease, LeaseAcquireInput,
+    LeaseOutcome, LeaseReleaseInput, LeaseRenewInput, LeaseResult, LeaseState, RandomIdSource,
+    SchemaStatus, SetHoldInput, SystemClock, TaskAggregate, TaskCommand, TaskDetail, TaskHold,
+    TaskNote, TaskStatus, UnclaimTaskInput, VersionedEnvelope, DEFAULT_TASK_ISSUE_TYPE,
     DEFAULT_TASK_PRIORITY, DEP_BLOCKS, ENVELOPE_VERSION, EVENT_MESSAGE_WITHDRAWN,
     EXTERNAL_DEP_PREFIX, LEASE_END_RELEASED, LEASE_END_TTL, LEASE_STATE_EXPIRED, LEASE_STATE_HELD,
     LEASE_STATE_RELEASED, LEASE_TTL_DEFAULT_SECS, MSG_KIND_FILE_CLAIM, MSG_STATE_GRANTED,
@@ -23,8 +24,8 @@ use crate::error::{LeaseHeldInfo, StoreError};
 use crate::import;
 use crate::migrate::{read_schema_status_from_client, run_migrations, validate_schema_status};
 use crate::store::{
-    fetch_events, fetch_hold, fetch_holds, fetch_leases, fetch_notes, fetch_show_lease,
-    fetch_task_detail, scan_lease, ConnectConfig,
+    fetch_events, fetch_hold, fetch_holds, fetch_leases, fetch_note_by_seq, fetch_notes,
+    fetch_show_lease, fetch_task_detail, scan_lease, ConnectConfig,
 };
 
 const LEASE_ACQUIRE_IDEM_FAMILY: &str = "lease_acquire";
@@ -55,6 +56,8 @@ pub fn lease_acquire_request_digest(
 pub struct WriteStore {
     pool: Pool,
     config: ConnectConfig,
+    clock: Arc<dyn Clock>,
+    id_source: Arc<dyn IdSource>,
 }
 
 impl WriteStore {
@@ -93,9 +96,41 @@ impl WriteStore {
                 detail: err.to_string(),
             })?;
 
-        let writer = Self { pool, config };
+        let writer = Self {
+            pool,
+            config,
+            clock: Arc::new(SystemClock),
+            id_source: Arc::new(RandomIdSource),
+        };
         let _ = writer.get_conn_for_connect().await?;
         Ok(writer)
+    }
+
+    /// Returns a clone of this write store using `clock` whenever inputs omit
+    /// an explicit `now`.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Returns a clone of this write store using `id_source` for task IDs,
+    /// protocol IDs (`evt-`, `lse-`, `vrd-`, `msg-`, `sub-`, `art-`), and
+    /// session tokens.
+    pub fn with_id_source(mut self, id_source: Arc<dyn IdSource>) -> Self {
+        self.id_source = id_source;
+        self
+    }
+
+    pub fn now(&self) -> SystemTime {
+        truncate_to_micros(self.clock.now())
+    }
+
+    pub fn id_source(&self) -> &dyn IdSource {
+        self.id_source.as_ref()
+    }
+
+    pub(crate) fn next_protocol_id(&self, kind: &str) -> Result<String, StoreError> {
+        Ok(self.id_source.next_protocol_id(kind)?)
     }
 
     pub async fn connect_unchecked_env() -> Result<Self, StoreError> {
@@ -178,6 +213,15 @@ impl WriteStore {
         fetch_notes(&mut client, task_id).await
     }
 
+    pub async fn get_note_by_seq(
+        &self,
+        task_id: &str,
+        seq: i32,
+    ) -> Result<Option<TaskNote>, StoreError> {
+        let mut client = self.get_conn().await?;
+        fetch_note_by_seq(&mut client, task_id, seq).await
+    }
+
     pub async fn list_events(
         &self,
         after_seq: i64,
@@ -214,7 +258,9 @@ impl WriteStore {
     /// `repo` column, optional initial fenced claim, labels, and blocking
     /// dependencies, appending `task.created` to `qm.events`.
     pub async fn create_task(&self, input: &CreateTaskInput) -> Result<TaskDetail, StoreError> {
-        self.create_task_with_id_gen(input, generate_task_id).await
+        let ids = Arc::clone(&self.id_source);
+        self.create_task_with_id_gen(input, move || ids.next_task_id())
+            .await
     }
 
     /// Testable variant of [`Self::create_task`] accepting a custom ID
@@ -291,7 +337,7 @@ impl WriteStore {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let now = truncate_to_micros(SystemTime::now());
+        let now = self.now();
         // Derive initial status and claim state via the pure TaskAggregate::create
         // kernel so claimed tasks start in `in_progress` (never `open` + claimed).
         let init_transition = TaskAggregate::create(
@@ -574,7 +620,7 @@ impl WriteStore {
             return Err(DomainError::InvalidInput("note text is required".to_string()).into());
         }
         let actor = actor.trim();
-        let now = truncate_to_micros(SystemTime::now());
+        let now = self.now();
 
         let mut client = self.get_conn().await?;
         let tx = client
@@ -687,7 +733,7 @@ impl WriteStore {
         let task_id = require_task_id(task_id, "task id")?;
         let target_status = TaskStatus::parse_writable(status)?;
         let actor = actor.trim();
-        let now = truncate_to_micros(SystemTime::now());
+        let now = self.now();
 
         let mut client = self.get_conn().await?;
         let tx = client
@@ -750,7 +796,7 @@ impl WriteStore {
             validate_claim_ttl(ttl)?;
         }
 
-        let now = truncate_to_micros(input.now.unwrap_or_else(SystemTime::now));
+        let now = truncate_to_micros(input.now.unwrap_or_else(|| self.now()));
         let ttl = input
             .ttl_seconds
             .map(|secs| Duration::from_secs(secs as u64));
@@ -822,7 +868,7 @@ impl WriteStore {
     pub async fn unclaim_task(&self, input: &UnclaimTaskInput) -> Result<TaskDetail, StoreError> {
         let task_id = require_task_id(&input.task_id, "task id")?;
         let actor = input.actor.trim();
-        let now = truncate_to_micros(SystemTime::now());
+        let now = self.now();
 
         let mut client = self.get_conn().await?;
         let tx = client
@@ -909,7 +955,7 @@ impl WriteStore {
             );
         }
         let actor = actor.trim();
-        let now = truncate_to_micros(SystemTime::now());
+        let now = self.now();
 
         let mut client = self.get_conn().await?;
         let tx = client
@@ -1068,7 +1114,7 @@ impl WriteStore {
         }
 
         let actor = actor.trim();
-        let now = truncate_to_micros(SystemTime::now());
+        let now = self.now();
 
         let mut client = self.get_conn().await?;
         let tx = client
@@ -1242,7 +1288,7 @@ impl WriteStore {
         }
         let is_external = depends_on.starts_with(EXTERNAL_DEP_PREFIX);
         let actor = actor.trim();
-        let now = truncate_to_micros(SystemTime::now());
+        let now = self.now();
 
         let mut client = self.get_conn().await?;
         let tx = client
@@ -1357,7 +1403,7 @@ impl WriteStore {
         let task_id = require_task_id(&input.task_id, "task id")?;
         let reason = input.reason.trim().to_string();
         let by_actor = input.by_actor.trim().to_string();
-        let now = truncate_to_micros(input.now.unwrap_or_else(SystemTime::now));
+        let now = truncate_to_micros(input.now.unwrap_or_else(|| self.now()));
         let until = input.until.map(truncate_to_micros);
 
         let mut client = self.get_conn().await?;
@@ -1416,7 +1462,7 @@ impl WriteStore {
     pub async fn clear_hold(&self, task_id: &str, actor: &str) -> Result<bool, StoreError> {
         let task_id = require_task_id(task_id, "task id")?;
         let actor = actor.trim();
-        let now = truncate_to_micros(SystemTime::now());
+        let now = self.now();
 
         let mut client = self.get_conn().await?;
         let tx = client
@@ -1506,7 +1552,7 @@ impl WriteStore {
             validate_lease_ttl(ttl)?;
         }
         let actor = input.actor.trim().to_string();
-        let now = truncate_to_micros(input.now.unwrap_or_else(SystemTime::now));
+        let now = truncate_to_micros(input.now.unwrap_or_else(|| self.now()));
 
         let mut client = self.get_conn().await?;
         let tx = client
@@ -2413,6 +2459,23 @@ pub(crate) async fn append_event_with_seq_tx(
     at: SystemTime,
 ) -> Result<(String, i64), StoreError> {
     let event_id = mint_protocol_id("evt")?;
+    let seq =
+        append_event_with_id_tx(tx, &event_id, kind, entity_type, entity_id, actor, payload, at)
+            .await?;
+    Ok((event_id, seq))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn append_event_with_id_tx(
+    tx: &Transaction<'_>,
+    event_id: &str,
+    kind: &str,
+    entity_type: &str,
+    entity_id: &str,
+    actor: &str,
+    payload: &Value,
+    at: SystemTime,
+) -> Result<i64, StoreError> {
     let payload_text = serde_json::to_string(payload)
         .map_err(|err| DomainError::InvalidInput(format!("serialize event payload: {err}")))?;
     let created_at = truncate_to_micros(at);
@@ -2441,7 +2504,7 @@ pub(crate) async fn append_event_with_seq_tx(
         })?;
     let seq: i64 = row.get(0);
 
-    Ok((event_id, seq))
+    Ok(seq)
 }
 
 async fn record_lease_idempotency_key(

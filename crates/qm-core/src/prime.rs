@@ -4,14 +4,22 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
+use crate::cleanup::{CleanupEventSummary, CLEANUP_NOTE_PREFIX};
 use crate::close::{
     build_evaluation_skeleton, validate_attest_caller_context, CriteriaSet, EvaluationSkeleton,
     EvidencePointers, PendingAttestation, TaskEvaluationEntry, QM_WORKER_TASK_ENV,
+    VERIFY_NOTE_PREFIX,
 };
 use crate::messages::PrimeSiblingInbox;
 use crate::models::{CloseVerdict, TaskClaim, TaskHold, TaskNote};
-use crate::review::ReviewLoop;
+use crate::review::{
+    ReviewLoop, REVIEW_ESCALATED_NOTE_PREFIX, REVIEW_QUESTION_NOTE_PREFIX,
+    REVIEW_REQUEST_NOTE_PREFIX, REVIEW_VERDICT_NOTE_PREFIX,
+};
+use crate::schedules::{StuckScheduledTask, STUCK_ACTIVE_NOTE_PREFIX};
+use crate::session::SessionRole;
 use crate::state::{DepType, TaskKind, TaskStatus};
+use crate::submit::{EvidenceArtifact, TaskSubmission};
 
 /// Canonical `qm.events` kind recorded whenever a task is dispatched into Herdr.
 pub const EVENT_TASK_DISPATCHED: &str = "task.dispatched";
@@ -34,8 +42,96 @@ pub const DISPATCH_FAILED_NOTE_PREFIX: &str = "DISPATCH FAILED:";
 /// Default bound on recent notes rendered by `prime`.
 pub const DEFAULT_PRIME_NOTES_LIMIT: i64 = 20;
 
+/// Default character budget for progressive-disclosure `prime` rendering.
+pub const DEFAULT_PRIME_BUDGET_CHARS: usize = 16_000;
+
+/// Soft per-note character cap inside token-budgeted `prime` rendering.
+pub const PRIME_NOTE_SOFT_CAP_CHARS: usize = 1_200;
+
 /// Default bound on child tasks rendered by `prime`.
 pub const DEFAULT_PRIME_CHILDREN_LIMIT: i64 = 50;
+
+/// Reports whether a historical `qm.task_notes` body is a legacy system-generated
+/// operational note (`DISPATCH:`, `CLEANUP:`, `REVIEW ...`, `STUCK ACTIVE:`,
+/// `VERIFY:`). New operational events are stored only in `qm.events` +
+/// materialized projections; this helper lets `prime` deprioritize/skip legacy
+/// chatter from older databases while preserving human/agent engineering notes.
+pub fn is_legacy_operational_note(body: &str) -> bool {
+    let trimmed = body.trim_start();
+    trimmed.starts_with(DISPATCH_NOTE_PREFIX)
+        || trimmed.starts_with(DISPATCH_FAILED_NOTE_PREFIX)
+        || trimmed.starts_with(CLEANUP_NOTE_PREFIX)
+        || trimmed.starts_with(VERIFY_NOTE_PREFIX)
+        || trimmed.starts_with(STUCK_ACTIVE_NOTE_PREFIX)
+        || trimmed.starts_with(REVIEW_REQUEST_NOTE_PREFIX)
+        || trimmed.starts_with(REVIEW_VERDICT_NOTE_PREFIX)
+        || trimmed.starts_with(REVIEW_QUESTION_NOTE_PREFIX)
+        || trimmed.starts_with(REVIEW_ESCALATED_NOTE_PREFIX)
+}
+
+/// Compact live git/worktree snapshot embedded in L0 of `prime` and dispatch
+/// briefs to eliminate cold-start orientation turns.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitWorktreeState {
+    pub worktree_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub head_sha: String,
+    pub head_short: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+    #[serde(default)]
+    pub ahead: usize,
+    #[serde(default)]
+    pub behind: usize,
+    #[serde(default)]
+    pub staged: usize,
+    #[serde(default)]
+    pub unstaged: usize,
+    #[serde(default)]
+    pub untracked: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dirty_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_commits: Vec<String>,
+}
+
+impl GitWorktreeState {
+    pub fn is_dirty(&self) -> bool {
+        self.staged > 0 || self.unstaged > 0 || self.untracked > 0 || !self.dirty_files.is_empty()
+    }
+}
+
+/// Compact summary of the latest `task.dispatch_failed` event/projection for a task.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DispatchFailureSummary {
+    pub event_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub failed_at: String,
+    pub agent_name: String,
+    pub agent_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub mode: DispatchMode,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub workspace_id: String,
+    pub pane_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_id: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub worktree_path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub branch: String,
+    #[serde(default)]
+    pub claim_fencing: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stage: String,
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
+}
 
 /// Whether a dispatch started a normal implementation session or a verification session.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -135,6 +231,12 @@ pub struct RecordDispatchInput {
     pub branch: String,
     pub claim_fencing: i64,
     pub retries: DispatchRetrySummary,
+    /// Optional SHA-256 hex hash of the per-dispatch `QM_SESSION_TOKEN`.
+    pub session_token_hash: Option<String>,
+    /// Role bound to `session_token_hash` (`worker` or `reviewer`).
+    pub session_role: Option<SessionRole>,
+    /// Optional review round bound to a `reviewer` session token.
+    pub session_review_round: Option<i32>,
     pub now: Option<SystemTime>,
 }
 
@@ -166,8 +268,10 @@ pub struct RecordDispatchFailureInput {
 pub struct DispatchFailureRecord {
     pub task_id: String,
     pub event_id: String,
-    pub note_id: i64,
-    pub note_seq: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_seq: Option<i32>,
     pub status: TaskStatus,
     pub failed_at: String,
 }
@@ -373,6 +477,18 @@ pub struct PrimeData {
     pub notes_omitted: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_dispatch: Option<DispatchRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_dispatch_failure: Option<DispatchFailureSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_cleanup: Option<CleanupEventSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_schedule_alert: Option<StuckScheduledTask>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_submission: Option<TaskSubmission>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_gate_artifacts: Vec<EvidenceArtifact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_state: Option<GitWorktreeState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub close_verdict: Option<CloseVerdict>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -691,6 +807,9 @@ mod tests {
             branch: "tj/t-abc123-verify".to_string(),
             claim_fencing: 2,
             retries: DispatchRetrySummary::default(),
+            session_token_hash: None,
+            session_role: None,
+            session_review_round: None,
             now: None,
         });
         assert!(note_body.starts_with(DISPATCH_NOTE_PREFIX));
@@ -769,6 +888,9 @@ mod tests {
             branch: "tj/fix-attach".to_string(),
             claim_fencing: 3,
             retries: DispatchRetrySummary::default(),
+            session_token_hash: None,
+            session_role: None,
+            session_review_round: None,
             now: None,
         };
 
@@ -850,6 +972,9 @@ mod tests {
             branch: "tj/retry".to_string(),
             claim_fencing: 1,
             retries: retries.clone(),
+            session_token_hash: None,
+            session_role: None,
+            session_review_round: None,
             now: None,
         });
         assert!(disp_note.starts_with(DISPATCH_NOTE_PREFIX));

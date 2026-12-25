@@ -325,6 +325,7 @@ pub struct EvaluateCloseInput {
     pub actor: String,
     pub reason: String,
     pub evaluation: EvaluationInput,
+    pub session_token: Option<String>,
     pub now: Option<SystemTime>,
 }
 
@@ -335,6 +336,7 @@ pub struct WeakCriteriaCloseInput {
     pub actor: String,
     pub reason: String,
     pub weak: WeakCriteriaInput,
+    pub session_token: Option<String>,
     pub now: Option<SystemTime>,
 }
 
@@ -349,6 +351,10 @@ pub struct AttestCloseInput {
     /// Any non-empty value refuses attestation (a worker environment cannot
     /// attest a close).
     pub caller_worker_task: Option<String>,
+    /// Value of `QM_SESSION_TOKEN` in the caller's environment, if set.
+    /// Any `worker` or `reviewer` session token refuses attestation even when
+    /// `QUARTERMASTER_TASK` is unset.
+    pub session_token: Option<String>,
     pub now: Option<SystemTime>,
 }
 
@@ -358,6 +364,7 @@ pub struct OperatorCloseInput {
     pub task_id: String,
     pub actor: String,
     pub reason: String,
+    pub session_token: Option<String>,
     pub now: Option<SystemTime>,
 }
 

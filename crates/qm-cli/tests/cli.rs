@@ -360,7 +360,7 @@ port = 5432
         }
         let init_json: Value =
             serde_json::from_slice(&init_out.stdout).map_err(|e| e.to_string())?;
-        if init_json["max_version"] != 4 {
+        if init_json["max_version"] != 5 {
             return Err(format!("unexpected init json: {init_json}"));
         }
 
@@ -2732,15 +2732,19 @@ directory = "{wt}"
                 "unexpected task state after loud failure: {t2_detail}"
             ));
         }
-        let has_note = t2_detail["notes"].as_array().is_some_and(|notes| {
-            notes.iter().any(|n| {
-                n["body"]
-                    .as_str()
-                    .is_some_and(|b| b.contains("prime was never delivered"))
-            })
-        });
-        if !has_note {
-            return Err(format!("missing failure note on task: {t2_detail}"));
+        let has_failure_projection = t2_detail["latest_dispatch_failure"]["stage"] == "readiness"
+            && t2_detail["latest_dispatch_failure"]["error"]
+                .as_str()
+                .is_some_and(|e| !e.is_empty());
+        if !has_failure_projection {
+            return Err(format!(
+                "missing latest_dispatch_failure projection on task: {t2_detail}"
+            ));
+        }
+        if t2_detail["notes"].as_array().is_some_and(|n| !n.is_empty()) {
+            return Err(format!(
+                "operational dispatch failure leaked into task notes: {t2_detail}"
+            ));
         }
 
         let t2_events: Value = serde_json::from_slice(
@@ -2761,19 +2765,14 @@ directory = "{wt}"
             .find(|e| e["kind"] == "task.dispatch_failed")
             .and_then(|e| e["seq"].as_i64())
             .ok_or("missing task.dispatch_failed event")?;
-        let note_seq = evs
-            .iter()
-            .find(|e| e["kind"] == "task.note_added")
-            .and_then(|e| e["seq"].as_i64())
-            .ok_or("missing task.note_added event")?;
         let unclaim_seq = evs
             .iter()
             .find(|e| e["kind"] == "task.unclaimed")
             .and_then(|e| e["seq"].as_i64())
             .ok_or("missing task.unclaimed event")?;
-        if !(fail_seq < unclaim_seq && note_seq < unclaim_seq) {
+        if !(fail_seq < unclaim_seq) {
             return Err(format!(
-                "claim released before failure record existed: fail={fail_seq}, note={note_seq}, unclaim={unclaim_seq}"
+                "claim released before failure record existed: fail={fail_seq}, unclaim={unclaim_seq}"
             ));
         }
 
@@ -3894,18 +3893,43 @@ directory = "{wt}"
         let manual_detail: Value =
             serde_json::from_slice(&run_cli(&["task", &t_manual_id, "--json"]).stdout)
                 .map_err(|e| e.to_string())?;
-        let has_fence_note = manual_detail["notes"].as_array().is_some_and(|notes| {
-            notes.iter().any(|n| {
-                n["body"].as_str().is_some_and(|b| {
-                    b.contains("pane=w5:p1")
-                        && b.contains("fence=unarmed")
-                        && b.contains("QUARTERMASTER_TASK could not be armed")
-                })
+        if manual_detail["latest_dispatch"]["pane_id"] != "w5:p1" {
+            return Err(format!(
+                "missing latest_dispatch pane w5:p1 on task record: {manual_detail}"
+            ));
+        }
+        if manual_detail["notes"]
+            .as_array()
+            .is_some_and(|notes| !notes.is_empty())
+        {
+            return Err(format!(
+                "operational attach record leaked into task notes: {manual_detail}"
+            ));
+        }
+        let manual_events: Value = serde_json::from_slice(
+            &run_cli(&[
+                "events",
+                "--entity-type",
+                "task",
+                "--entity-id",
+                &t_manual_id,
+                "--json",
+            ])
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        let has_unarmed_event = manual_events.as_array().is_some_and(|evs| {
+            evs.iter().any(|e| {
+                e["kind"] == "task.dispatch_attached"
+                    && e["payload"]["fence_state"] == "unarmed"
+                    && e["payload"]["fence_detail"]
+                        .as_str()
+                        .is_some_and(|d| d.contains("QUARTERMASTER_TASK could not be armed"))
             })
         });
-        if !has_fence_note {
+        if !has_unarmed_event {
             return Err(format!(
-                "missing explicit unarmed fence note on task record: {manual_detail}"
+                "missing explicit unarmed fence event on task record: {manual_events}"
             ));
         }
 
@@ -4651,18 +4675,26 @@ async fn cleanup_end_to_end_via_cli_covers_post_close_rails_retry_idempotency_an
         let dirty_detail: Value =
             serde_json::from_slice(&run_cli(&["task", &t_dirty, "--json"]).stdout)
                 .map_err(|e| e.to_string())?;
-        let has_dirty_note = dirty_detail["notes"].as_array().is_some_and(|notes| {
-            notes.iter().any(|n| {
-                n["body"].as_str().is_some_and(|b| {
-                    b.starts_with("CLEANUP:")
-                        && b.contains(dirty_wt.to_str().unwrap())
-                        && b.contains("[dirty]")
-                })
-            })
-        });
-        if !has_dirty_note {
+        if dirty_detail["latest_cleanup"]["outcome"] != "preserved"
+            || dirty_detail["latest_cleanup"]["fingerprint"]["worktree"]["preserve_reason"]
+                != "dirty"
+            || dirty_detail["latest_cleanup"]["fingerprint"]["worktree"]["path"]
+                != dirty_wt.to_str().unwrap()
+        {
             return Err(format!(
-                "missing CLEANUP preserved dirty note: {dirty_detail}"
+                "missing latest_cleanup preserved dirty projection: {dirty_detail}"
+            ));
+        }
+        if dirty_detail["notes"]
+            .as_array()
+            .is_some_and(|notes| notes.iter().any(|n| {
+                n["body"]
+                    .as_str()
+                    .is_some_and(|b| b.starts_with("CLEANUP:"))
+            }))
+        {
+            return Err(format!(
+                "operational CLEANUP record leaked into task notes: {dirty_detail}"
             ));
         }
 
@@ -5387,9 +5419,9 @@ async fn cleanup_sweep_retries_deferred_suppresses_duplicates_and_surfaces_in_ca
                 "expected deferred post-close cleanup: {close_json}"
             ));
         }
-        if count_cleanup_events(&t_def)? != 1 || count_cleanup_notes(&t_def)? != 1 {
+        if count_cleanup_events(&t_def)? != 1 || count_cleanup_notes(&t_def)? != 0 {
             return Err(
-                "expected exactly 1 cleanup event and 1 CLEANUP: note on close".to_string(),
+                "expected exactly 1 cleanup event and 0 CLEANUP: notes on close".to_string(),
             );
         }
 
@@ -5450,9 +5482,9 @@ async fn cleanup_sweep_retries_deferred_suppresses_duplicates_and_surfaces_in_ca
                 ));
             }
         }
-        if count_cleanup_events(&t_def)? != 1 || count_cleanup_notes(&t_def)? != 1 {
+        if count_cleanup_events(&t_def)? != 1 || count_cleanup_notes(&t_def)? != 0 {
             return Err(format!(
-                "consecutive sweeps added duplicate cleanup records: events={}, notes={}",
+                "consecutive sweeps added duplicate cleanup records or operational notes: events={}, notes={}",
                 count_cleanup_events(&t_def)?,
                 count_cleanup_notes(&t_def)?
             ));
@@ -5511,8 +5543,8 @@ async fn cleanup_sweep_retries_deferred_suppresses_duplicates_and_surfaces_in_ca
         if branch_check.status.success() {
             return Err(format!("branch {def_branch} was not deleted by sweep"));
         }
-        if count_cleanup_events(&t_def)? != 2 || count_cleanup_notes(&t_def)? != 2 {
-            return Err("expected exactly 2 cleanup records (deferred + cleaned)".to_string());
+        if count_cleanup_events(&t_def)? != 2 || count_cleanup_notes(&t_def)? != 0 {
+            return Err("expected exactly 2 cleanup events and 0 CLEANUP: notes (deferred + cleaned)".to_string());
         }
 
         // 6. Catchup no longer lists t_def under pending cleanups, and a follow-up sweep is a
@@ -5541,8 +5573,8 @@ async fn cleanup_sweep_retries_deferred_suppresses_duplicates_and_surfaces_in_ca
                 "follow-up sweep should see already_clean no-op: {after_sweep}"
             ));
         }
-        if count_cleanup_events(&t_def)? != 2 || count_cleanup_notes(&t_def)? != 2 {
-            return Err("follow-up sweep added unexpected cleanup records".to_string());
+        if count_cleanup_events(&t_def)? != 2 || count_cleanup_notes(&t_def)? != 0 {
+            return Err("follow-up sweep added unexpected cleanup records or notes".to_string());
         }
 
         // 7. Preserved dirty worktree suppresses duplicate records across repeated sweeps and
@@ -5602,8 +5634,8 @@ async fn cleanup_sweep_retries_deferred_suppresses_duplicates_and_surfaces_in_ca
                 return Err(format!("expected suppressed preserved entry: {entry}"));
             }
         }
-        if count_cleanup_events(&t_dirty)? != 1 || count_cleanup_notes(&t_dirty)? != 1 {
-            return Err("repeated sweeps duplicated preserved cleanup records".to_string());
+        if count_cleanup_events(&t_dirty)? != 1 || count_cleanup_notes(&t_dirty)? != 0 {
+            return Err("repeated sweeps duplicated preserved cleanup events or wrote notes".to_string());
         }
         let cu_dirty: Value = serde_json::from_slice(&run_cli(&["catchup", "--json"]).stdout)
             .map_err(|e| e.to_string())?;
@@ -5653,8 +5685,8 @@ async fn cleanup_sweep_retries_deferred_suppresses_duplicates_and_surfaces_in_ca
         if sw_fail_same.status.success() {
             return Err("sweep with failing task should exit non-zero".to_string());
         }
-        if count_cleanup_events(&t_fail)? != 1 || count_cleanup_notes(&t_fail)? != 1 {
-            return Err("identical failure reason duplicated cleanup records".to_string());
+        if count_cleanup_events(&t_fail)? != 1 || count_cleanup_notes(&t_fail)? != 0 {
+            return Err("identical failure reason duplicated cleanup events or wrote notes".to_string());
         }
         let cu_fail: Value = serde_json::from_slice(&run_cli(&["catchup", "--json"]).stdout)
             .map_err(|e| e.to_string())?;
@@ -5673,12 +5705,12 @@ async fn cleanup_sweep_retries_deferred_suppresses_duplicates_and_surfaces_in_ca
             g.fail_message = Some("socket timeout B".to_string());
         }
         let _ = run_cli(&["cleanup", "--sweep", "--json"]);
-        if count_cleanup_events(&t_fail)? != 2 || count_cleanup_notes(&t_fail)? != 2 {
-            return Err("changed failure reason should be recorded exactly once".to_string());
+        if count_cleanup_events(&t_fail)? != 2 || count_cleanup_notes(&t_fail)? != 0 {
+            return Err("changed failure reason should be recorded exactly once with zero notes".to_string());
         }
         let _ = run_cli(&["cleanup", "--sweep", "--json"]);
-        if count_cleanup_events(&t_fail)? != 2 || count_cleanup_notes(&t_fail)? != 2 {
-            return Err("repeated new failure reason should be suppressed".to_string());
+        if count_cleanup_events(&t_fail)? != 2 || count_cleanup_notes(&t_fail)? != 0 {
+            return Err("repeated new failure reason should be suppressed with zero notes".to_string());
         }
 
         Ok(())
@@ -6124,19 +6156,14 @@ sample-repo = "{repo}"
             .find(|e| e["kind"] == "task.dispatch_failed")
             .ok_or("missing t2 task.dispatch_failed")?;
         let fail_seq = fail_ev["seq"].as_i64().ok_or("missing fail seq")?;
-        let note_seq = evs
-            .iter()
-            .find(|e| e["kind"] == "task.note_added")
-            .and_then(|e| e["seq"].as_i64())
-            .ok_or("missing t2 task.note_added")?;
         let unclaim_seq = evs
             .iter()
             .find(|e| e["kind"] == "task.unclaimed")
             .and_then(|e| e["seq"].as_i64())
             .ok_or("missing t2 task.unclaimed")?;
-        if !(fail_seq < unclaim_seq && note_seq < unclaim_seq) {
+        if !(fail_seq < unclaim_seq) {
             return Err(format!(
-                "claim released before failure recorded: fail={fail_seq} note={note_seq} unclaim={unclaim_seq}"
+                "claim released before failure recorded: fail={fail_seq} unclaim={unclaim_seq}"
             ));
         }
         if fail_ev["payload"]["retries"]["by_error_kind"]["agent_pane_busy"]
@@ -7842,7 +7869,7 @@ async fn ready_cli_verify_projections_and_cleanup_sweep_lock_via_cli() {
             .expect("spawn quartermaster-rs")
     };
 
-    // 1. init applies migrations 1..=4.
+    // 1. init applies migrations 1..=5.
     let init = run(&["init", "--json"]);
     assert!(
         init.status.success(),
@@ -7850,7 +7877,7 @@ async fn ready_cli_verify_projections_and_cleanup_sweep_lock_via_cli() {
         String::from_utf8_lossy(&init.stderr)
     );
     let init_json: Value = serde_json::from_slice(&init.stdout).expect("valid init json");
-    assert_eq!(init_json["max_version"], json!(4));
+    assert_eq!(init_json["max_version"], json!(5));
 
     // 2. Create ready task, externally blocked task, and claimed task via CLI.
     let c_ready = run(&[
@@ -7931,7 +7958,7 @@ async fn ready_cli_verify_projections_and_cleanup_sweep_lock_via_cli() {
     );
     let vp_json: Value = serde_json::from_slice(&vp_out.stdout).expect("verify-projections json");
     assert_eq!(vp_json["ok"], json!(true));
-    assert_eq!(vp_json["tables"].as_array().unwrap().len(), 5);
+    assert_eq!(vp_json["tables"].as_array().unwrap().len(), 6);
 
     // 5. While cleanup sweep lock is held, live `cleanup --sweep --json` skips cleanly with skipped_locked=true,
     //    while `cleanup --sweep --dry-run --json` still runs without taking the lock.
@@ -7969,4 +7996,618 @@ async fn ready_cli_verify_projections_and_cleanup_sweep_lock_via_cli() {
 
     sweep_lock.release().await;
     let _ = fs::remove_dir_all(&tmp);
+    let _ = admin
+        .execute("SELECT pg_advisory_unlock($1)", &[&CLI_TEST_LOCK_KEY])
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sprint3_progressive_prime_submit_gates_readonly_review_worktree_and_session_tokens_e2e() {
+    let Some((host, user)) = scratch_socket_or_skip(
+        "sprint3_progressive_prime_submit_gates_readonly_review_worktree_and_session_tokens_e2e",
+    ) else {
+        return;
+    };
+    if !ensure_database(&host, &user, DEFAULT_CLI_TEST_DB)
+        .await
+        .expect("ensure cli test database")
+    {
+        eprintln!(
+            "skipping sprint3_progressive_prime_submit_gates_readonly_review_worktree_and_session_tokens_e2e: cannot connect to {host}"
+        );
+        return;
+    }
+
+    let mut pg_cfg = PgConfig::new();
+    pg_cfg.host(&host);
+    pg_cfg.dbname(DEFAULT_CLI_TEST_DB);
+    pg_cfg.user(&user);
+    let (admin, conn) = pg_cfg.connect(NoTls).await.expect("connect cli admin");
+    let _driver = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    admin
+        .execute("SELECT pg_advisory_lock($1)", &[&CLI_TEST_LOCK_KEY])
+        .await
+        .expect("acquire cli test lock");
+    admin
+        .batch_execute("DROP SCHEMA IF EXISTS qm CASCADE")
+        .await
+        .expect("reset qm schema");
+
+    let tmp = make_temp_dir("sprint3-e2e");
+    let repo_dir = tmp.join("sample-repo");
+    let wt_root = tmp.join("worktrees");
+    let sock_path = tmp.join("herdr.sock");
+    let cfg_path = tmp.join("config.toml");
+    fs::create_dir_all(&wt_root).unwrap();
+    init_scratch_git_repo(&repo_dir);
+
+    // Configure a deterministic pre-review conformance gate requiring `READY_MARKER.txt`.
+    let cfg_toml = format!(
+        r#"[worktrees]
+directory = "{}"
+
+[repos]
+sample-repo = "{}"
+
+[review_gates.sample-repo]
+require_clean_worktree = true
+git_diff_check = true
+
+[[review_gates.sample-repo.commands]]
+name = "marker-check"
+cmd = "test -f READY_MARKER.txt"
+timeout_seconds = 30
+"#,
+        wt_root.display(),
+        repo_dir.display()
+    );
+    fs::write(&cfg_path, cfg_toml).unwrap();
+
+    #[derive(Default)]
+    struct Sprint3HerdrState {
+        next_ws: u32,
+        workspaces: Vec<Value>,
+        agents: BTreeMap<String, Value>,
+        started_envs: BTreeMap<String, BTreeMap<String, String>>,
+        started_cwds: BTreeMap<String, String>,
+        closed_workspaces: Vec<String>,
+    }
+
+    let state = Arc::new(Mutex::new(Sprint3HerdrState::default()));
+    let listener = UnixListener::bind(&sock_path).expect("bind fake herdr socket");
+    let srv_state = Arc::clone(&state);
+    let server_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let st = Arc::clone(&srv_state);
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                while let Ok(n) = reader.read_line(&mut line).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                    let id = req.get("id").cloned().unwrap_or(json!(1));
+                    let method = req["method"].as_str().unwrap_or("");
+                    let params = &req["params"];
+                    let resp = {
+                        let mut g = st.lock().unwrap();
+                        match method {
+                            "workspace.list" => json!({
+                                "id": id,
+                                "result": { "workspaces": g.workspaces }
+                            }),
+                            "pane.list" => {
+                                let panes: Vec<Value> = g
+                                    .workspaces
+                                    .iter()
+                                    .map(|ws| {
+                                        let ws_id = ws["workspace_id"].as_str().unwrap_or("w1");
+                                        let cwd = ws["worktree"]["checkout_path"]
+                                            .as_str()
+                                            .unwrap_or("");
+                                        json!({
+                                            "pane_id": format!("{ws_id}:p1"),
+                                            "workspace_id": ws_id,
+                                            "tab_id": format!("{ws_id}:t1"),
+                                            "cwd": cwd
+                                        })
+                                    })
+                                    .collect();
+                                json!({ "id": id, "result": { "panes": panes } })
+                            }
+                            "workspace.create" => {
+                                g.next_ws += 1;
+                                let ws_id = format!("w{}", g.next_ws);
+                                let tab_id = format!("{ws_id}:t1");
+                                let pane_id = format!("{ws_id}:p1");
+                                let cwd = params["cwd"].as_str().unwrap_or("").to_string();
+                                let label = params["label"].as_str().unwrap_or(&ws_id).to_string();
+                                let ws_info = json!({
+                                    "workspace_id": ws_id,
+                                    "label": label,
+                                    "focused": false,
+                                    "pane_count": 1,
+                                    "tab_count": 1,
+                                    "active_tab_id": tab_id,
+                                    "worktree": {
+                                        "repo_key": "sample-repo",
+                                        "repo_name": "sample-repo",
+                                        "repo_root": cwd,
+                                        "checkout_path": cwd,
+                                        "is_linked_worktree": true
+                                    }
+                                });
+                                let mut ws_env = BTreeMap::new();
+                                if let Some(obj) = params["env"].as_object() {
+                                    for (k, v) in obj {
+                                        if let Some(s) = v.as_str() {
+                                            ws_env.insert(k.clone(), s.to_string());
+                                        }
+                                    }
+                                }
+                                g.started_envs.insert(label.clone(), ws_env);
+                                g.workspaces.push(ws_info.clone());
+                                g.started_cwds.insert(pane_id.clone(), cwd.clone());
+                                json!({
+                                    "id": id,
+                                    "result": {
+                                        "workspace": ws_info,
+                                        "tab": { "tab_id": tab_id, "workspace_id": ws_id, "label": label },
+                                        "root_pane": { "pane_id": pane_id, "workspace_id": ws_id, "tab_id": tab_id, "cwd": cwd }
+                                    }
+                                })
+                            }
+                            "workspace.close" => {
+                                let ws_id = params["workspace_id"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .to_string();
+                                g.closed_workspaces.push(ws_id.clone());
+                                g.workspaces.retain(|w| w["workspace_id"] != ws_id);
+                                json!({ "id": id, "result": { "ok": true } })
+                            }
+                            "agent.start" => {
+                                let name = params["name"].as_str().unwrap_or("").to_string();
+                                let kind = params["kind"].as_str().unwrap_or("").to_string();
+                                let pane_id = params["pane_id"].as_str().unwrap_or("").to_string();
+                                let ws_id = pane_id.split(':').next().unwrap_or("w1").to_string();
+                                if let Some(obj) = params["env"].as_object() {
+                                    let entry = g.started_envs.entry(name.clone()).or_default();
+                                    for (k, v) in obj {
+                                        if let Some(s) = v.as_str() {
+                                            entry.insert(k.clone(), s.to_string());
+                                        }
+                                    }
+                                }
+                                let agent = json!({
+                                    "name": name,
+                                    "agent": kind,
+                                    "agent_status": "idle",
+                                    "pane_id": pane_id,
+                                    "tab_id": format!("{ws_id}:t1"),
+                                    "workspace_id": ws_id,
+                                    "interactive_ready": true
+                                });
+                                g.agents.insert(name, agent.clone());
+                                json!({
+                                    "id": id,
+                                    "result": {
+                                        "agent": agent,
+                                        "argv": params.get("args").cloned().unwrap_or_else(|| json!([]))
+                                    }
+                                })
+                            }
+                            "agent.get" => {
+                                let target = params["target"].as_str().unwrap_or("");
+                                if let Some(agent) = g.agents.get(target).cloned() {
+                                    json!({ "id": id, "result": { "agent": agent } })
+                                } else {
+                                    json!({
+                                        "id": id,
+                                        "error": { "code": "agent_not_found", "message": "not found" }
+                                    })
+                                }
+                            }
+                            "agent.list" => {
+                                let agents: Vec<Value> = g.agents.values().cloned().collect();
+                                json!({ "id": id, "result": { "agents": agents } })
+                            }
+                            "agent.prompt" => json!({ "id": id, "result": { "ok": true } }),
+                            _ => json!({ "id": id, "result": {} }),
+                        }
+                    };
+                    let mut out = serde_json::to_string(&resp).unwrap();
+                    out.push('\n');
+                    let _ = w.write_all(out.as_bytes()).await;
+                    line.clear();
+                }
+            });
+        }
+    });
+
+    let run_cli = |args: &[&str], extra_env: &[(&str, &str)]| {
+        let mut cmd = Command::new(bin_path());
+        cmd.args(args)
+            .env("QM_CONFIG", &cfg_path)
+            .env("QM_PG_SOCKET", &host)
+            .env("QM_PG_DB", DEFAULT_CLI_TEST_DB)
+            .env("QM_PG_USER", &user)
+            .env("HERDR_SOCKET_PATH", &sock_path)
+            .env_remove("HERDR_ENV")
+            .env_remove("HERDR_PANE_ID")
+            .env_remove("HERDR_SESSION")
+            .env_remove("QUARTERMASTER_TASK")
+            .env_remove("QM_SESSION_TOKEN");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("spawn quartermaster-rs")
+    };
+
+    let run_git = |dir: &Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} in {} failed: {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let res: Result<(), String> = (|| {
+        if !run_cli(&["init"], &[]).status.success() {
+            return Err("init failed".to_string());
+        }
+
+        // 1. Create a task, add several engineering notes, and dispatch a worker.
+        let created: Value = serde_json::from_slice(
+            &run_cli(
+                &[
+                    "create",
+                    "Sprint 3 verification harness E2E",
+                    "--repo",
+                    "sample-repo",
+                    "--acceptance",
+                    "- Conformance gates pass\n- Reviewer uses detached read-only worktree",
+                    "--json",
+                ],
+                &[],
+            )
+            .stdout,
+        )
+        .map_err(|e| e.to_string())?;
+        let task_id = created["id"]
+            .as_str()
+            .ok_or("missing task id")?
+            .to_string();
+
+        for i in 1..=4 {
+            let body = format!("Engineering note #{i}: {}", "x".repeat(450));
+            let n_out = run_cli(&["note", &task_id, &body, "--actor", "tj"], &[]);
+            if !n_out.status.success() {
+                return Err(format!("add note {i} failed"));
+            }
+        }
+
+        let disp_out = run_cli(&["dispatch", &task_id, "--agent", "claude", "--json"], &[]);
+        if !disp_out.status.success() {
+            return Err(format!(
+                "dispatch failed: {}",
+                String::from_utf8_lossy(&disp_out.stderr)
+            ));
+        }
+        let disp: Value = serde_json::from_slice(&disp_out.stdout).map_err(|e| e.to_string())?;
+        let worker_wt = PathBuf::from(disp["worktree_path"].as_str().unwrap());
+
+        // Capture minted worker QM_SESSION_TOKEN from Herdr agent.start env.
+        let worker_token = state
+            .lock()
+            .unwrap()
+            .started_envs
+            .get(&task_id)
+            .and_then(|e| e.get("QM_SESSION_TOKEN"))
+            .cloned()
+            .ok_or("dispatch did not inject QM_SESSION_TOKEN into worker pane env")?;
+
+        // 2. Progressive `prime --budget-chars` renders live git state header + operational status
+        //    while enforcing budget, and `notes <id> --seq 1` drills into individual notes.
+        let prime_out = run_cli(
+            &["prime", &task_id, "--budget-chars", "1600"],
+            &[("QUARTERMASTER_TASK", &task_id)],
+        );
+        if !prime_out.status.success() {
+            return Err(format!(
+                "prime failed: {}",
+                String::from_utf8_lossy(&prime_out.stderr)
+            ));
+        }
+        let prime_text = String::from_utf8_lossy(&prime_out.stdout);
+        for needle in [
+            "Dispatch:",
+            "## Git worktree state",
+            "quartermaster-rs notes",
+            "quartermaster-rs submit",
+        ] {
+            if !prime_text.contains(needle) {
+                return Err(format!("prime missing {needle:?}:\n{prime_text}"));
+            }
+        }
+        let note1_out = run_cli(&["notes", &task_id, "--seq", "1", "--json"], &[]);
+        if !note1_out.status.success() {
+            return Err(format!(
+                "notes --seq 1 failed: {}",
+                String::from_utf8_lossy(&note1_out.stderr)
+            ));
+        }
+        let note1: Value = serde_json::from_slice(&note1_out.stdout).map_err(|e| e.to_string())?;
+        if note1["seq"] != 1 || !note1["body"].as_str().unwrap_or("").contains("Engineering note #1") {
+            return Err(format!("unexpected note --seq 1 output: {note1}"));
+        }
+
+        // 3. Worker commits a change WITHOUT READY_MARKER.txt and runs typed `submit`
+        //    authenticated with its minted QM_SESSION_TOKEN.
+        fs::write(worker_wt.join("work.txt"), "attempt 1\n").unwrap();
+        run_git(&worker_wt, &["add", "work.txt"]);
+        run_git(&worker_wt, &["commit", "-m", "attempt 1"]);
+        let sha1 = run_git(&worker_wt, &["rev-parse", "HEAD"]);
+
+        // Worker token MUST fail closed on operator close (even without QUARTERMASTER_TASK!).
+        let illegal_close = run_cli(
+            &[
+                "close",
+                &task_id,
+                "--by-operator",
+                "--reason",
+                "worker trying to close",
+                "--actor",
+                "tj",
+            ],
+            &[("QM_SESSION_TOKEN", &worker_token)],
+        );
+        if illegal_close.status.success() {
+            return Err("worker QM_SESSION_TOKEN was allowed to operator-close!".to_string());
+        }
+
+        let sub1_out = run_cli(
+            &[
+                "submit",
+                &task_id,
+                "--head",
+                &sha1,
+                "--summary",
+                "First attempt missing marker",
+                "--actor",
+                "claude",
+                "--json",
+            ],
+            &[("QM_SESSION_TOKEN", &worker_token)],
+        );
+        if !sub1_out.status.success() {
+            return Err(format!(
+                "worker submit failed: {}",
+                String::from_utf8_lossy(&sub1_out.stderr)
+            ));
+        }
+        let sub1: Value = serde_json::from_slice(&sub1_out.stdout).map_err(|e| e.to_string())?;
+        if sub1["head_sha"] != sha1 {
+            return Err(format!("unexpected submit json: {sub1}"));
+        }
+
+        // 4. Worker finishes its turn; `review start` runs deterministic pre-review conformance
+        //    gates BEFORE launching a reviewer pane. Missing READY_MARKER.txt bounces with `gate_failed`!
+        {
+            state.lock().unwrap().agents.remove(&task_id);
+        }
+        let rev_fail_out = run_cli(
+            &["review", "start", &task_id, "--agent", "codex", "--json"],
+            &[],
+        );
+        if rev_fail_out.status.success() {
+            return Err("review start gate bounce must exit non-zero".to_string());
+        }
+        let rev_fail: Value =
+            serde_json::from_slice(&rev_fail_out.stdout).map_err(|e| e.to_string())?;
+        if rev_fail["outcome"] != "gate_failed"
+            || !rev_fail["gate_results"]["failed_gates"]
+                .as_array()
+                .is_some_and(|a| {
+                    a.iter()
+                        .any(|g| g.as_str().is_some_and(|s| s.contains("marker-check")))
+                })
+        {
+            return Err(format!("expected gate_failed for marker-check: {rev_fail}"));
+        }
+        // Zero reviewer panes launched on gate failure!
+        let rev_agent_name = format!("rev-{task_id}-r1");
+        if state.lock().unwrap().agents.contains_key(&rev_agent_name) {
+            return Err("reviewer pane must NOT be launched when pre-review gate fails".to_string());
+        }
+
+        // 5. Worker adds READY_MARKER.txt, commits sha2, and re-submits.
+        fs::write(worker_wt.join("READY_MARKER.txt"), "ready\n").unwrap();
+        run_git(&worker_wt, &["add", "READY_MARKER.txt"]);
+        run_git(&worker_wt, &["commit", "-m", "add ready marker"]);
+        let sha2 = run_git(&worker_wt, &["rev-parse", "HEAD"]);
+
+        let sub2_out = run_cli(
+            &[
+                "submit",
+                &task_id,
+                "--head",
+                &sha2,
+                "--summary",
+                "Ready with marker",
+                "--actor",
+                "claude",
+                "--json",
+            ],
+            &[("QM_SESSION_TOKEN", &worker_token)],
+        );
+        if !sub2_out.status.success() {
+            return Err(format!(
+                "second submit failed: {}",
+                String::from_utf8_lossy(&sub2_out.stderr)
+            ));
+        }
+
+        // 6. `review start` now passes all deterministic gates, creates a detached read-only
+        //    reviewer worktree at sha2, and launches the reviewer pane with its own token!
+        let rev_ok_out = run_cli(
+            &["review", "start", &task_id, "--agent", "codex", "--json"],
+            &[],
+        );
+        if !rev_ok_out.status.success() {
+            return Err(format!(
+                "review start after fix failed: {}",
+                String::from_utf8_lossy(&rev_ok_out.stderr)
+            ));
+        }
+        let rev_ok: Value =
+            serde_json::from_slice(&rev_ok_out.stdout).map_err(|e| e.to_string())?;
+        if rev_ok["outcome"] != "dispatched"
+            || rev_ok["head_sha"] != sha2
+            || rev_ok["gate_results"]["passed"] != true
+            || rev_ok["readonly_worktree"] != true
+        {
+            return Err(format!("unexpected passing review start json: {rev_ok}"));
+        }
+        let review_wt = PathBuf::from(
+            rev_ok["workdir"]
+                .as_str()
+                .ok_or_else(|| format!("missing workdir on review start json: {rev_ok}"))?,
+        );
+        if review_wt == worker_wt {
+            return Err("reviewer worktree must be isolated from worker worktree".to_string());
+        }
+        if !review_wt
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(".review-"))
+        {
+            return Err(format!(
+                "expected .review-* detached worktree path, got {}",
+                review_wt.display()
+            ));
+        }
+        let review_head = run_git(&review_wt, &["rev-parse", "HEAD"]);
+        if review_head != sha2 {
+            return Err(format!(
+                "reviewer worktree HEAD {review_head} != submitted sha2 {sha2}"
+            ));
+        }
+
+        let reviewer_token = state
+            .lock()
+            .unwrap()
+            .started_envs
+            .get(&rev_agent_name)
+            .and_then(|e| e.get("QM_SESSION_TOKEN"))
+            .cloned()
+            .ok_or("review start did not inject QM_SESSION_TOKEN into reviewer pane env")?;
+        if reviewer_token == worker_token {
+            return Err("reviewer token must be distinct from worker token".to_string());
+        }
+
+        // 7. Stop live agents, then reviewer submits passing evaluation via `review verdict`
+        //    authenticated with its minted QM_SESSION_TOKEN — verifying & closing the task
+        //    and triggering post-close cleanup (which removes the detached read-only `.review-*` worktree).
+        {
+            state.lock().unwrap().agents.clear();
+        }
+        let eval_path = tmp.join("review_eval.json");
+        fs::write(
+            &eval_path,
+            serde_json::to_string_pretty(&json!({
+                "criteria": [
+                    {
+                        "criterion": "Conformance gates pass",
+                        "status": "passed",
+                        "evidence": "marker-check passed",
+                        "source": "review-gate"
+                    },
+                    {
+                        "criterion": "Reviewer uses detached read-only worktree",
+                        "status": "passed",
+                        "evidence": "verified detached HEAD at sha2",
+                        "source": "git rev-parse"
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let verdict_out = run_cli(
+            &[
+                "review",
+                "verdict",
+                &task_id,
+                "--eval",
+                eval_path.to_str().unwrap(),
+                "--head",
+                &sha2,
+                "--summary",
+                "All gates and code verified",
+                "--actor",
+                "reviewer:codex",
+                "--json",
+            ],
+            &[("QM_SESSION_TOKEN", &reviewer_token)],
+        );
+        if !verdict_out.status.success() {
+            return Err(format!(
+                "reviewer verdict failed: {}",
+                String::from_utf8_lossy(&verdict_out.stderr)
+            ));
+        }
+        let verdict_json: Value =
+            serde_json::from_slice(&verdict_out.stdout).map_err(|e| e.to_string())?;
+        if verdict_json["verdict"]["close"]["closed"] != true {
+            return Err(format!(
+                "expected passing review verdict to close task: {verdict_json}"
+            ));
+        }
+        if review_wt.exists() {
+            return Err(format!(
+                "detached read-only review worktree {} was not cleaned up on close",
+                review_wt.display()
+            ));
+        }
+
+        // 9. `store verify-projections` passes across all 6 tables.
+        let vp_out = run_cli(&["store", "verify-projections", "--json"], &[]);
+        if !vp_out.status.success() {
+            return Err("verify-projections failed".to_string());
+        }
+        let vp: Value = serde_json::from_slice(&vp_out.stdout).map_err(|e| e.to_string())?;
+        if vp["ok"] != true {
+            return Err(format!("verify-projections reported mismatches: {vp}"));
+        }
+
+        Ok(())
+    })();
+
+    server_task.abort();
+    let _ = fs::remove_dir_all(&tmp);
+    let _ = admin
+        .execute("SELECT pg_advisory_unlock($1)", &[&CLI_TEST_LOCK_KEY])
+        .await;
+
+    if let Err(msg) = res {
+        panic!(
+            "sprint3_progressive_prime_submit_gates_readonly_review_worktree_and_session_tokens_e2e failed: {msg}"
+        );
+    }
 }

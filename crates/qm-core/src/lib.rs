@@ -16,8 +16,11 @@ pub mod models;
 pub mod pane_metadata;
 pub mod prime;
 pub mod review;
+pub mod runtime;
 pub mod schedules;
+pub mod session;
 pub mod state;
+pub mod submit;
 pub mod time;
 
 pub use cleanup::{
@@ -53,8 +56,9 @@ pub use config::{
     is_branch_for_task, is_verify_agent_name_for_task, parse_cleanup_idle_grace,
     reviewer_agent_name_for_task, sanitize_slug, sanitize_worktree_branch, set_model_arg,
     short_title, split_schedule_acceptance, validate_agent_kind, AgentSection, CleanupSection,
-    ConfigCheck, ProfileEntry, ProfileGroup, QmConfig, RoleSection, ScheduleConfig, StoreSection,
-    WorktreesSection, DEFAULT_BASE_BRANCH, DEFAULT_WORKER_AGENT,
+    ConfigCheck, ProfileEntry, ProfileGroup, QmConfig, ReviewGateCommand, ReviewGateSection,
+    RoleSection, ScheduleConfig, StoreSection, WorktreesSection, DEFAULT_BASE_BRANCH,
+    DEFAULT_WORKER_AGENT,
 };
 pub use envelope::{canonical_sha256, sha256_hex, VersionedEnvelope, ENVELOPE_VERSION};
 pub use error::DomainError;
@@ -116,13 +120,14 @@ pub use pane_metadata::{
 };
 pub use prime::{
     format_dispatch_attach_note, format_dispatch_failed_note, format_dispatch_note,
-    sort_prime_dependencies, ActiveDispatch, AttachDispatchResult, AttachFenceState,
-    AttachFenceStatus, DispatchFailureRecord, DispatchMode, DispatchRecord, DispatchRetrySummary,
-    PrimeData, PrimeDependency, RecordDispatchAttachInput, RecordDispatchFailureInput,
-    RecordDispatchInput, TaskRelationSummary, VerifyPrimeData, WorkerIdentity,
+    is_legacy_operational_note, sort_prime_dependencies, ActiveDispatch, AttachDispatchResult,
+    AttachFenceState, AttachFenceStatus, DispatchFailureRecord, DispatchFailureSummary,
+    DispatchMode, DispatchRecord, DispatchRetrySummary, GitWorktreeState, PrimeData,
+    PrimeDependency, RecordDispatchAttachInput, RecordDispatchFailureInput, RecordDispatchInput,
+    TaskRelationSummary, VerifyPrimeData, WorkerIdentity, DEFAULT_PRIME_BUDGET_CHARS,
     DEFAULT_PRIME_CHILDREN_LIMIT, DEFAULT_PRIME_NOTES_LIMIT, DISPATCH_FAILED_NOTE_PREFIX,
     DISPATCH_NOTE_PREFIX, EVENT_TASK_DISPATCHED, EVENT_TASK_DISPATCH_ATTACHED,
-    EVENT_TASK_DISPATCH_FAILED,
+    EVENT_TASK_DISPATCH_FAILED, PRIME_NOTE_SOFT_CAP_CHARS,
 };
 pub use review::{
     format_review_question_note, format_review_request_note, format_review_verdict_note,
@@ -136,14 +141,21 @@ pub use review::{
     REVIEW_STATE_ESCALATED, REVIEW_STATE_PENDING, REVIEW_VERDICT_CANNOT_MERGE,
     REVIEW_VERDICT_CAN_MERGE, REVIEW_VERDICT_NOTE_PREFIX, ROUTE_RESULT_ATTESTED_CLOSED,
     ROUTE_RESULT_AWAITING_ATTESTATION, ROUTE_RESULT_CHANGES_REQUESTED,
-    ROUTE_RESULT_ESCALATED_MAX_ROUNDS, ROUTE_RESULT_STANDING_FAILURE, ROUTE_RESULT_VERIFIED_CLOSED,
-    ROUTE_RESULT_WEAK_CRITERIA,
+    ROUTE_RESULT_ESCALATED_MAX_ROUNDS, ROUTE_RESULT_GATE_FAILED, ROUTE_RESULT_STANDING_FAILURE,
+    ROUTE_RESULT_VERIFIED_CLOSED, ROUTE_RESULT_WEAK_CRITERIA,
 };
+pub use runtime::{Clock, IdSource, RandomIdSource, SystemClock};
 pub use schedules::{
     classify_worker_pane_status, format_stuck_active_note,
     has_current_round_ready_for_verification_note, ScheduledPaneState, StuckScheduledTask,
     EVENT_SCHEDULE_STUCK, EVENT_SCHEDULE_STUCK_CLEARED, READY_FOR_VERIFICATION_PREFIX,
     STUCK_ACTIVE_NOTE_PREFIX,
+};
+pub use session::{
+    authorize_attest_with_session, authorize_operator_close_with_session,
+    authorize_review_action_with_session, authorize_submit_with_session, hash_session_token,
+    is_valid_session_token_format, mint_session_token, mint_session_token_with_rng,
+    DispatchSession, SessionRole, QM_SESSION_TOKEN_ENV, SESSION_TOKEN_BYTES, SESSION_TOKEN_PREFIX,
 };
 pub use state::{
     transition_task, ClaimState, DecisionState, DepType, DomainEvent, EscalationReason,
@@ -151,6 +163,12 @@ pub use state::{
     MessageState, QuestionOutcome, ReviewLoopState, ReviewLoopStatus, ReviewRouteResult,
     ReviewVerdict, StoreSideEffect, TaskAggregate, TaskCommand, TaskKind, TaskStatus,
     TaskTransition, TransitionError, VerdictKind, ROUTE_RESULT_OPERATOR_CLOSED,
+};
+pub use submit::{
+    has_current_round_submission, is_valid_artifact_id, is_valid_submission_id, truncate_snippet,
+    EvidenceArtifact, EvidenceArtifactKind, GateSuiteReport, RecordEvidenceArtifactInput,
+    SubmitTaskInput, TaskSubmission, EVENT_REVIEW_GATE_FAILED, EVENT_REVIEW_GATE_PASSED,
+    EVENT_TASK_SUBMITTED, MAX_ARTIFACT_SNIPPET_BYTES,
 };
 pub use time::{
     format_system_time_rfc3339, parse_duration_seconds, parse_rfc3339_utc,

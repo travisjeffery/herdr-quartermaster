@@ -30,20 +30,23 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use qm_herdr::{
-    ensure_agy_trusted_workspace_for_agent, prepare_task_worktree, prepare_task_worktree_async,
-    start_and_deliver_prompt, transient_readiness_error_kind, BoxFuture, HerdrBackend, HerdrError,
+    ensure_agy_trusted_workspace_for_agent, inspect_git_worktree_state_async,
+    prepare_task_worktree, prepare_task_worktree_async, start_and_deliver_prompt_with_clock,
+    transient_readiness_error_kind, AsyncClock, BoxFuture, HerdrBackend, HerdrError,
     LaunchDeliveryError, LaunchFailureStage, OpenPaneRequest, ReadinessPolicy, StartAgentRequest,
-    WorktreePrep, DEFAULT_AGENT_START_TIMEOUT_MS, TRANSIENT_RPC_CODE_AGENT_NOT_READY,
+    TokioClock, WorktreePrep, DEFAULT_AGENT_START_TIMEOUT_MS, TRANSIENT_RPC_CODE_AGENT_NOT_READY,
     TRANSIENT_RPC_CODE_AGENT_PANE_BUSY,
 };
 use qm_store::{
-    build_pane_metadata, default_state_dir, parse_rfc3339_utc, ConfigError, DispatchMode,
-    DispatchRecord, DispatchRetrySummary, DomainError, PaneMetadata, PaneMetadataInput, PrimeData,
-    QmConfig, RecordDispatchFailureInput, RecordDispatchInput, StoreError, TaskDetail, TaskHold,
-    UnclaimTaskInput, WriteStore, QM_WORKER_TASK_ENV,
+    build_pane_metadata, default_state_dir, hash_session_token, parse_rfc3339_utc, ConfigError,
+    DispatchMode, DispatchRecord, DispatchRetrySummary, DomainError, PaneMetadata,
+    PaneMetadataInput, PrimeData, QmConfig, RecordDispatchFailureInput, RecordDispatchInput,
+    SessionRole, StoreError, TaskDetail, TaskHold, UnclaimTaskInput, WriteStore,
+    QM_SESSION_TOKEN_ENV, QM_WORKER_TASK_ENV,
 };
 
 use crate::inbox_dirty::clear_inbox_dirty;
@@ -243,6 +246,19 @@ impl DispatchSpec {
         }
     }
 
+    pub fn session_role(&self) -> SessionRole {
+        match self {
+            Self::Review { .. } => SessionRole::Reviewer,
+            Self::Work {
+                mode: DispatchMode::Verify,
+            } => SessionRole::Reviewer,
+            Self::Work {
+                mode: DispatchMode::Work,
+            }
+            | Self::ScheduledWork { .. } => SessionRole::Worker,
+        }
+    }
+
     /// Work-mode launches (interactive `Work` and `ScheduledWork`) deliver
     /// pending inbox messages inside the opening brief, so they mark those
     /// messages hook-delivered and clear `<state_dir>/inbox-dirty/<task_id>`.
@@ -309,6 +325,7 @@ pub struct DispatchService<'a> {
     cfg: &'a QmConfig,
     herdr: &'a dyn HerdrBackend,
     worktrees: &'a dyn WorktreePreparer,
+    clock: Arc<dyn AsyncClock>,
 }
 
 impl<'a> DispatchService<'a> {
@@ -323,7 +340,14 @@ impl<'a> DispatchService<'a> {
             cfg,
             herdr,
             worktrees,
+            clock: Arc::new(TokioClock::default()),
         }
+    }
+
+    /// Injects an [`AsyncClock`] for deterministic retry timing in tests and DST.
+    pub fn with_clock(mut self, clock: Arc<dyn AsyncClock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Executes the full unified dispatch saga for `req`.
@@ -427,14 +451,33 @@ impl<'a> DispatchService<'a> {
 
         // Render the prime snapshot AS the worker/reviewer (with
         // QUARTERMASTER_TASK=<id> armed) so the brief surfaces the Phase 3
-        // worker attestation fence unconditionally.
-        let prime_data = self
+        // worker attestation fence unconditionally, enriched with the live
+        // git worktree snapshot (T2.3).
+        let mut prime_data = self
             .writer
             .task_prime_data(&req.task_id, req.notes_limit, Some(&req.task_id))
             .await
             .map_err(|e| Box::new(InnerLaunchError::BeforePane(e.into())))?;
+        if prime_data.git_state.is_none() {
+            prime_data.git_state = inspect_git_worktree_state_async(
+                prepared.path.clone(),
+                self.cfg.base_branch().to_string(),
+            )
+            .await;
+        }
         let brief_text = render_brief(&prime_data, &prepared)
             .map_err(|e| Box::new(InnerLaunchError::BeforePane(e)))?;
+
+        // Mint an opaque per-dispatch session capability token (T2.4). The
+        // plaintext token is passed ONLY into the Herdr pane env and never
+        // persisted; Postgres stores ONLY its SHA-256 hex digest.
+        let raw_session_token = self
+            .writer
+            .id_source()
+            .next_session_token()
+            .map_err(|e| Box::new(InnerLaunchError::BeforePane(e.into())))?;
+        let session_token_hash = hash_session_token(&raw_session_token);
+        let session_role = req.spec.session_role();
 
         let mut pane_env = self.cfg.agent_env(&req.agent_kind);
         pane_env.insert("QUARTERMASTER_ACTOR".to_string(), req.actor.clone());
@@ -452,9 +495,10 @@ impl<'a> DispatchService<'a> {
         for (k, v) in &req.extra_env {
             pane_env.insert(k.clone(), v.clone());
         }
-        // Unconditionally arm the Phase 3 worker attestation fence last so
-        // callers cannot accidentally override or strip it via `extra_env`.
+        // Unconditionally arm the Phase 3 worker attestation fence and T2.4
+        // session token last so callers cannot accidentally strip or spoof them.
         pane_env.insert(QM_WORKER_TASK_ENV.to_string(), req.task_id.clone());
+        pane_env.insert(QM_SESSION_TOKEN_ENV.to_string(), raw_session_token);
 
         let opened = self
             .herdr
@@ -478,11 +522,12 @@ impl<'a> DispatchService<'a> {
         };
 
         let mode = req.spec.dispatch_mode();
-        let launch_outcome = match start_and_deliver_prompt(
+        let launch_outcome = match start_and_deliver_prompt_with_clock(
             self.herdr,
             &start_req,
             &brief_text,
             req.readiness,
+            Arc::clone(&self.clock),
         )
         .await
         {
@@ -540,6 +585,9 @@ impl<'a> DispatchService<'a> {
                 branch: prepared.branch.clone(),
                 claim_fencing: req.claim_fencing,
                 retries: launch_outcome.retries,
+                session_token_hash: Some(session_token_hash),
+                session_role: Some(session_role),
+                session_review_round: req.spec.review_round(),
                 now: None,
             })
             .await

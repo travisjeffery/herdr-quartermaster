@@ -461,10 +461,17 @@ branch_prefix = "tj/"
         fail_detail.claim.claimed_by.is_empty(),
         "newly acquired claim must be rolled back after recording failure"
     );
-    assert!(fail_detail
-        .notes
-        .iter()
-        .any(|n| n.body.starts_with(DISPATCH_FAILED_NOTE_PREFIX)));
+    assert!(
+        !fail_detail
+            .notes
+            .iter()
+            .any(|n| n.body.starts_with(DISPATCH_FAILED_NOTE_PREFIX)),
+        "operational dispatch failure records must stay decoupled from qm.task_notes"
+    );
+    assert!(
+        fail_detail.latest_dispatch_failure.is_some(),
+        "task_detail must surface latest_dispatch_failure from projections"
+    );
     let fail_events = store
         .list_events(0, Some("task"), Some(&t_sched_fail.id), 50)
         .await
@@ -527,10 +534,13 @@ branch_prefix = "tj/"
         rev_detail.claim.claimed_by, "worker-claude",
         "reviewer failure must NEVER release the worker's claim"
     );
-    assert!(rev_detail
-        .notes
-        .iter()
-        .any(|n| n.body.starts_with(DISPATCH_FAILED_NOTE_PREFIX)));
+    assert!(
+        !rev_detail
+            .notes
+            .iter()
+            .any(|n| n.body.starts_with(DISPATCH_FAILED_NOTE_PREFIX)),
+        "review dispatch failure must stay decoupled from qm.task_notes"
+    );
     let rev_fail = writer
         .latest_dispatch_failure(&t_rev.id)
         .await

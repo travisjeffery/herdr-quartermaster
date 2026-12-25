@@ -4,9 +4,9 @@ use std::time::SystemTime;
 use qm_herdr::{HerdrBackend, HerdrError, ReadinessPolicy};
 use qm_store::{
     agent_name_for_task, classify_worker_pane_status,
-    has_current_round_ready_for_verification_note, parse_rfc3339_utc, reviewer_agent_name_for_task,
-    ActiveScheduledTaskRecord, DispatchMode, DomainError, QmConfig, RecordScheduleStuckInput,
-    ReviewLoop, ScheduledPaneState, WriteStore, DEFAULT_REVIEWER_ROLE,
+    has_current_round_ready_for_verification_note, has_current_round_submission, parse_rfc3339_utc,
+    reviewer_agent_name_for_task, ActiveScheduledTaskRecord, DispatchMode, DomainError, QmConfig,
+    RecordScheduleStuckInput, ReviewLoop, ScheduledPaneState, WriteStore, DEFAULT_REVIEWER_ROLE,
     REVIEW_STATE_CHANGES_REQUESTED,
 };
 use serde::Serialize;
@@ -461,12 +461,24 @@ async fn reconcile_one_task(
             .await;
         }
         ScheduledPaneState::IdleOrDone | ScheduledPaneState::Exited => {
-            let notes = writer.list_notes(&task.id).await?;
-            let is_ready = has_current_round_ready_for_verification_note(
-                &notes,
+            // Prefer first-class typed submissions (`quartermaster submit`, T2.4),
+            // falling back to current-round `READY FOR VERIFICATION` notes for
+            // backward compatibility with legacy workers.
+            let latest_submission = writer.latest_submission(&task.id).await?;
+            let is_ready = if has_current_round_submission(
+                latest_submission.as_ref(),
                 latest_work_dispatch_at,
                 latest_verdict_at,
-            );
+            ) {
+                true
+            } else {
+                let notes = writer.list_notes(&task.id).await?;
+                has_current_round_ready_for_verification_note(
+                    &notes,
+                    latest_work_dispatch_at,
+                    latest_verdict_at,
+                )
+            };
             if !is_ready {
                 if in_changes_requested {
                     let round = review_loop.as_ref().map(|l| l.current_round);
@@ -568,6 +580,8 @@ async fn reconcile_one_task(
             notes_limit: req.notes_limit,
             requested_by: req.actor.clone(),
             allow_idle_worker: true,
+            skip_gates: false,
+            session_token: None,
         },
         readiness,
     )
@@ -606,6 +620,26 @@ async fn reconcile_one_task(
                 reviewer_agent_name: None,
                 reviewer_pane_id: None,
             }),
+            ReviewStartOutcome::GateFailed => {
+                let detail = out
+                    .gate_results
+                    .as_ref()
+                    .map(|g| g.failed_gates.join("; "))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        "deterministic pre-review conformance gate failed".to_string()
+                    });
+                record_stuck_item(
+                    writer,
+                    req,
+                    task,
+                    "review_gate_failed",
+                    &detail,
+                    None,
+                    out.round,
+                )
+                .await
+            }
             ReviewStartOutcome::ReviewerAlreadyRunning => {
                 let rev_state = classify_worker_pane_status(
                     out.live_reviewer.as_ref().map(|a| a.status.as_str()),
@@ -1198,6 +1232,9 @@ worktree = false
                 branch: String::new(),
                 claim_fencing: claim.fencing,
                 retries: Default::default(),
+                session_token_hash: None,
+                session_role: None,
+                session_review_round: None,
                 now: Some(work_t),
             })
             .await
@@ -1298,6 +1335,9 @@ worktree = false
                 branch: String::new(),
                 claim_fencing: stale_claim.fencing,
                 retries: Default::default(),
+                session_token_hash: None,
+                session_role: None,
+                session_review_round: None,
                 now: Some(later_dispatch),
             })
             .await
@@ -1343,6 +1383,7 @@ worktree = false
                 requested_by: "schedule-reconcile".to_string(),
                 max_rounds: None,
                 reset: false,
+                session_token: None,
                 now: None,
             })
             .await
@@ -1363,6 +1404,9 @@ worktree = false
                 branch: String::new(),
                 claim_fencing: rw_claim.fencing,
                 retries: Default::default(),
+                session_token_hash: None,
+                session_role: None,
+                session_review_round: None,
                 now: None,
             })
             .await
@@ -1457,6 +1501,9 @@ worktree = false
                 branch: String::new(),
                 claim_fencing: chg_claim.fencing,
                 retries: Default::default(),
+                session_token_hash: None,
+                session_role: None,
+                session_review_round: None,
                 now: Some(work_t),
             })
             .await
@@ -1479,6 +1526,7 @@ worktree = false
                 requested_by: "schedule-reconcile".to_string(),
                 max_rounds: None,
                 reset: false,
+                session_token: None,
                 now: None,
             })
             .await
@@ -1502,6 +1550,7 @@ worktree = false
                     weak: None,
                 },
                 weak_override: None,
+                session_token: None,
                 now: Some(SystemTime::now() + Duration::from_secs(30)),
             })
             .await
@@ -1625,17 +1674,22 @@ worktree = false
             ScheduleReconcileAction::StuckAlreadyAlerted
         );
 
-        // Verify only 1 STUCK ACTIVE note and 1 schedule.stuck event on t_rewedge,
-        // no evidence markers, and no schedule.evaluated events.
+        // Verify zero STUCK ACTIVE notes in qm.task_notes (decoupled from engineering notes),
+        // 1 schedule.stuck event on t_rewedge, active schedule alert projection,
+        // and no schedule.evaluated events.
         let rw_notes = store.list_notes(&t_rewedge.id).await.unwrap();
         let stuck_notes: Vec<_> = rw_notes
             .iter()
             .filter(|n| n.body.starts_with(STUCK_ACTIVE_NOTE_PREFIX))
             .collect();
-        assert_eq!(stuck_notes.len(), 1);
-        assert!(!stuck_notes[0].body.contains("PR:"));
-        assert!(!stuck_notes[0].body.contains("RUN:"));
-        assert!(!stuck_notes[0].body.contains("RAN:"));
+        assert_eq!(stuck_notes.len(), 0);
+        let rw_detail = store.task_detail(&t_rewedge.id, 10).await.unwrap();
+        let rw_alert = rw_detail
+            .active_schedule_alert
+            .expect("t_rewedge must have an active schedule alert projection");
+        assert!(!rw_alert.summary.contains("PR:"));
+        assert!(!rw_alert.summary.contains("RUN:"));
+        assert!(!rw_alert.summary.contains("RAN:"));
 
         let rw_events = store
             .list_events(0, Some("task"), Some(&t_rewedge.id), 50)

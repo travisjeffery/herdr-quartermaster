@@ -109,7 +109,7 @@ async fn setup_phase5_db(test_name: &str) -> Option<Phase5Harness> {
     let cfg = ConnectConfig::new(host, PHASE5_TEST_DB, user);
     let writer = WriteStore::connect_unchecked(cfg.clone()).await.unwrap();
     let status = writer.migrate().await.unwrap();
-    assert_eq!(status.versions, vec![1, 2, 3, 4]);
+    assert_eq!(status.versions, vec![1, 2, 3, 4, 5]);
     assert_eq!(status.max_version, CURRENT_SCHEMA_VERSION);
 
     let store = Store::connect(cfg.clone()).await.unwrap();
@@ -191,12 +191,12 @@ async fn migration_0001_upgrades_cleanly_to_0002_with_checksums() {
     let v1_counts = unchecked.table_counts().await.unwrap();
     assert_eq!(v1_counts.messages, 0);
 
-    // Running migrate validates 0001 checksum and applies 0002 + 0003 idempotently.
+    // Running migrate validates 0001 checksum and applies 0002..=0005 idempotently.
     let upgraded = h.writer.migrate().await.unwrap();
-    assert_eq!(upgraded.versions, vec![1, 2, 3, 4]);
+    assert_eq!(upgraded.versions, vec![1, 2, 3, 4, 5]);
     assert_eq!(upgraded.max_version, CURRENT_SCHEMA_VERSION);
     let again = h.writer.migrate().await.unwrap();
-    assert_eq!(again.versions, vec![1, 2, 3, 4]);
+    assert_eq!(again.versions, vec![1, 2, 3, 4, 5]);
 
     // Store::connect now succeeds and counts messages cleanly.
     let ro = Store::connect(h.cfg.clone()).await.unwrap();
@@ -685,6 +685,9 @@ async fn review_loop_self_review_refusal_reviewer_ask_findings_attestation_and_v
             branch: "tj/retry".to_string(),
             claim_fencing: claimed.claim.fencing,
             retries: Default::default(),
+            session_token_hash: None,
+            session_role: None,
+            session_review_round: None,
             now: None,
         })
         .await
@@ -705,6 +708,7 @@ async fn review_loop_self_review_refusal_reviewer_ask_findings_attestation_and_v
                 requested_by: "tj".to_string(),
                 max_rounds: Some(2),
                 reset: false,
+                session_token: None,
                 now: None,
             })
             .await,
@@ -720,6 +724,7 @@ async fn review_loop_self_review_refusal_reviewer_ask_findings_attestation_and_v
                     criteria: vec![passed("Retries cap at 3"), passed("Tests pass")],
                     weak: None,
                 },
+                session_token: None,
                 now: None,
             })
             .await,
@@ -738,6 +743,7 @@ async fn review_loop_self_review_refusal_reviewer_ask_findings_attestation_and_v
             requested_by: "tj".to_string(),
             max_rounds: Some(2),
             reset: false,
+            session_token: None,
             now: None,
         })
         .await
@@ -768,6 +774,7 @@ async fn review_loop_self_review_refusal_reviewer_ask_findings_attestation_and_v
             requested_by: "tj".to_string(),
             max_rounds: Some(2),
             reset: false,
+            session_token: None,
             now: None,
         })
         .await
@@ -784,6 +791,7 @@ async fn review_loop_self_review_refusal_reviewer_ask_findings_attestation_and_v
                 flagging: "something".to_string(),
                 default_action: None,
                 within_seconds: None,
+                session_token: None,
                 now: None,
             })
             .await,
@@ -799,6 +807,7 @@ async fn review_loop_self_review_refusal_reviewer_ask_findings_attestation_and_v
             flagging: "client.rs:42: retries stop at 3 without jitter".to_string(),
             default_action: None,
             within_seconds: Some(1800),
+            session_token: None,
             now: None,
         })
         .await
@@ -816,6 +825,7 @@ async fn review_loop_self_review_refusal_reviewer_ask_findings_attestation_and_v
                 flagging: "another".to_string(),
                 default_action: None,
                 within_seconds: None,
+                session_token: None,
                 now: None,
             })
             .await,
@@ -855,6 +865,7 @@ async fn review_loop_self_review_refusal_reviewer_ask_findings_attestation_and_v
                 weak: None,
             },
             weak_override: None,
+            session_token: None,
             now: None,
         })
         .await
@@ -884,6 +895,7 @@ async fn review_loop_self_review_refusal_reviewer_ask_findings_attestation_and_v
                 requested_by: "tj".to_string(),
                 max_rounds: None,
                 reset: false,
+                session_token: None,
                 now: None,
             })
             .await,
@@ -902,6 +914,7 @@ async fn review_loop_self_review_refusal_reviewer_ask_findings_attestation_and_v
             requested_by: "tj".to_string(),
             max_rounds: None,
             reset: false,
+            session_token: None,
             now: None,
         })
         .await
@@ -922,6 +935,7 @@ async fn review_loop_self_review_refusal_reviewer_ask_findings_attestation_and_v
                 weak: None,
             },
             weak_override: None,
+            session_token: None,
             now: None,
         })
         .await
@@ -975,6 +989,7 @@ async fn review_loop_self_review_refusal_reviewer_ask_findings_attestation_and_v
             requested_by: "tj".to_string(),
             max_rounds: Some(2),
             reset: false,
+            session_token: None,
             now: None,
         })
         .await
@@ -1000,6 +1015,7 @@ async fn review_loop_self_review_refusal_reviewer_ask_findings_attestation_and_v
                 weak: None,
             },
             weak_override: None,
+            session_token: None,
             now: None,
         })
         .await
@@ -1050,6 +1066,7 @@ async fn review_loop_self_review_refusal_reviewer_ask_findings_attestation_and_v
                 }],
             },
             caller_worker_task: Some(t2.id.clone()),
+            session_token: None,
             now: None,
         })
         .await;
@@ -1070,6 +1087,7 @@ async fn review_loop_self_review_refusal_reviewer_ask_findings_attestation_and_v
                 }],
             },
             caller_worker_task: None,
+            session_token: None,
             now: None,
         })
         .await
@@ -1108,6 +1126,7 @@ async fn review_loop_self_review_refusal_reviewer_ask_findings_attestation_and_v
             requested_by: "tj".to_string(),
             max_rounds: Some(1),
             reset: false,
+            session_token: None,
             now: None,
         })
         .await
@@ -1126,6 +1145,7 @@ async fn review_loop_self_review_refusal_reviewer_ask_findings_attestation_and_v
                 weak: None,
             },
             weak_override: None,
+            session_token: None,
             now: None,
         })
         .await
@@ -1216,6 +1236,7 @@ async fn schedule_store_deduplication_and_run_watermarks() {
             task_id: task1.id.clone(),
             actor: "tj".to_string(),
             reason: "done".to_string(),
+            session_token: None,
             now: None,
         })
         .await
@@ -1291,6 +1312,7 @@ async fn hook_midturn_steering_drain_urgency_broadcast_and_once_delivery() {
             task_id: closed_child.id.clone(),
             actor: "tj".to_string(),
             reason: "done".to_string(),
+            session_token: None,
             now: None,
         })
         .await

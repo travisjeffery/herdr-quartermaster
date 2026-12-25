@@ -43,7 +43,7 @@ impl Store {
     /// passed deadline into `effective_state` without mutating the store.
     pub async fn get_message(&self, msg_id: &str) -> Result<Message, StoreError> {
         let mut client = self.get_conn().await?;
-        fetch_message(&mut client, msg_id, SystemTime::now()).await
+        fetch_message(&mut client, msg_id, self.now()).await
     }
 
     /// Lists messages, optionally filtered by task (`to_task_id` or `from_task_id`)
@@ -62,7 +62,7 @@ impl Store {
             kind,
             include_settled,
             limit,
-            SystemTime::now(),
+            self.now(),
         )
         .await
     }
@@ -71,7 +71,7 @@ impl Store {
 impl WriteStore {
     pub async fn get_message(&self, msg_id: &str) -> Result<Message, StoreError> {
         let mut client = self.get_conn().await?;
-        fetch_message(&mut client, msg_id, SystemTime::now()).await
+        fetch_message(&mut client, msg_id, self.now()).await
     }
 
     pub async fn list_messages(
@@ -88,7 +88,7 @@ impl WriteStore {
             kind,
             include_settled,
             limit,
-            SystemTime::now(),
+            self.now(),
         )
         .await
     }

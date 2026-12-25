@@ -14,10 +14,11 @@ use std::time::SystemTime;
 use qm_core::{
     clean_posix_path, format_system_time_rfc3339, CleanupOutcomeFingerprint, CleanupOverallOutcome,
     DispatchMode, DispatchRecord, DispatchRetrySummary, ProjectionMismatch, ProjectionTableCheck,
-    ProjectionVerificationReport, EVENT_MESSAGE_HOOK_DELIVERED, EVENT_SCHEDULE_STUCK,
+    ProjectionVerificationReport, SessionRole, EVENT_MESSAGE_HOOK_DELIVERED, EVENT_SCHEDULE_STUCK,
     EVENT_SCHEDULE_STUCK_CLEARED, EVENT_TASK_CLEANUP, EVENT_TASK_CLOSED, EVENT_TASK_DISPATCHED,
-    EVENT_TASK_DISPATCH_FAILED, EVENT_VERIFY_FAILED, EVENT_VERIFY_UNVERIFIABLE, EVENT_VERIFY_WEAK,
-    MSG_META_ANSWER_HOOK_DELIVERED_BY_TASK, MSG_META_HOOK_DELIVERED_BY_TASK,
+    EVENT_TASK_DISPATCH_FAILED, EVENT_TASK_SUBMITTED, EVENT_VERIFY_FAILED,
+    EVENT_VERIFY_UNVERIFIABLE, EVENT_VERIFY_WEAK, MSG_META_ANSWER_HOOK_DELIVERED_BY_TASK,
+    MSG_META_HOOK_DELIVERED_BY_TASK,
 };
 use serde_json::Value;
 use tokio_postgres::error::SqlState;
@@ -61,6 +62,9 @@ pub(crate) struct UpsertDispatchProjection<'a> {
     pub branch: &'a str,
     pub claim_fencing: i64,
     pub retries: &'a DispatchRetrySummary,
+    pub session_token_hash: Option<&'a str>,
+    pub session_role: Option<SessionRole>,
+    pub session_review_round: Option<i32>,
     pub dispatched_at: SystemTime,
 }
 
@@ -97,16 +101,21 @@ pub(crate) async fn upsert_active_dispatch_tx(
         source,
     })?;
 
+    let token_hash = p.session_token_hash.unwrap_or("");
+    let session_role_str = p.session_role.map(SessionRole::as_str).unwrap_or("");
+
     let res = tx
         .execute(
             "INSERT INTO qm.task_dispatches ( \
                  event_id, event_seq, task_id, mode, state, actor, agent_name, agent_kind, \
                  model, workspace_id, pane_id, tab_id, worktree_path, worktree_path_norm, \
-                 branch, claim_fencing, retries_json, dispatched_at, ended_at \
+                 branch, claim_fencing, retries_json, dispatched_at, ended_at, \
+                 session_token_hash, session_role, session_review_round \
              ) VALUES ( \
                  $1, $2, $3, $4, 'active', $5, $6, $7, \
                  $8, $9, $10, $11, $12, $13, \
-                 $14, $15, $16::text::jsonb, $17, NULL \
+                 $14, $15, $16::text::jsonb, $17, NULL, \
+                 $18, $19, $20 \
              )",
             &[
                 &p.event_id,
@@ -126,6 +135,9 @@ pub(crate) async fn upsert_active_dispatch_tx(
                 &p.claim_fencing,
                 &retries_text,
                 &p.dispatched_at,
+                &token_hash,
+                &session_role_str,
+                &p.session_review_round,
             ],
         )
         .await;
@@ -1411,6 +1423,81 @@ async fn verify_projections_on_client(
             ok: diff_count == 0,
             expected_rows: expected_from_meta.len().max(expected_event_pairs),
             actual_rows: actual_set.len(),
+            mismatch_count: diff_count,
+        });
+    }
+
+    // 6. Verify qm.task_submissions parity against task.submitted events.
+    {
+        let ev_rows = tx
+            .query(
+                "SELECT e.event_id, e.seq, e.entity_id, e.actor, e.payload::text \
+                 FROM qm.events e \
+                 JOIN qm.tasks t ON t.id = e.entity_id \
+                 WHERE e.entity_type = 'task' AND e.kind = $1 \
+                 ORDER BY e.seq ASC",
+                &[&EVENT_TASK_SUBMITTED],
+            )
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "read task.submitted events for projection verification",
+                source,
+            })?;
+        let mut expected_subs: BTreeMap<String, (String, String, String, i64)> = BTreeMap::new();
+        for r in ev_rows {
+            let event_id: String = r.get(0);
+            let event_seq: i64 = r.get(1);
+            let task_id: String = r.get(2);
+            let actor: String = r.get(3);
+            let payload_raw: String = r.get(4);
+            if let Ok(payload) = serde_json::from_str::<Value>(&payload_raw) {
+                if let Some(sub_id) = payload.get("submission_id").and_then(Value::as_str) {
+                    let head_sha = payload
+                        .get("head_sha")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    expected_subs.insert(
+                        sub_id.to_string(),
+                        (task_id, actor, format!("{head_sha}:{event_id}"), event_seq),
+                    );
+                }
+            }
+        }
+
+        let actual_rows = tx
+            .query(
+                "SELECT submission_id, task_id, submitted_by, head_sha, event_id, event_seq \
+                 FROM qm.task_submissions",
+                &[],
+            )
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "read qm.task_submissions for projection verification",
+                source,
+            })?;
+        let mut actual_subs: BTreeMap<String, (String, String, String, i64)> = BTreeMap::new();
+        for r in actual_rows {
+            let sub_id: String = r.get(0);
+            let task_id: String = r.get(1);
+            let submitted_by: String = r.get(2);
+            let head_sha: String = r.get(3);
+            let event_id: String = r.get(4);
+            let event_seq: i64 = r.get(5);
+            actual_subs.insert(
+                sub_id,
+                (task_id, submitted_by, format!("{head_sha}:{event_id}"), event_seq),
+            );
+        }
+
+        let before = mismatches.len();
+        diff_maps("qm.task_submissions", &expected_subs, &actual_subs, &mut mismatches);
+        let diff_count = mismatches.len() - before;
+        tables.push(ProjectionTableCheck {
+            table: "qm.task_submissions".to_string(),
+            ok: diff_count == 0,
+            expected_rows: expected_subs.len(),
+            actual_rows: actual_subs.len(),
             mismatch_count: diff_count,
         });
     }

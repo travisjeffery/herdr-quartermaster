@@ -1,14 +1,14 @@
 use std::time::SystemTime;
 
 use qm_core::{
-    advisory_lock_id, criteria_digest, enumerate_criteria, evaluate_criteria,
-    evaluation_context_digest, extract_evidence_pointers, format_attested_note, format_failed_note,
-    format_system_time_rfc3339, format_unverifiable_note, format_verified_note, format_weak_note,
+    advisory_lock_id, authorize_attest_with_session, authorize_operator_close_with_session,
+    authorize_review_action_with_session, criteria_digest, enumerate_criteria, evaluate_criteria,
+    evaluation_context_digest, extract_evidence_pointers, format_system_time_rfc3339,
     is_valid_verdict_id, mint_protocol_id, require_task_id, transition_task, truncate_to_micros,
-    validate_attest_caller_context, validate_attestation, validate_weak_criteria, AttestCloseInput,
-    CloseOutcome, CloseResult, CloseVerdict, DomainError, EvaluateCloseInput, EvaluationOutcome,
-    EvaluationRecord, OperatorCloseInput, PendingAttestation, StoreSideEffect, TaskAggregate,
-    TaskCommand, TaskEvaluationEntry, TaskNote, TaskStatus, TaskVerificationState, VerdictKind,
+    validate_attestation, validate_weak_criteria, AttestCloseInput, CloseOutcome, CloseResult,
+    CloseVerdict, DomainError, EvaluateCloseInput, EvaluationOutcome, EvaluationRecord,
+    OperatorCloseInput, PendingAttestation, StoreSideEffect, TaskAggregate, TaskCommand,
+    TaskEvaluationEntry, TaskNote, TaskStatus, TaskVerificationState, VerdictKind,
     WeakCriteriaCloseInput, EVENT_TASK_CLOSED, EVENT_VERIFY_FAILED, EVENT_VERIFY_UNVERIFIABLE,
     EVENT_VERIFY_WEAK, VERDICT_KIND_ATTESTED, VERDICT_KIND_OPERATOR, VERDICT_KIND_VERIFIED,
 };
@@ -21,13 +21,14 @@ use crate::projections::{
     mark_task_dispatches_closed_tx, upsert_verification_state_tx, UpsertVerificationProjection,
 };
 use crate::review::{
-    check_self_review_tx, mark_review_loop_attested_closed_tx, sync_pending_review_round_tx,
-    sync_review_loop_on_operator_close_tx,
+    check_self_review_tx, load_latest_work_dispatch_actor_tx, mark_review_loop_attested_closed_tx,
+    sync_pending_review_round_tx, sync_review_loop_on_operator_close_tx,
 };
 use crate::store::Store;
+use crate::submit::resolve_required_session_tx;
 use crate::write::{
-    append_event_tx, append_event_with_seq_tx, load_task_aggregate_for_update_tx,
-    persist_task_aggregate_tx, release_task_leases_on_close_tx, WriteStore,
+    append_event_with_seq_tx, load_task_aggregate_for_update_tx, persist_task_aggregate_tx,
+    release_task_leases_on_close_tx, WriteStore,
 };
 
 const VERIFICATION_EVENT_KINDS: &[&str] = &[
@@ -102,7 +103,7 @@ impl WriteStore {
     ) -> Result<CloseResult, StoreError> {
         let task_id = require_task_id(&input.task_id, "task id")?;
         let actor = input.actor.trim().to_string();
-        let now = truncate_to_micros(input.now.unwrap_or_else(SystemTime::now));
+        let now = truncate_to_micros(input.now.unwrap_or_else(|| self.now()));
 
         let mut client = self.get_conn().await?;
         let tx = client
@@ -115,7 +116,9 @@ impl WriteStore {
 
         // Lock ordering matches add_note: task_notes advisory lock before qm.tasks row lock.
         lock_task_notes_tx(&tx, &task_id).await?;
-        let result = evaluate_close_in_tx(&tx, input).await?;
+        let mut effective_input = input.clone();
+        effective_input.now = Some(now);
+        let result = evaluate_close_in_tx(&tx, &effective_input).await?;
         let _ = sync_pending_review_round_tx(&tx, &task_id, &actor, "", &[], &result, now).await?;
 
         tx.commit().await.map_err(|source| StoreError::Query {
@@ -135,7 +138,7 @@ impl WriteStore {
         let task_id = require_task_id(&input.task_id, "task id")?;
         let actor = input.actor.trim().to_string();
         let reason = input.reason.trim().to_string();
-        let now = truncate_to_micros(input.now.unwrap_or_else(SystemTime::now));
+        let now = truncate_to_micros(input.now.unwrap_or_else(|| self.now()));
 
         let mut client = self.get_conn().await?;
         let tx = client
@@ -146,8 +149,23 @@ impl WriteStore {
                 source,
             })?;
 
+        let session = resolve_required_session_tx(&tx, input.session_token.as_deref()).await?;
+
         lock_task_notes_tx(&tx, &task_id).await?;
         let task = lock_task_for_close_tx(&tx, &task_id).await?;
+
+        if let Some(ref sess) = session {
+            let work_actor = load_latest_work_dispatch_actor_tx(&tx, &task_id).await?;
+            let _ = authorize_review_action_with_session(
+                &task_id,
+                None,
+                &actor,
+                task.agg.claim.holder(),
+                work_actor.as_deref(),
+                Some(sess),
+            )
+            .map_err(|e| StoreError::NotAuthorized(e.to_string()))?;
+        }
 
         if task.agg.status == TaskStatus::Closed {
             tx.rollback().await.ok();
@@ -204,8 +222,6 @@ impl WriteStore {
             },
         )
         .await?;
-        let note_body = format_weak_note(&actor, &weak, &reason);
-        let note = append_note_tx(&tx, &task_id, &actor, &note_body, now).await?;
         touch_task_updated_tx(&tx, &task_id, now).await?;
 
         tx.commit().await.map_err(|source| StoreError::Query {
@@ -222,7 +238,7 @@ impl WriteStore {
             evaluation: Some(record),
             pending_attestation: None,
             event_id: Some(event_id),
-            note_seq: Some(note.seq),
+            note_seq: None,
         })
     }
 
@@ -235,8 +251,8 @@ impl WriteStore {
     /// exactly 1:1 with non-empty evidence and source.
     pub async fn attest_close(&self, input: &AttestCloseInput) -> Result<CloseResult, StoreError> {
         let task_id = require_task_id(&input.task_id, "task id")?;
-        validate_attest_caller_context(&task_id, input.caller_worker_task.as_deref())
-            .map_err(StoreError::NotAuthorized)?;
+        authorize_attest_with_session(&task_id, input.caller_worker_task.as_deref(), None)
+            .map_err(|e| StoreError::NotAuthorized(e.to_string()))?;
         let actor = input.actor.trim().to_string();
         if actor.is_empty() {
             return Err(DomainError::InvalidInput(
@@ -245,7 +261,7 @@ impl WriteStore {
             .into());
         }
         let reason = input.reason.trim().to_string();
-        let now = truncate_to_micros(input.now.unwrap_or_else(SystemTime::now));
+        let now = truncate_to_micros(input.now.unwrap_or_else(|| self.now()));
 
         let mut client = self.get_conn().await?;
         let tx = client
@@ -255,6 +271,14 @@ impl WriteStore {
                 context: "begin attest_close transaction",
                 source,
             })?;
+
+        let session = resolve_required_session_tx(&tx, input.session_token.as_deref()).await?;
+        authorize_attest_with_session(
+            &task_id,
+            input.caller_worker_task.as_deref(),
+            session.as_ref(),
+        )
+        .map_err(|e| StoreError::NotAuthorized(e.to_string()))?;
 
         lock_task_notes_tx(&tx, &task_id).await?;
         let task = lock_task_for_close_tx(&tx, &task_id).await?;
@@ -403,14 +427,6 @@ impl WriteStore {
         )?;
         persist_task_aggregate_tx(&tx, &close_tr.next, now, true).await?;
 
-        let note_body = format_attested_note(
-            &actor,
-            &attested,
-            &record.passed_criteria,
-            &record.blocked_criteria,
-            &reason,
-        );
-        let note = append_note_tx(&tx, &task_id, &actor, &note_body, now).await?;
         let (event_id, event_seq) = append_event_with_seq_tx(
             &tx,
             EVENT_TASK_CLOSED,
@@ -461,7 +477,7 @@ impl WriteStore {
             evaluation: None,
             pending_attestation: None,
             event_id: Some(event_id),
-            note_seq: Some(note.seq),
+            note_seq: None,
         })
     }
 
@@ -489,7 +505,7 @@ impl WriteStore {
             )
             .into());
         }
-        let now = truncate_to_micros(input.now.unwrap_or_else(SystemTime::now));
+        let now = truncate_to_micros(input.now.unwrap_or_else(|| self.now()));
 
         let mut client = self.get_conn().await?;
         let tx = client
@@ -499,6 +515,10 @@ impl WriteStore {
                 context: "begin close_by_operator transaction",
                 source,
             })?;
+
+        let session = resolve_required_session_tx(&tx, input.session_token.as_deref()).await?;
+        authorize_operator_close_with_session(&task_id, session.as_ref())
+            .map_err(|e| StoreError::NotAuthorized(e.to_string()))?;
 
         // Match add_note / evaluate_close / attest_close lock ordering.
         lock_task_notes_tx(&tx, &task_id).await?;
@@ -940,8 +960,23 @@ pub(crate) async fn evaluate_close_in_tx(
         )));
     }
 
-    // Refuse self-review: reviewer/evaluator actor must not match worker claim or work dispatch actor.
-    check_self_review_tx(tx, &task_id, &actor, task.agg.claim.holder()).await?;
+    // Refuse self-review: enforce both session token binding (if present) and
+    // distinct reviewer actor against worker claim / work dispatch actor.
+    let session = resolve_required_session_tx(tx, input.session_token.as_deref()).await?;
+    if let Some(ref sess) = session {
+        let work_actor = load_latest_work_dispatch_actor_tx(tx, &task_id).await?;
+        let _ = authorize_review_action_with_session(
+            &task_id,
+            None,
+            &actor,
+            task.agg.claim.holder(),
+            work_actor.as_deref(),
+            Some(sess),
+        )
+        .map_err(|e| StoreError::NotAuthorized(e.to_string()))?;
+    } else {
+        check_self_review_tx(tx, &task_id, &actor, task.agg.claim.holder()).await?;
+    }
 
     let criteria_set = enumerate_criteria(&task.acceptance_criteria);
     let validated = evaluate_criteria(&criteria_set, &input.evaluation)?;
@@ -983,8 +1018,6 @@ pub(crate) async fn evaluate_close_in_tx(
             )?;
             persist_task_aggregate_tx(tx, &close_tr.next, now, true).await?;
 
-            let note_body = format_verified_note(&actor, &validated.passed, &reason);
-            let note = append_note_tx(tx, &task_id, &actor, &note_body, now).await?;
             let (event_id, event_seq) = append_event_with_seq_tx(
                 tx,
                 EVENT_TASK_CLOSED,
@@ -1037,7 +1070,7 @@ pub(crate) async fn evaluate_close_in_tx(
                 evaluation: None,
                 pending_attestation: None,
                 event_id: Some(event_id),
-                note_seq: Some(note.seq),
+                note_seq: None,
             }
         }
         EvaluationOutcome::Failed => {
@@ -1081,8 +1114,6 @@ pub(crate) async fn evaluate_close_in_tx(
                 },
             )
             .await?;
-            let note_body = format_failed_note(&actor, &validated, &reason);
-            let note = append_note_tx(tx, &task_id, &actor, &note_body, now).await?;
             touch_task_updated_tx(tx, &task_id, now).await?;
 
             CloseResult {
@@ -1094,7 +1125,7 @@ pub(crate) async fn evaluate_close_in_tx(
                 evaluation: Some(record),
                 pending_attestation: None,
                 event_id: Some(event_id),
-                note_seq: Some(note.seq),
+                note_seq: None,
             }
         }
         EvaluationOutcome::Weak => {
@@ -1142,8 +1173,6 @@ pub(crate) async fn evaluate_close_in_tx(
                 },
             )
             .await?;
-            let note_body = format_weak_note(&actor, &weak, &reason);
-            let note = append_note_tx(tx, &task_id, &actor, &note_body, now).await?;
             touch_task_updated_tx(tx, &task_id, now).await?;
 
             CloseResult {
@@ -1155,7 +1184,7 @@ pub(crate) async fn evaluate_close_in_tx(
                 evaluation: Some(record),
                 pending_attestation: None,
                 event_id: Some(event_id),
-                note_seq: Some(note.seq),
+                note_seq: None,
             }
         }
         EvaluationOutcome::Unverifiable => {
@@ -1205,15 +1234,6 @@ pub(crate) async fn evaluate_close_in_tx(
                 },
             )
             .await?;
-            let note_body = format_unverifiable_note(
-                &actor,
-                &validated.passed,
-                &validated.blocked,
-                awaiting_attestation,
-                standing_failure.as_deref(),
-                &reason,
-            );
-            let note = append_note_tx(tx, &task_id, &actor, &note_body, now).await?;
             touch_task_updated_tx(tx, &task_id, now).await?;
 
             let pending = if awaiting_attestation {
@@ -1237,7 +1257,7 @@ pub(crate) async fn evaluate_close_in_tx(
                 evaluation: Some(record),
                 pending_attestation: pending,
                 event_id: Some(event_id),
-                note_seq: Some(note.seq),
+                note_seq: None,
             }
         }
     };
@@ -1525,65 +1545,6 @@ async fn touch_task_updated_tx(
         source,
     })?;
     Ok(())
-}
-
-async fn append_note_tx(
-    tx: &Transaction<'_>,
-    task_id: &str,
-    actor: &str,
-    body: &str,
-    now: SystemTime,
-) -> Result<TaskNote, StoreError> {
-    let next_seq: i32 = tx
-        .query_one(
-            "SELECT COALESCE(MAX(seq), 0) + 1 FROM qm.task_notes WHERE task_id = $1",
-            &[&task_id],
-        )
-        .await
-        .map_err(|source| StoreError::Query {
-            context: "compute next note seq",
-            source,
-        })?
-        .get(0);
-
-    let row = tx
-        .query_one(
-            "INSERT INTO qm.task_notes (task_id, seq, actor, body, created_at) \
-             VALUES ($1, $2, $3, $4, $5) \
-             RETURNING id, seq, actor, body, created_at",
-            &[&task_id, &next_seq, &actor, &body, &now],
-        )
-        .await
-        .map_err(|source| StoreError::Query {
-            context: "insert verification task note",
-            source,
-        })?;
-
-    let note_id: i64 = row.get(0);
-    let note_seq: i32 = row.get(1);
-    let created_at: SystemTime = row.get(4);
-
-    append_event_tx(
-        tx,
-        "task.note_added",
-        "task",
-        task_id,
-        actor,
-        &json!({
-            "note_id": note_id,
-            "seq": note_seq,
-        }),
-        now,
-    )
-    .await?;
-
-    Ok(TaskNote {
-        id: note_id,
-        seq: note_seq,
-        actor: row.get(2),
-        body: row.get(3),
-        created_at: format_system_time_rfc3339(created_at),
-    })
 }
 
 fn serialize_eval_record(record: &EvaluationRecord) -> Result<Value, StoreError> {

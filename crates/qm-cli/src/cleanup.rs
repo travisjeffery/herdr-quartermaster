@@ -325,6 +325,28 @@ pub async fn execute_cleanup_task(
     )
     .await;
 
+    // 2b. Clean up any ephemeral detached read-only `.review-<task>-r*` worktrees (T2.4).
+    if !dry_run && !herdr_eval.any_live_worker && !herdr_eval.any_liveness_check_failed {
+        if let Some(ref repo_root) = repo_path_hint {
+            if repo_root.is_dir() {
+                let rr = repo_root.clone();
+                let tid = resolved_id.clone();
+                if let Ok(Ok(rev_wts)) =
+                    tokio::task::spawn_blocking(move || qm_herdr::list_task_review_worktrees(&rr, &tid))
+                        .await
+                {
+                    for rev_wt in rev_wts {
+                        let _ = qm_herdr::remove_readonly_review_worktree_async(
+                            repo_root.clone(),
+                            rev_wt,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+    }
+
     let mut report = TaskCleanupReport {
         task_id: resolved_id.clone(),
         task_title,
@@ -416,7 +438,7 @@ pub async fn execute_cleanup_task(
         {
             Ok(Some(rec)) => {
                 report.event_id = Some(rec.event_id);
-                report.note_seq = Some(rec.note_seq);
+                report.note_seq = rec.note_seq;
             }
             Ok(None) => {
                 report.record_suppressed = true;

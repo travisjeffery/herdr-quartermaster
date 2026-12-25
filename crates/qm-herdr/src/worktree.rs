@@ -12,8 +12,8 @@ extern "C" {
 }
 
 use qm_core::{
-    branch_for_task, clean_posix_path, is_branch_for_task, sanitize_worktree_branch,
-    WorktreePreserveReason,
+    branch_for_task, clean_posix_path, is_branch_for_task, require_head_sha, sanitize_slug,
+    sanitize_worktree_branch, GitWorktreeState, WorktreePreserveReason,
 };
 
 use crate::error::HerdrError;
@@ -21,6 +21,10 @@ use crate::error::HerdrError;
 /// Default per-subprocess timeout applied to every `git` command invoked by
 /// worktree/branch inspection, preparation, and cleanup.
 pub const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Directory-name prefix used for ephemeral detached read-only reviewer
+/// worktrees created at an exact `head_sha` (T2.4).
+pub const REVIEW_WORKTREE_DIR_PREFIX: &str = ".review-";
 
 /// One entry parsed from `git worktree list --porcelain`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -253,6 +257,387 @@ pub fn prepare_task_worktree(
         branch,
         reused: false,
     })
+}
+
+/// Computes `<worktree_root>/<repo_dir_name>/.review-<sanitized_task_id>-r<round>`
+/// for an ephemeral detached read-only reviewer worktree pinned to `head_sha`.
+pub fn review_worktree_target_path(
+    worktree_root: &Path,
+    repo_path: &Path,
+    task_id: &str,
+    round: i32,
+) -> Result<PathBuf, HerdrError> {
+    let clean_repo = clean_posix_path(&repo_path.to_string_lossy());
+    let repo_name = Path::new(&clean_repo)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .ok_or_else(|| {
+            HerdrError::InvalidInput(format!(
+                "cannot derive repository directory name from {}",
+                repo_path.display()
+            ))
+        })?;
+    let slug = sanitize_slug(task_id);
+    let safe_task = if slug.is_empty() { "task" } else { &slug };
+    Ok(worktree_root
+        .join(repo_name)
+        .join(format!("{REVIEW_WORKTREE_DIR_PREFIX}{safe_task}-r{round}")))
+}
+
+/// Returns true if `path` matches the `.review-*` ephemeral detached reviewer
+/// worktree naming convention.
+pub fn is_review_worktree_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| name.starts_with(REVIEW_WORKTREE_DIR_PREFIX))
+}
+
+/// Creates a fresh ephemeral **detached, read-only** git worktree pinned to
+/// exact `head_sha` under `<worktree_root>/<repo>/.review-<task>-r<round>`.
+///
+/// Guarantees review reproducibility against `head_sha` and prevents a
+/// reviewer pane from seeing dirty worker files or mutating the checkout.
+pub fn prepare_readonly_review_worktree(
+    repo_path: &Path,
+    worktree_root: &Path,
+    task_id: &str,
+    round: i32,
+    head_sha: &str,
+) -> Result<PathBuf, HerdrError> {
+    if !repo_path.is_dir() {
+        return Err(HerdrError::InvalidInput(format!(
+            "repository path does not exist or is not a directory: {}",
+            repo_path.display()
+        )));
+    }
+    let sha = require_head_sha(head_sha)
+        .map_err(|e| HerdrError::InvalidInput(e.to_string()))?;
+
+    // Verify `head_sha` exists as a commit object in `repo_path`.
+    let spec = format!("{sha}^{{commit}}");
+    let _ = run_git(repo_path, &["rev-parse", "--verify", "--quiet", &spec])?;
+
+    let target = review_worktree_target_path(worktree_root, repo_path, task_id, round)?;
+    if target.exists() {
+        let _ = remove_readonly_review_worktree(repo_path, &target)?;
+    }
+
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|source| HerdrError::Io {
+            context: format!("create review worktree parent {}", parent.display()),
+            source,
+        })?;
+    }
+
+    let target_str = target.to_string_lossy().to_string();
+    run_git(repo_path, &["worktree", "add", "--detach", &target_str, &sha])?;
+
+    // Recursively strip write bits so the reviewer cannot mutate the checkout.
+    make_tree_readonly(&target)?;
+
+    Ok(target)
+}
+
+/// Safely removes an ephemeral `.review-*` detached read-only worktree by
+/// restoring owner-write permissions before `git worktree remove`.
+///
+/// Hard rail: REFUSES any path whose directory name does not start with
+/// `.review-` so worker worktrees can NEVER be removed through this path.
+pub fn remove_readonly_review_worktree(
+    repo_root: &Path,
+    worktree_path: &Path,
+) -> Result<bool, HerdrError> {
+    if !is_review_worktree_path(worktree_path) {
+        return Err(HerdrError::InvalidInput(format!(
+            "refusing to remove non-review worktree via review cleanup: {}",
+            worktree_path.display()
+        )));
+    }
+    if !worktree_path.exists() {
+        let _ = prune_worktrees(repo_root);
+        return Ok(false);
+    }
+
+    make_tree_owner_writable(worktree_path)?;
+    let path_str = worktree_path.to_string_lossy().to_string();
+    if run_git(repo_root, &["worktree", "remove", "--force", &path_str]).is_err() {
+        // If directory was orphaned outside git worktree metadata, remove it
+        // cleanly and prune metadata.
+        if worktree_path.exists() {
+            fs::remove_dir_all(worktree_path).map_err(|source| HerdrError::Io {
+                context: format!("remove orphaned review worktree {}", worktree_path.display()),
+                source,
+            })?;
+        }
+        let _ = prune_worktrees(repo_root);
+    }
+    Ok(true)
+}
+
+/// Lists ephemeral `.review-<task>-r*` worktrees registered in `repo_root` for `task_id`.
+pub fn list_task_review_worktrees(
+    repo_root: &Path,
+    task_id: &str,
+) -> Result<Vec<PathBuf>, HerdrError> {
+    let slug = sanitize_slug(task_id);
+    let safe_task = if slug.is_empty() { "task" } else { &slug };
+    let prefix = format!("{REVIEW_WORKTREE_DIR_PREFIX}{safe_task}-r");
+    let wts = list_git_worktrees(repo_root)?;
+    Ok(wts
+        .into_iter()
+        .filter(|w| {
+            w.is_detached
+                && w.path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|name| name.starts_with(&prefix))
+        })
+        .map(|w| w.path)
+        .collect())
+}
+
+/// Async wrapper around [`prepare_readonly_review_worktree`].
+pub async fn prepare_readonly_review_worktree_async(
+    repo_path: PathBuf,
+    worktree_root: PathBuf,
+    task_id: String,
+    round: i32,
+    head_sha: String,
+) -> Result<PathBuf, HerdrError> {
+    tokio::task::spawn_blocking(move || {
+        prepare_readonly_review_worktree(&repo_path, &worktree_root, &task_id, round, &head_sha)
+    })
+    .await
+    .map_err(|err| HerdrError::Io {
+        context: "join prepare_readonly_review_worktree task".to_string(),
+        source: std::io::Error::other(err.to_string()),
+    })?
+}
+
+/// Async wrapper around [`remove_readonly_review_worktree`].
+pub async fn remove_readonly_review_worktree_async(
+    repo_root: PathBuf,
+    worktree_path: PathBuf,
+) -> Result<bool, HerdrError> {
+    tokio::task::spawn_blocking(move || remove_readonly_review_worktree(&repo_root, &worktree_path))
+        .await
+        .map_err(|err| HerdrError::Io {
+            context: "join remove_readonly_review_worktree task".to_string(),
+            source: std::io::Error::other(err.to_string()),
+        })?
+}
+
+/// Collects a compact, bounded [`GitWorktreeState`] snapshot (branch, HEAD SHA,
+/// ahead/behind vs `base_branch`, dirty file counts + up to 10 dirty paths, and
+/// last 3 commit subjects) for embedding in `prime` and dispatch briefs (T2.3).
+/// Returns `None` cleanly if `path` is not a git repository or has no commits.
+pub fn inspect_git_worktree_state(path: &Path, base_branch: &str) -> Option<GitWorktreeState> {
+    let info = inspect_git_checkout(path)?;
+    let head_sha = run_git(&info.toplevel, &["rev-parse", "--verify", "HEAD^{commit}"])
+        .ok()?
+        .trim()
+        .to_ascii_lowercase();
+    if head_sha.is_empty() {
+        return None;
+    }
+    let head_short: String = head_sha.chars().take(10).collect();
+
+    let main_refs = resolve_main_candidate_refs(&info.toplevel, base_branch).unwrap_or_default();
+    let base_ref = main_refs.into_iter().next();
+    let (ahead, behind) = if let Some(ref base) = base_ref {
+        let range = format!("{base}...HEAD");
+        run_git(&info.toplevel, &["rev-list", "--left-right", "--count", &range])
+            .ok()
+            .and_then(|raw| {
+                let mut parts = raw.split_whitespace();
+                let left = parts.next()?.parse::<usize>().ok()?;
+                let right = parts.next()?.parse::<usize>().ok()?;
+                Some((right, left))
+            })
+            .unwrap_or((0, 0))
+    } else {
+        (0, 0)
+    };
+
+    let mut staged = 0usize;
+    let mut unstaged = 0usize;
+    let mut untracked = 0usize;
+    let mut dirty_files = Vec::new();
+    if let Ok(porcelain) = run_git(
+        &info.toplevel,
+        &[
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--ignored=no",
+        ],
+    ) {
+        for line in porcelain.lines() {
+            if line.len() < 3 {
+                continue;
+            }
+            let bytes = line.as_bytes();
+            let x = bytes[0];
+            let y = bytes[1];
+            if x == b'?' && y == b'?' {
+                untracked += 1;
+            } else {
+                if x != b' ' {
+                    staged += 1;
+                }
+                if y != b' ' {
+                    unstaged += 1;
+                }
+            }
+            if dirty_files.len() < 10 {
+                dirty_files.push(line.trim_end().to_string());
+            }
+        }
+    }
+
+    let recent_commits = run_git(
+        &info.toplevel,
+        &["log", "-n", "3", "--pretty=format:%h %s"],
+    )
+    .ok()
+    .map(|raw| {
+        raw.lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect()
+    })
+    .unwrap_or_default();
+
+    Some(GitWorktreeState {
+        worktree_path: info.toplevel.to_string_lossy().to_string(),
+        branch: info.branch,
+        head_sha,
+        head_short,
+        base_ref,
+        ahead,
+        behind,
+        staged,
+        unstaged,
+        untracked,
+        dirty_files,
+        recent_commits,
+    })
+}
+
+/// Async wrapper around [`inspect_git_worktree_state`].
+pub async fn inspect_git_worktree_state_async(
+    path: PathBuf,
+    base_branch: String,
+) -> Option<GitWorktreeState> {
+    tokio::task::spawn_blocking(move || inspect_git_worktree_state(&path, &base_branch))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Recursively strips write permission bits (`0o222`) from `root` (directories
+/// last so children can be traversed and chmodded first).
+fn make_tree_readonly(root: &Path) -> Result<(), HerdrError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut dirs = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            dirs.push(dir.clone());
+            let entries = fs::read_dir(&dir).map_err(|source| HerdrError::Io {
+                context: format!("read_dir for readonly chmod {}", dir.display()),
+                source,
+            })?;
+            for entry in entries {
+                let entry = entry.map_err(|source| HerdrError::Io {
+                    context: format!("read dir entry in {}", dir.display()),
+                    source,
+                })?;
+                let p = entry.path();
+                let meta = fs::symlink_metadata(&p).map_err(|source| HerdrError::Io {
+                    context: format!("stat {}", p.display()),
+                    source,
+                })?;
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    stack.push(p);
+                } else {
+                    let mode = meta.permissions().mode() & !0o222;
+                    fs::set_permissions(&p, fs::Permissions::from_mode(mode)).map_err(|source| {
+                        HerdrError::Io {
+                            context: format!("chmod readonly {}", p.display()),
+                            source,
+                        }
+                    })?;
+                }
+            }
+        }
+        // Chmod directories deepest-first so parent stays traversable/writable until last.
+        for dir in dirs.into_iter().rev() {
+            let meta = fs::symlink_metadata(&dir).map_err(|source| HerdrError::Io {
+                context: format!("stat dir {}", dir.display()),
+                source,
+            })?;
+            let mode = meta.permissions().mode() & !0o222;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).map_err(|source| {
+                HerdrError::Io {
+                    context: format!("chmod readonly dir {}", dir.display()),
+                    source,
+                }
+            })?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+    }
+    Ok(())
+}
+
+/// Recursively restores owner-write bits (`0o200` on files, `0o700` on dirs)
+/// so an ephemeral read-only review worktree can be cleanly removed.
+fn make_tree_owner_writable(root: &Path) -> Result<(), HerdrError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            if let Ok(meta) = fs::symlink_metadata(&dir) {
+                let mode = meta.permissions().mode() | 0o700;
+                let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(mode));
+            }
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    stack.push(p);
+                } else {
+                    let mode = meta.permissions().mode() | 0o200;
+                    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(mode));
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+    }
+    Ok(())
 }
 
 /// Summary of uncommitted changes, untracked files, or in-progress git
@@ -1362,5 +1747,112 @@ prunable gitdir file points to non-existent location
             "git timeout should fire promptly, took {elapsed:?}"
         );
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn readonly_review_worktree_pins_head_sha_blocks_writes_and_cleans_up_safely() {
+        let base = std::env::temp_dir().join(format!(
+            "qm-herdr-ro-review-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let repo = base.join("demo-repo");
+        let wt_root = base.join("worktrees");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&wt_root).unwrap();
+
+        let git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["config", "user.email", "test@example.com"]);
+        git(&repo, &["config", "user.name", "Test"]);
+        fs::write(repo.join("README.md"), "v1\n").unwrap();
+        git(&repo, &["add", "README.md"]);
+        git(&repo, &["commit", "-m", "initial"]);
+
+        let worker_prep =
+            prepare_task_worktree(&repo, &wt_root, "tj/", "main", "t-ro1234", "ro test").unwrap();
+        fs::write(worker_prep.path.join("README.md"), "v2 committed\n").unwrap();
+        git(&worker_prep.path, &["add", "README.md"]);
+        git(&worker_prep.path, &["commit", "-m", "worker commit"]);
+        let head_sha = git(&worker_prep.path, &["rev-parse", "HEAD"]);
+
+        // Leave dirty untracked + modified files in the worker's worktree.
+        fs::write(worker_prep.path.join("README.md"), "v3 uncommitted dirty\n").unwrap();
+        fs::write(worker_prep.path.join("scratch.txt"), "untracked\n").unwrap();
+
+        // Create detached read-only review worktree pinned to exact `head_sha`.
+        let rev_path =
+            prepare_readonly_review_worktree(&repo, &wt_root, "t-ro1234", 1, &head_sha).unwrap();
+        assert!(is_review_worktree_path(&rev_path));
+        assert_eq!(git(&rev_path, &["rev-parse", "HEAD"]), head_sha);
+        assert_eq!(
+            fs::read_to_string(rev_path.join("README.md")).unwrap(),
+            "v2 committed\n",
+            "reviewer must see exact committed head_sha without worker's dirty edits"
+        );
+        assert!(
+            !rev_path.join("scratch.txt").exists(),
+            "reviewer must not see worker's untracked scratch files"
+        );
+
+        // On Unix, verify write permission bits are stripped (and writing fails when non-root).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = fs::metadata(rev_path.join("README.md"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(file_mode & 0o222, 0, "reviewer files must have no write bits");
+            let dir_mode = fs::metadata(&rev_path).unwrap().permissions().mode();
+            assert_eq!(dir_mode & 0o222, 0, "reviewer dir must have no write bits");
+            if std::env::var("USER").as_deref() != Ok("root") {
+                assert!(
+                    fs::write(rev_path.join("README.md"), "mutated").is_err(),
+                    "reviewer worktree files must be read-only"
+                );
+                assert!(
+                    fs::write(rev_path.join("new-file.txt"), "mutated").is_err(),
+                    "reviewer worktree directory must be read-only"
+                );
+            }
+        }
+
+        // list_task_review_worktrees finds it, and remove_readonly_review_worktree refuses worker worktrees.
+        let listed = list_task_review_worktrees(&repo, "t-ro1234").unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(remove_readonly_review_worktree(&repo, &worker_prep.path).is_err());
+
+        // Safe cleanup removes the read-only review worktree cleanly.
+        assert!(remove_readonly_review_worktree(&repo, &rev_path).unwrap());
+        assert!(!rev_path.exists());
+
+        // Also test `inspect_git_worktree_state` on the worker worktree.
+        let gs = inspect_git_worktree_state(&worker_prep.path, "main").expect("git state");
+        assert_eq!(gs.head_sha, head_sha);
+        assert_eq!(gs.ahead, 1);
+        assert_eq!(gs.behind, 0);
+        assert!(gs.is_dirty());
+        assert_eq!(gs.unstaged, 1);
+        assert_eq!(gs.untracked, 1);
+        assert!(!gs.recent_commits.is_empty());
+        assert!(gs.recent_commits[0].contains("worker commit"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

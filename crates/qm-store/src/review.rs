@@ -2,25 +2,25 @@ use std::collections::HashMap;
 use std::time::{Duration, SystemTime};
 
 use qm_core::{
-    advisory_lock_id, enumerate_criteria, evaluation_context_digest, extract_evidence_pointers,
-    format_review_question_note, format_review_request_note, format_review_verdict_note,
-    format_system_time_rfc3339, mint_protocol_id, require_head_sha, require_task_id,
-    review_round_key, truncate_to_micros, validate_distinct_reviewer_actor, validate_message_text,
-    validate_within_bounds, AwaitingAttestationTask, CloseOutcome, CloseResult, DomainError,
-    EscalationReason, EvaluateCloseInput, EvaluationRecord, PendingAttestation, RequestReviewInput,
+    advisory_lock_id, authorize_review_action_with_session, enumerate_criteria,
+    evaluation_context_digest, extract_evidence_pointers, format_system_time_rfc3339,
+    mint_protocol_id, require_head_sha, require_task_id, review_round_key, truncate_to_micros,
+    validate_distinct_reviewer_actor, validate_message_text, validate_within_bounds,
+    AwaitingAttestationTask, CloseOutcome, CloseResult, DomainError, EscalationReason,
+    EvaluateCloseInput, EvaluationRecord, Message, PendingAttestation, RequestReviewInput,
     RequestReviewOutcome, RequestReviewResult, ReviewAskInput, ReviewAskResult, ReviewFinding,
     ReviewLoop, ReviewLoopStatus, ReviewLoopSummary, ReviewRound, ReviewVerdict,
     ReviewVerdictInput, ReviewVerdictResult, TaskNote, TaskStatus, DEFAULT_REVIEWER_ROLE,
     ESCALATION_AWAITING_ATTESTATION, EVENT_MESSAGE_SENT, EVENT_REVIEW_ESCALATED,
     EVENT_REVIEW_REQUESTED, EVENT_REVIEW_VERDICT, MESSAGE_MAX_BODY_CHARS,
     MESSAGE_MAX_DEFAULT_CHARS, MSG_KIND_REVIEW_QUESTION, MSG_KIND_TELL, MSG_STATE_OPEN,
-    QUESTION_MIN_WITHIN_SECS, REVIEW_ESCALATED_NOTE_PREFIX, REVIEW_QUESTION_DEFAULT_ACTION,
-    REVIEW_QUESTION_DEFAULT_WITHIN_SECS, REVIEW_QUESTION_MAX_WITHIN_SECS, REVIEW_STATE_CAN_MERGE,
-    REVIEW_STATE_CHANGES_REQUESTED, REVIEW_STATE_ESCALATED, REVIEW_STATE_PENDING,
-    REVIEW_VERDICT_CANNOT_MERGE, REVIEW_VERDICT_CAN_MERGE, ROUTE_RESULT_ATTESTED_CLOSED,
-    ROUTE_RESULT_AWAITING_ATTESTATION, ROUTE_RESULT_CHANGES_REQUESTED,
-    ROUTE_RESULT_ESCALATED_MAX_ROUNDS, ROUTE_RESULT_OPERATOR_CLOSED, ROUTE_RESULT_STANDING_FAILURE,
-    ROUTE_RESULT_VERIFIED_CLOSED, ROUTE_RESULT_WEAK_CRITERIA,
+    QUESTION_MIN_WITHIN_SECS, REVIEW_QUESTION_DEFAULT_ACTION, REVIEW_QUESTION_DEFAULT_WITHIN_SECS,
+    REVIEW_QUESTION_MAX_WITHIN_SECS, REVIEW_STATE_CAN_MERGE, REVIEW_STATE_CHANGES_REQUESTED,
+    REVIEW_STATE_ESCALATED, REVIEW_STATE_PENDING, REVIEW_VERDICT_CANNOT_MERGE,
+    REVIEW_VERDICT_CAN_MERGE, ROUTE_RESULT_ATTESTED_CLOSED, ROUTE_RESULT_AWAITING_ATTESTATION,
+    ROUTE_RESULT_CHANGES_REQUESTED, ROUTE_RESULT_ESCALATED_MAX_ROUNDS, ROUTE_RESULT_GATE_FAILED,
+    ROUTE_RESULT_OPERATOR_CLOSED, ROUTE_RESULT_STANDING_FAILURE, ROUTE_RESULT_VERIFIED_CLOSED,
+    ROUTE_RESULT_WEAK_CRITERIA,
 };
 use serde_json::json;
 use tokio_postgres::{IsolationLevel, Row, Transaction};
@@ -33,6 +33,7 @@ use crate::messages::{
     InsertMessageParams,
 };
 use crate::store::Store;
+use crate::submit::resolve_required_session_tx;
 use crate::write::{append_event_tx, WriteStore};
 
 impl Store {
@@ -40,7 +41,7 @@ impl Store {
     /// `review_question` exchanges with lazy deadline projection) for `task_id`.
     pub async fn review_loop(&self, task_id: &str) -> Result<Option<ReviewLoop>, StoreError> {
         let mut client = self.get_conn().await?;
-        fetch_review_loop(&mut client, task_id, SystemTime::now()).await
+        fetch_review_loop(&mut client, task_id, self.now()).await
     }
 
     /// Lists review loops across the store (non-closed tasks by default).
@@ -56,7 +57,7 @@ impl Store {
 impl WriteStore {
     pub async fn review_loop(&self, task_id: &str) -> Result<Option<ReviewLoop>, StoreError> {
         let mut client = self.get_conn().await?;
-        fetch_review_loop(&mut client, task_id, SystemTime::now()).await
+        fetch_review_loop(&mut client, task_id, self.now()).await
     }
 
     pub async fn list_review_loops(
@@ -99,7 +100,7 @@ impl WriteStore {
                 .into());
             }
         }
-        let now = truncate_to_micros(input.now.unwrap_or_else(SystemTime::now));
+        let now = truncate_to_micros(input.now.unwrap_or_else(|| self.now()));
 
         let mut client = self.get_conn().await?;
         let tx = client
@@ -109,6 +110,8 @@ impl WriteStore {
                 context: "begin request_review_round transaction",
                 source,
             })?;
+
+        let session = resolve_required_session_tx(&tx, input.session_token.as_deref()).await?;
 
         // Match add_note / close lock ordering: task_notes advisory lock first.
         let lock_id = advisory_lock_id("task_notes", &task_id);
@@ -142,14 +145,18 @@ impl WriteStore {
             )));
         }
 
-        // Enforce self-review refusal against both claimed_by and latest work dispatch actor.
+        // Enforce self-review refusal against both claimed_by and latest work dispatch actor
+        // plus any presented QM_SESSION_TOKEN.
         let work_dispatch_actor = load_latest_work_dispatch_actor_tx(&tx, &task_id).await?;
-        let reviewer_actor = validate_distinct_reviewer_actor(
+        let reviewer_actor = authorize_review_action_with_session(
+            &task_id,
+            None,
             &input.reviewer_actor,
             &claimed_by,
             work_dispatch_actor.as_deref(),
+            session.as_ref(),
         )
-        .map_err(StoreError::NotAuthorized)?;
+        .map_err(|e| StoreError::NotAuthorized(e.to_string()))?;
 
         // Settle any overdue sibling messages touching this task lazily.
         let _ = settle_overdue_messages_tx(&tx, Some(&[task_id.as_str()]), now).await?;
@@ -339,16 +346,7 @@ impl WriteStore {
             source,
         })?;
 
-        let note_body = format_review_request_note(
-            next_round,
-            effective_max_rounds,
-            &head_sha,
-            &reviewer_actor,
-            &reviewer_role,
-            &requested_by,
-        );
-        append_review_note_tx(&tx, &task_id, &requested_by, &note_body, now).await?;
-
+        // Operational review requests live solely in qm.review_rounds + qm.events (T2.3).
         append_event_tx(
             &tx,
             EVENT_REVIEW_REQUESTED,
@@ -431,7 +429,7 @@ impl WriteStore {
             QUESTION_MIN_WITHIN_SECS,
             REVIEW_QUESTION_MAX_WITHIN_SECS,
         )?;
-        let now = truncate_to_micros(input.now.unwrap_or_else(SystemTime::now));
+        let now = truncate_to_micros(input.now.unwrap_or_else(|| self.now()));
         let deadline_at = truncate_to_micros(now + Duration::from_secs(within as u64));
 
         let mut client = self.get_conn().await?;
@@ -442,6 +440,8 @@ impl WriteStore {
                 context: "begin ask_review_question transaction",
                 source,
             })?;
+
+        let session = resolve_required_session_tx(&tx, input.session_token.as_deref()).await?;
 
         let lock_id = advisory_lock_id("task_notes", &task_id);
         tx.execute("SELECT pg_advisory_xact_lock($1)", &[&lock_id])
@@ -475,13 +475,6 @@ impl WriteStore {
         }
 
         let work_dispatch_actor = load_latest_work_dispatch_actor_tx(&tx, &task_id).await?;
-        let reviewer_actor = validate_distinct_reviewer_actor(
-            &input.reviewer_actor,
-            &claimed_by,
-            work_dispatch_actor.as_deref(),
-        )
-        .map_err(StoreError::NotAuthorized)?;
-
         let _ = settle_overdue_messages_tx(&tx, Some(&[task_id.as_str()]), now).await?;
 
         let loop_state = load_review_loop_tx(&tx, &task_id, now).await?;
@@ -498,6 +491,16 @@ impl WriteStore {
                 lp.state
             )));
         };
+
+        let reviewer_actor = authorize_review_action_with_session(
+            &task_id,
+            Some(pending.round),
+            &input.reviewer_actor,
+            &claimed_by,
+            work_dispatch_actor.as_deref(),
+            session.as_ref(),
+        )
+        .map_err(|e| StoreError::NotAuthorized(e.to_string()))?;
 
         let rkey = review_round_key(
             &task_id,
@@ -542,17 +545,6 @@ impl WriteStore {
         .await?;
 
         let deadline_str = format_system_time_rfc3339(deadline_at);
-        let note_body = format_review_question_note(
-            &msg.id,
-            pending.round,
-            &reviewer_actor,
-            &deadline_str,
-            &default_action,
-            &flagging,
-            &question,
-        );
-        let note_seq =
-            append_review_note_tx(&tx, &task_id, &reviewer_actor, &note_body, now).await?;
 
         append_event_tx(
             &tx,
@@ -581,7 +573,7 @@ impl WriteStore {
             message: msg,
             round: pending.round,
             head_sha: pending.head_sha,
-            note_seq,
+            note_seq: None,
         })
     }
 
@@ -617,7 +609,7 @@ impl WriteStore {
             }
             evaluation.weak = Some(weak_override.clone());
         }
-        let now = truncate_to_micros(input.now.unwrap_or_else(SystemTime::now));
+        let now = truncate_to_micros(input.now.unwrap_or_else(|| self.now()));
 
         let mut client = self.get_conn().await?;
         let tx = client
@@ -627,6 +619,8 @@ impl WriteStore {
                 context: "begin submit_review_verdict transaction",
                 source,
             })?;
+
+        let session = resolve_required_session_tx(&tx, input.session_token.as_deref()).await?;
 
         let lock_id = advisory_lock_id("task_notes", &task_id);
         tx.execute("SELECT pg_advisory_xact_lock($1)", &[&lock_id])
@@ -639,10 +633,13 @@ impl WriteStore {
         // Settle overdue messages touching this task before checking round question/verdict.
         let _ = settle_overdue_messages_tx(&tx, Some(&[task_id.as_str()]), now).await?;
 
-        // If a pending round exists and --head was supplied, verify exact head match.
-        if let Some(ref want_head) = expected_head {
-            if let Some(lp) = load_review_loop_tx(&tx, &task_id, now).await? {
-                if let Some(pending) = lp.pending_round() {
+        // If a pending round exists, enforce round binding on reviewer session tokens
+        // and verify exact head match when --head was supplied.
+        let mut pending_round_num = None;
+        if let Some(lp) = load_review_loop_tx(&tx, &task_id, now).await? {
+            if let Some(pending) = lp.pending_round() {
+                pending_round_num = Some(pending.round);
+                if let Some(ref want_head) = expected_head {
                     if pending.head_sha != *want_head {
                         tx.rollback().await.ok();
                         return Err(StoreError::Conflict(format!(
@@ -654,11 +651,34 @@ impl WriteStore {
             }
         }
 
+        if let Some(ref sess) = session {
+            let task_claimed: Option<String> = tx
+                .query_opt("SELECT claimed_by FROM qm.tasks WHERE id = $1", &[&task_id])
+                .await
+                .map_err(|source| StoreError::Query {
+                    context: "read task claimed_by for session check",
+                    source,
+                })?
+                .map(|r| r.get(0));
+            let claimed_by = task_claimed.unwrap_or_default();
+            let work_actor = load_latest_work_dispatch_actor_tx(&tx, &task_id).await?;
+            let _ = authorize_review_action_with_session(
+                &task_id,
+                pending_round_num,
+                &actor,
+                &claimed_by,
+                work_actor.as_deref(),
+                Some(sess),
+            )
+            .map_err(|e| StoreError::NotAuthorized(e.to_string()))?;
+        }
+
         let eval_input = EvaluateCloseInput {
             task_id: task_id.clone(),
             actor: actor.clone(),
             reason: input.reason.clone(),
             evaluation,
+            session_token: input.session_token.clone(),
             now: Some(now),
         };
         let close_res = evaluate_close_in_tx(&tx, &eval_input).await?;
@@ -695,6 +715,132 @@ impl WriteStore {
             question: sync.question,
             feedback_message: sync.feedback_message,
         })
+    }
+
+    /// Bounces a task back to the worker immediately when deterministic
+    /// pre-review conformance gates fail at `head_sha`, without opening or
+    /// dispatching an LLM reviewer pane. Sends a `tell` feedback message with
+    /// the failed gate summaries and artifact IDs so the worker receives them
+    /// via hook/doorbell on its next turn.
+    pub async fn record_review_gate_bounce(
+        &self,
+        task_id: &str,
+        head_sha: &str,
+        actor: &str,
+        failed_gates: &[String],
+        artifact_ids: &[String],
+        now: Option<SystemTime>,
+    ) -> Result<Message, StoreError> {
+        let task_id = require_task_id(task_id, "task id")?;
+        let head_sha = require_head_sha(head_sha)?;
+        let actor = if actor.trim().is_empty() {
+            "review-gate"
+        } else {
+            actor.trim()
+        };
+        let now = truncate_to_micros(now.unwrap_or_else(|| self.now()));
+
+        let mut client = self.get_conn().await?;
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "begin record_review_gate_bounce transaction",
+                source,
+            })?;
+
+        let exists = tx
+            .query_opt("SELECT status FROM qm.tasks WHERE id = $1 FOR UPDATE", &[&task_id])
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "lock task for gate bounce",
+                source,
+            })?;
+        let Some(row) = exists else {
+            tx.rollback().await.ok();
+            return Err(StoreError::TaskNotFound(task_id));
+        };
+        let status: String = row.get(0);
+        if status == "closed" {
+            tx.rollback().await.ok();
+            return Err(StoreError::InvalidTransition(format!(
+                "cannot record gate failure on closed task {task_id}"
+            )));
+        }
+
+        let mut body = format!(
+            "Pre-review deterministic gate(s) failed at head {head_sha} (LLM reviewer not dispatched):"
+        );
+        for g in failed_gates {
+            body.push_str("\n- ");
+            body.push_str(g.trim());
+        }
+        if !artifact_ids.is_empty() {
+            body.push_str(&format!("\nArtifacts: {}", artifact_ids.join(", ")));
+        }
+
+        let msg_id = self.next_protocol_id("msg")?;
+        let msg = insert_message_tx(
+            &tx,
+            InsertMessageParams {
+                id: &msg_id,
+                kind: MSG_KIND_TELL,
+                state: MSG_STATE_OPEN,
+                from_task_id: None,
+                from_actor: actor,
+                to_task_id: &task_id,
+                reply_to_id: None,
+                body: &body,
+                default_action: "",
+                deadline_at: None,
+                lease_resource: "",
+                lease_id: "",
+                round_key: "",
+                metadata: &json!({
+                    "source": "review_gate",
+                    "head_sha": head_sha,
+                    "route_result": ROUTE_RESULT_GATE_FAILED,
+                    "failed_gates": failed_gates,
+                    "artifact_ids": artifact_ids,
+                }),
+                now,
+            },
+        )
+        .await?;
+
+        append_event_tx(
+            &tx,
+            EVENT_MESSAGE_SENT,
+            "message",
+            &msg.id,
+            actor,
+            &json!({
+                "kind": MSG_KIND_TELL,
+                "to_task_id": task_id,
+                "source": "review_gate",
+                "head_sha": head_sha,
+                "route_result": ROUTE_RESULT_GATE_FAILED,
+            }),
+            now,
+        )
+        .await?;
+
+        tx.execute(
+            "UPDATE qm.tasks SET updated_at = $2 WHERE id = $1",
+            &[&task_id, &now],
+        )
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "touch task updated_at after gate bounce",
+            source,
+        })?;
+
+        tx.commit().await.map_err(|source| StoreError::Query {
+            context: "commit record_review_gate_bounce transaction",
+            source,
+        })?;
+
+        Ok(msg)
     }
 }
 
@@ -983,11 +1129,6 @@ pub(crate) async fn sync_pending_review_round_tx(
             context: "escalate task status to needs_me on max_rounds",
             source,
         })?;
-        let esc_note = format!(
-            "{REVIEW_ESCALATED_NOTE_PREFIX} round {}/{} head={} — {escalated_why}",
-            pending.round, lp.max_rounds, pending.head_sha
-        );
-        append_review_note_tx(tx, task_id, actor, &esc_note, now).await?;
         append_event_tx(
             tx,
             EVENT_REVIEW_ESCALATED,
@@ -1021,20 +1162,7 @@ pub(crate) async fn sync_pending_review_round_tx(
         .await?;
     }
 
-    // Write REVIEW VERDICT note citing any review_question exchange beside the verdict.
-    let outcome_label = format!("{:?}", close_res.outcome).to_ascii_lowercase();
-    let verdict_note = format_review_verdict_note(qm_core::ReviewVerdictNote {
-        round: pending.round,
-        max_rounds: lp.max_rounds,
-        head_sha: &pending.head_sha,
-        verdict_label: &outcome_label,
-        actor,
-        route_result,
-        summary: &summary,
-        question: question.as_ref(),
-    });
-    append_review_note_tx(tx, task_id, actor, &verdict_note, now).await?;
-
+    // Operational review verdicts live solely in qm.review_rounds + qm.events (T2.3).
     // Emit canonical review.verdict event citing the review question when present.
     append_event_tx(
         tx,
@@ -1633,51 +1761,6 @@ fn scan_review_round(row: &Row) -> Result<ReviewRound, StoreError> {
         route_result: row.get(17),
         question: None,
     })
-}
-
-async fn append_review_note_tx(
-    tx: &Transaction<'_>,
-    task_id: &str,
-    actor: &str,
-    body: &str,
-    now: SystemTime,
-) -> Result<i32, StoreError> {
-    let next_seq: i32 = tx
-        .query_one(
-            "SELECT COALESCE(MAX(seq), 0) + 1 FROM qm.task_notes WHERE task_id = $1",
-            &[&task_id],
-        )
-        .await
-        .map_err(|source| StoreError::Query {
-            context: "compute next note seq for review",
-            source,
-        })?
-        .get(0);
-    let row = tx
-        .query_one(
-            "INSERT INTO qm.task_notes (task_id, seq, actor, body, created_at) \
-             VALUES ($1, $2, $3, $4, $5) \
-             RETURNING id, seq",
-            &[&task_id, &next_seq, &actor, &body, &now],
-        )
-        .await
-        .map_err(|source| StoreError::Query {
-            context: "insert review task note",
-            source,
-        })?;
-    let note_id: i64 = row.get(0);
-    let note_seq: i32 = row.get(1);
-    append_event_tx(
-        tx,
-        "task.note_added",
-        "task",
-        task_id,
-        actor,
-        &json!({ "note_id": note_id, "seq": note_seq }),
-        now,
-    )
-    .await?;
-    Ok(note_seq)
 }
 
 #[allow(dead_code)]

@@ -4,16 +4,18 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::cleanup::PendingCleanupTask;
+use crate::cleanup::{CleanupEventSummary, PendingCleanupTask};
 use crate::close::{PendingAttestation, TaskEvaluationEntry};
 use crate::error::DomainError;
 use crate::messages::{Message, SiblingActivityItem};
-use crate::prime::{ActiveDispatch, DispatchRecord};
+use crate::prime::{ActiveDispatch, DispatchFailureSummary, DispatchRecord};
 use crate::review::{AwaitingAttestationTask, ReviewLoopSummary};
+use crate::schedules::StuckScheduledTask;
 use crate::state::{DepType, LeaseOutcome, LeaseState, TaskKind, TaskStatus, VerdictKind};
+use crate::submit::TaskSubmission;
 
 /// Current Rust-owned schema version (`qm.schema_migrations`).
-pub const CURRENT_SCHEMA_VERSION: i32 = 4;
+pub const CURRENT_SCHEMA_VERSION: i32 = 5;
 
 /// Clean task lifecycle statuses (pause/deferral/hold live on the task's hold fields).
 pub const VALID_TASK_STATUSES: &[&str] = &["open", "in_progress", "blocked", "needs_me", "closed"];
@@ -258,6 +260,14 @@ pub struct TaskDetail {
     pub pending_attestation: Option<PendingAttestation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_dispatch: Option<DispatchRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_dispatch_failure: Option<DispatchFailureSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_cleanup: Option<CleanupEventSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_schedule_alert: Option<StuckScheduledTask>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_submission: Option<TaskSubmission>,
     pub created_at: String,
     pub updated_at: String,
     pub labels: Vec<String>,

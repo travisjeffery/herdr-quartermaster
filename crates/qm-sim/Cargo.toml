@@ -1,0 +1,15 @@
+[package]
+name = "qm-sim"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+qm-core = { path = "../qm-core" }
+qm-herdr = { path = "../qm-herdr" }
+qm-orchestrator = { path = "../qm-orchestrator" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+proptest = "1"

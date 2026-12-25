@@ -3,17 +3,22 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use qm_herdr::{HerdrBackend, HerdrError, ReadinessPolicy, RunningAgent};
+use qm_herdr::{
+    inspect_git_checkout_async, prepare_readonly_review_worktree_async,
+    remove_readonly_review_worktree_async, HerdrBackend, HerdrError, ReadinessPolicy, RunningAgent,
+};
 use qm_orchestrator::{
-    DispatchLaunchRequest, DispatchService, DispatchSpec, GitWorktreePreparer, WorkdirSpec,
+    run_pre_review_gates, CommandGateRunner, DispatchLaunchRequest, DispatchService, DispatchSpec,
+    GateRunner, GitWorktreePreparer, PreReviewGateRequest, WorkdirSpec,
 };
 use qm_store::{
     agent_name_for_task, is_idle_or_done_worker_status, is_live_worker_status, is_valid_head_sha,
-    require_head_sha, resolve_repo_path, resolve_role_instructions, reviewer_agent_name_for_task,
-    short_title, validate_agent_kind, DispatchMode, DispatchRetrySummary, DomainError,
-    DoorbellOutcome, QmConfig, RequestReviewInput, RequestReviewOutcome, ReviewAskInput,
-    ReviewAskResult, ReviewLoop, ReviewVerdictInput, ReviewVerdictResult, StoreError,
-    TaskCleanupReport, TaskStatus, WriteStore, DEFAULT_REVIEWER_ROLE,
+    require_head_sha, resolve_repo_path, resolve_role_instructions, resolve_worktree_root,
+    reviewer_agent_name_for_task, short_title, validate_agent_kind, DispatchMode,
+    DispatchRetrySummary, DomainError, DoorbellOutcome, GateSuiteReport, Message, QmConfig,
+    RequestReviewInput, RequestReviewOutcome, ReviewAskInput, ReviewAskResult, ReviewLoop,
+    ReviewVerdictInput, ReviewVerdictResult, StoreError, TaskCleanupReport, TaskStatus, WriteStore,
+    DEFAULT_REVIEWER_ROLE,
 };
 use serde::Serialize;
 
@@ -46,6 +51,10 @@ pub struct ReviewStartRequest {
     /// worker pane is settled in `idle` or `done` (still refusing `working`,
     /// `blocked`, or unclassified live panes).
     pub allow_idle_worker: bool,
+    /// Skip deterministic pre-review conformance gates (operator override).
+    pub skip_gates: bool,
+    /// Optional per-dispatch session token from `QM_SESSION_TOKEN`.
+    pub session_token: Option<String>,
 }
 
 /// Non-intervening state report for a live Herdr agent observed during review start.
@@ -88,6 +97,9 @@ pub enum ReviewStartOutcome {
     Dispatched,
     /// Review round recorded without dispatching a Herdr pane (`--no-dispatch`).
     Recorded,
+    /// Deterministic pre-review conformance gates failed at `head_sha`: bounced
+    /// back to the worker without spending tokens on an LLM reviewer pane.
+    GateFailed,
 }
 
 /// Structured output returned by `quartermaster-rs review start <id>`.
@@ -123,11 +135,17 @@ pub struct ReviewStartOutput {
     pub tab_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workdir: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub readonly_worktree: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dispatch_event_id: Option<String>,
     pub focused: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loop_state: Option<ReviewLoop>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_results: Option<GateSuiteReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_feedback_message: Option<Message>,
     #[serde(default, skip_serializing_if = "DispatchRetrySummary::is_empty")]
     pub retries: DispatchRetrySummary,
 }
@@ -190,6 +208,30 @@ pub async fn execute_review_start_with_policy(
     req: &ReviewStartRequest,
     readiness: ReadinessPolicy,
 ) -> Result<ReviewStartOutput, CliError> {
+    let gate_runner = CommandGateRunner;
+    execute_review_start_with_policy_and_gates(
+        writer,
+        cfg,
+        state_dir,
+        herdr,
+        &gate_runner,
+        req,
+        readiness,
+    )
+    .await
+}
+
+/// Variant of [`execute_review_start`] accepting explicit [`ReadinessPolicy`]
+/// and [`GateRunner`] for deterministic testing.
+pub async fn execute_review_start_with_policy_and_gates(
+    writer: &WriteStore,
+    cfg: &QmConfig,
+    state_dir: &Path,
+    herdr: &dyn HerdrBackend,
+    gate_runner: &dyn GateRunner,
+    req: &ReviewStartRequest,
+    readiness: ReadinessPolicy,
+) -> Result<ReviewStartOutput, CliError> {
     if req.notes_limit < 0 {
         return Err(
             DomainError::InvalidInput("--notes-limit must be non-negative".to_string()).into(),
@@ -248,9 +290,12 @@ pub async fn execute_review_start_with_policy(
                 pane_id: None,
                 tab_id: None,
                 workdir: None,
+                readonly_worktree: false,
                 dispatch_event_id: None,
                 focused: false,
                 loop_state: existing_loop,
+                gate_results: None,
+                gate_feedback_message: None,
                 retries: DispatchRetrySummary::default(),
             });
         }
@@ -277,12 +322,16 @@ pub async fn execute_review_start_with_policy(
     }
     let model = cfg.resolve_model_for_role(req.model.as_deref(), None, Some(&reviewer_role));
 
-    // Resolve the target 40-char head SHA (explicit --head > worktree HEAD > context digest prefix).
+    // Resolve the target 40-char head SHA (explicit --head > latest typed submission > worktree HEAD > context digest prefix).
     let prime_data = writer
         .task_prime_data(&task.id, req.notes_limit, Some(&task.id))
         .await?;
     let head_sha = resolve_review_head_sha(
         req.head_sha.as_deref(),
+        prime_data
+            .latest_submission
+            .as_ref()
+            .map(|s| s.head_sha.as_str()),
         work_dispatch.as_ref().map(|d| d.worktree_path.as_str()),
         &prime_data.context_digest,
     )?;
@@ -364,12 +413,121 @@ pub async fn execute_review_start_with_policy(
                     pane_id: Some(running_rev.pane_id),
                     tab_id: non_empty_opt(&running_rev.tab_id),
                     workdir: running_rev.cwd,
+                    readonly_worktree: false,
                     dispatch_event_id: verify_dispatch.as_ref().map(|d| d.event_id.clone()),
                     focused: req.focus,
                     loop_state: existing_loop,
+                    gate_results: None,
+                    gate_feedback_message: None,
                     retries: verify_dispatch.map(|d| d.retries).unwrap_or_default(),
                 });
             }
+        }
+    }
+
+    // Prepare isolated reviewer checkout (detached read-only worktree at exact
+    // `head_sha` when a git repository containing `head_sha` is available) and
+    // run deterministic pre-review conformance gates BEFORE spending tokens on
+    // an LLM reviewer pane (T2.4).
+    let mut prepared_review_workdir: Option<(PathBuf, String, bool, Option<PathBuf>)> = None;
+    let mut gate_results: Option<GateSuiteReport> = None;
+    if !req.skip_gates {
+        if let Some(gate_section) = cfg.review_gates_for_repo(task.repo.as_deref()) {
+            let (rev_dir, rev_branch, is_ro, repo_root) = resolve_isolated_reviewer_workdir(
+                cfg,
+                state_dir,
+                &task.id,
+                next_round_hint,
+                &head_sha,
+                task.repo.as_deref(),
+                work_dispatch.as_ref(),
+            )
+            .await?;
+            let worker_wt = work_dispatch
+                .as_ref()
+                .map(|d| PathBuf::from(&d.worktree_path))
+                .filter(|p| p.is_dir());
+            let gate_report = run_pre_review_gates(
+                writer,
+                gate_runner,
+                &PreReviewGateRequest {
+                    task_id: &task.id,
+                    head_sha: &head_sha,
+                    review_round: Some(next_round_hint),
+                    actor: &req.requested_by,
+                    review_workdir: &rev_dir,
+                    worker_worktree: worker_wt.as_deref(),
+                    repo_root: repo_root.as_deref(),
+                    base_branch: cfg.base_branch(),
+                    gates: gate_section,
+                },
+            )
+            .await?;
+
+            if !gate_report.passed {
+                // Clean up ephemeral read-only review worktree since no reviewer pane launched.
+                if is_ro {
+                    if let Some(ref rr) = repo_root {
+                        let _ = remove_readonly_review_worktree_async(rr.clone(), rev_dir.clone())
+                            .await;
+                    }
+                }
+                let artifact_ids: Vec<String> = gate_report
+                    .artifacts
+                    .iter()
+                    .filter(|a| !a.passed)
+                    .map(|a| a.artifact_id.clone())
+                    .collect();
+                let fb_msg = writer
+                    .record_review_gate_bounce(
+                        &task.id,
+                        &head_sha,
+                        &req.requested_by,
+                        &gate_report.failed_gates,
+                        &artifact_ids,
+                        None,
+                    )
+                    .await?;
+                mark_inbox_dirty_default(&task.id, false);
+                let _ = ring_doorbell_for_task(
+                    writer,
+                    herdr,
+                    &task.id,
+                    &fb_msg.from_actor,
+                    &fb_msg.id,
+                    fb_msg.kind.as_str(),
+                    false,
+                    !req.no_dispatch,
+                )
+                .await;
+                return Ok(ReviewStartOutput {
+                    task_id: task.id,
+                    outcome: ReviewStartOutcome::GateFailed,
+                    round: Some(next_round_hint),
+                    head_sha: Some(head_sha),
+                    reviewer_actor: Some(reviewer_actor),
+                    reviewer_role: Some(reviewer_role),
+                    claimed_by: non_empty_opt(&task.claim.claimed_by),
+                    live_worker: None,
+                    live_reviewer: None,
+                    agent_name: None,
+                    agent_kind: None,
+                    model: None,
+                    workspace_id: None,
+                    pane_id: None,
+                    tab_id: None,
+                    workdir: None,
+                    readonly_worktree: false,
+                    dispatch_event_id: None,
+                    focused: false,
+                    loop_state: existing_loop,
+                    gate_results: Some(gate_report),
+                    gate_feedback_message: Some(fb_msg),
+                    retries: DispatchRetrySummary::default(),
+                });
+            }
+            gate_results = Some(gate_report);
+            prepared_review_workdir = Some((rev_dir, rev_branch, is_ro, repo_root));
         }
     }
 
@@ -385,6 +543,7 @@ pub async fn execute_review_start_with_policy(
             requested_by: req.requested_by.clone(),
             max_rounds: req.max_rounds,
             reset: req.reset,
+            session_token: req.session_token.clone(),
             now: None,
         })
         .await?;
@@ -407,9 +566,12 @@ pub async fn execute_review_start_with_policy(
             pane_id: None,
             tab_id: None,
             workdir: None,
+            readonly_worktree: false,
             dispatch_event_id: None,
             focused: false,
             loop_state: Some(round_res.loop_state),
+            gate_results,
+            gate_feedback_message: None,
             retries: DispatchRetrySummary::default(),
         });
     }
@@ -432,23 +594,34 @@ pub async fn execute_review_start_with_policy(
             pane_id: None,
             tab_id: None,
             workdir: None,
+            readonly_worktree: false,
             dispatch_event_id: None,
             focused: false,
             loop_state: Some(round_res.loop_state),
+            gate_results,
+            gate_feedback_message: None,
             retries: DispatchRetrySummary::default(),
         });
     }
 
     let kind = agent_kind.expect("agent_kind resolved when dispatching");
     let final_agent_name = reviewer_agent_name_for_task(&task.id, round_res.round.round);
-    let (workdir, branch) = resolve_reviewer_workdir(
-        cfg,
-        state_dir,
-        &task.id,
-        round_res.round.round,
-        task.repo.as_deref(),
-        work_dispatch.as_ref(),
-    )?;
+    let (workdir, branch, readonly_worktree) = match prepared_review_workdir {
+        Some((dir, br, ro, _)) if round_res.round.round == next_round_hint => (dir, br, ro),
+        _ => {
+            let (dir, br, ro, _) = resolve_isolated_reviewer_workdir(
+                cfg,
+                state_dir,
+                &task.id,
+                round_res.round.round,
+                &round_res.round.head_sha,
+                task.repo.as_deref(),
+                work_dispatch.as_ref(),
+            )
+            .await?;
+            (dir, br, ro)
+        }
+    };
     let role_instructions =
         resolve_role_instructions(cfg, &round_res.round.reviewer_role).map_err(StoreError::from)?;
 
@@ -526,9 +699,12 @@ pub async fn execute_review_start_with_policy(
         pane_id: Some(record.pane_id),
         tab_id: record.tab_id,
         workdir: Some(record.worktree_path),
+        readonly_worktree,
         dispatch_event_id: Some(record.event_id),
         focused: req.focus,
         loop_state: Some(round_res.loop_state),
+        gate_results,
+        gate_feedback_message: None,
         retries: record.retries,
     })
 }
@@ -618,11 +794,17 @@ pub async fn execute_review_verdict(
 
 fn resolve_review_head_sha(
     explicit_head: Option<&str>,
+    submitted_head: Option<&str>,
     worktree_path: Option<&str>,
     context_digest: &str,
 ) -> Result<String, CliError> {
     if let Some(raw) = explicit_head.map(str::trim).filter(|s| !s.is_empty()) {
         return Ok(require_head_sha(raw)?);
+    }
+    if let Some(raw) = submitted_head.map(str::trim).filter(|s| !s.is_empty()) {
+        if is_valid_head_sha(&raw.to_ascii_lowercase()) {
+            return Ok(raw.to_ascii_lowercase());
+        }
     }
     if let Some(wt) = worktree_path.map(str::trim).filter(|s| !s.is_empty()) {
         let path = Path::new(wt);
@@ -651,25 +833,62 @@ fn resolve_review_head_sha(
     Ok(require_head_sha(&fallback)?)
 }
 
-fn resolve_reviewer_workdir(
+/// Resolves an isolated working directory for an independent reviewer (T2.4):
+/// - When a git repository containing `head_sha` is available, creates an
+///   ephemeral **detached, read-only** git worktree at exact `head_sha` under
+///   `<worktree_root>/<repo>/.review-<task>-r<round>` so the reviewer inspects
+///   immutable state matching `head_sha` and can never see dirty worker files
+///   or mutate the worker's worktree.
+/// - Falls back to an isolated role directory when no git repo / commit exists
+///   (e.g. non-git scheduled tasks).
+async fn resolve_isolated_reviewer_workdir(
     cfg: &QmConfig,
     state_dir: &Path,
     task_id: &str,
     round: i32,
+    head_sha: &str,
     repo_key: Option<&str>,
     work_dispatch: Option<&qm_store::DispatchRecord>,
-) -> Result<(PathBuf, String), CliError> {
-    if let Some(disp) = work_dispatch {
-        let p = PathBuf::from(&disp.worktree_path);
-        if p.is_dir() {
-            return Ok((p, disp.branch.clone()));
-        }
-    }
+) -> Result<(PathBuf, String, bool, Option<PathBuf>), CliError> {
+    // 1. Try to locate a git repository containing `head_sha` (preferring
+    //    configured repo path, then parent checkout of work_dispatch.worktree_path).
+    let mut candidate_repos: Vec<PathBuf> = Vec::new();
     if let Ok((_label, repo_path)) = resolve_repo_path(cfg, repo_key) {
         if repo_path.is_dir() {
-            return Ok((repo_path, String::new()));
+            candidate_repos.push(repo_path);
         }
     }
+    if let Some(disp) = work_dispatch {
+        let wt = PathBuf::from(&disp.worktree_path);
+        if wt.is_dir() && !candidate_repos.iter().any(|p| p == &wt) {
+            candidate_repos.push(wt);
+        }
+    }
+
+    for candidate in candidate_repos {
+        if let Some(info) = inspect_git_checkout_async(candidate.clone()).await {
+            let wt_root = resolve_worktree_root(cfg).unwrap_or_else(|_| state_dir.join("worktrees"));
+            if let Ok(ro_path) = prepare_readonly_review_worktree_async(
+                info.toplevel.clone(),
+                wt_root,
+                task_id.to_string(),
+                round,
+                head_sha.to_string(),
+            )
+            .await
+            {
+                return Ok((
+                    ro_path,
+                    format!("detached@{}", &head_sha[..head_sha.len().min(10)]),
+                    true,
+                    Some(info.toplevel),
+                ));
+            }
+        }
+    }
+
+    // 2. Fallback for non-git tasks (e.g. role-dir scheduled tasks where head_sha
+    //    is derived from context_digest rather than a git commit).
     let dir = state_dir.join("roles").join(format!(
         "review-{}-r{}",
         agent_name_for_task(task_id),
@@ -684,7 +903,7 @@ fn resolve_reviewer_workdir(
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
     }
-    Ok((dir, String::new()))
+    Ok((dir, String::new(), false, None))
 }
 
 fn non_empty_opt(s: &str) -> Option<String> {

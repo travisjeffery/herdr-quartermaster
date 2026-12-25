@@ -182,6 +182,9 @@ async fn cleanup_store_records_outcomes_without_altering_task_verdict_or_dispatc
             branch: "tj/one".to_string(),
             claim_fencing: cl1.fencing,
             retries: Default::default(),
+            session_token_hash: None,
+            session_role: None,
+            session_review_round: None,
             now: None,
         })
         .await
@@ -201,6 +204,9 @@ async fn cleanup_store_records_outcomes_without_altering_task_verdict_or_dispatc
             branch: "tj/one".to_string(),
             claim_fencing: cl1.fencing,
             retries: Default::default(),
+            session_token_hash: None,
+            session_role: None,
+            session_review_round: None,
             now: None,
         })
         .await
@@ -231,6 +237,9 @@ async fn cleanup_store_records_outcomes_without_altering_task_verdict_or_dispatc
             branch: "tj/active".to_string(),
             claim_fencing: cl_act.fencing,
             retries: Default::default(),
+            session_token_hash: None,
+            session_role: None,
+            session_review_round: None,
             now: None,
         })
         .await
@@ -242,6 +251,7 @@ async fn cleanup_store_records_outcomes_without_altering_task_verdict_or_dispatc
             task_id: closed_dispatched.id.clone(),
             actor: "tj".to_string(),
             reason: "done".to_string(),
+            session_token: None,
             now: None,
         })
         .await
@@ -251,6 +261,7 @@ async fn cleanup_store_records_outcomes_without_altering_task_verdict_or_dispatc
             task_id: closed_undispatched.id.clone(),
             actor: "tj".to_string(),
             reason: "done".to_string(),
+            session_token: None,
             now: None,
         })
         .await
@@ -352,15 +363,17 @@ async fn cleanup_store_records_outcomes_without_altering_task_verdict_or_dispatc
     assert_eq!(after_detail.close_verdict, before_detail.close_verdict);
     assert_eq!(after_detail.latest_dispatch, before_detail.latest_dispatch);
 
-    // Prior notes are preserved verbatim; exactly one CLEANUP: note was appended.
+    // T2.3: Operational cleanup records live solely in qm.events +
+    // qm.task_cleanup_state — qm.task_notes is preserved verbatim with zero
+    // machine-chatter pollution.
     let after_notes = store.list_notes(&closed_dispatched.id).await.unwrap();
-    assert_eq!(after_notes.len(), before_notes.len() + 1);
-    assert_eq!(&after_notes[..before_notes.len()], before_notes.as_slice());
-    let added = after_notes.last().unwrap();
-    assert_eq!(added.seq, rec.note_seq);
-    assert!(added.body.starts_with("CLEANUP:"));
-    assert!(added.body.contains("outcome=preserved"));
-    assert!(added.body.contains("[dirty]"));
+    assert_eq!(after_notes, before_notes);
+    assert_eq!(rec.note_seq, None);
+    assert_eq!(rec.note_id, None);
+    assert_eq!(
+        after_detail.latest_cleanup.as_ref().map(|c| c.outcome),
+        Some(CleanupOverallOutcome::Preserved)
+    );
 
     // Prior events (including task.dispatched) are untouched; task.cleanup was appended.
     let after_events = store
@@ -455,6 +468,9 @@ async fn cleanup_store_suppresses_unchanged_duplicates_and_surfaces_pending_clea
                     branch: format!("tj/{}", task.id),
                     claim_fencing: cl.fencing,
                     retries: Default::default(),
+                    session_token_hash: None,
+                    session_role: None,
+                    session_review_round: None,
                     now: None,
                 })
                 .await
@@ -464,6 +480,7 @@ async fn cleanup_store_suppresses_unchanged_duplicates_and_surfaces_pending_clea
                     task_id: task.id.clone(),
                     actor: "tj".to_string(),
                     reason: "done".to_string(),
+                    session_token: None,
                     now: None,
                 })
                 .await
@@ -572,7 +589,7 @@ async fn cleanup_store_suppresses_unchanged_duplicates_and_surfaces_pending_clea
     };
 
     assert_eq!(count_cleanup_events(t_deferred.id.clone()).await, 1);
-    assert_eq!(count_cleanup_notes(t_deferred.id.clone()).await, 1);
+    assert_eq!(count_cleanup_notes(t_deferred.id.clone()).await, 0);
 
     // Two consecutive unchanged sweep attempts (including done -> idle status jitter) add zero records.
     for status in ["done", "idle"] {
@@ -598,7 +615,7 @@ async fn cleanup_store_suppresses_unchanged_duplicates_and_surfaces_pending_clea
         );
     }
     assert_eq!(count_cleanup_events(t_deferred.id.clone()).await, 1);
-    assert_eq!(count_cleanup_notes(t_deferred.id.clone()).await, 1);
+    assert_eq!(count_cleanup_notes(t_deferred.id.clone()).await, 0);
 
     // 2. Preserved dirty task records once on close, suppresses on sweep (WorkspaceClosed -> AlreadyGone),
     //    and does NOT show up as a pending cleanup in catchup.
@@ -819,7 +836,7 @@ async fn cleanup_store_suppresses_unchanged_duplicates_and_surfaces_pending_clea
         .unwrap()
         .is_some());
     assert_eq!(count_cleanup_events(t_deferred.id.clone()).await, 2);
-    assert_eq!(count_cleanup_notes(t_deferred.id.clone()).await, 2);
+    assert_eq!(count_cleanup_notes(t_deferred.id.clone()).await, 0);
 
     let cu_after = store.catchup().await.unwrap();
     assert_eq!(cu_after.pending_cleanups_count, 1);

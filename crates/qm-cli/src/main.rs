@@ -36,21 +36,22 @@ use messages::{
     execute_release_file_claim, execute_send_tell, read_inbox_dirty_snapshot,
     sync_inbox_dirty_after_drain,
 };
-use qm_herdr::SocketHerdrBackend;
+use qm_herdr::{inspect_git_worktree_state_async, SocketHerdrBackend};
 use qm_store::{
     build_evaluation_skeleton, check_config, default_config_path, default_schedules_dir,
-    default_state_dir, is_valid_task_status, load_config_from_path, parse_attestation_json,
-    parse_cleanup_idle_grace, parse_duration_seconds, parse_evaluation_json,
-    parse_timestamp_or_duration, resolve_worktree_root, validate_writable_status,
-    AnswerMessageInput, AskQuestionInput, AttestCloseInput, BroadcastInput, ClaimTaskInput,
-    CleanupTrigger, CloseResult, ConnectConfig, CreateTaskInput, DispatchMode, DomainError,
-    EvaluateCloseInput, FileClaimInput, HandoffInput, HookClient, HookEvent,
-    InterfaceProposalInput, LeaseAcquireInput, LeaseReleaseInput, LeaseRenewInput,
+    default_state_dir, is_valid_head_sha, is_valid_task_status, load_config_from_path,
+    parse_attestation_json, parse_cleanup_idle_grace, parse_duration_seconds,
+    parse_evaluation_json, parse_timestamp_or_duration, resolve_repo_path, resolve_worktree_root,
+    validate_writable_status, AnswerMessageInput, AskQuestionInput, AttestCloseInput,
+    BroadcastInput, ClaimTaskInput, CleanupTrigger, CloseResult, ConnectConfig, CreateTaskInput,
+    DispatchMode, DomainError, EvaluateCloseInput, FileClaimInput, HandoffInput, HookClient,
+    HookEvent, InterfaceProposalInput, LeaseAcquireInput, LeaseReleaseInput, LeaseRenewInput,
     OperatorCloseInput, PickupHandoffInput, QmConfig, ReleaseFileClaimInput, ReviewAskInput,
-    ReviewVerdictInput, SendTellInput, SetHoldInput, Store, StoreError, TaskCleanupReport,
-    TaskListFilter, UnclaimTaskInput, WeakCriteriaCloseInput, WeakCriteriaInput, WorkerIdentity,
-    WriteStore, DEFAULT_PG_DB, DEFAULT_PRIME_NOTES_LIMIT, DEFAULT_REVIEWER_ROLE,
-    MAX_CLOSE_INPUT_BYTES, QM_CONFIG_ENV, QM_WORKER_TASK_ENV,
+    ReviewVerdictInput, SendTellInput, SetHoldInput, Store, StoreError, SubmitTaskInput,
+    TaskCleanupReport, TaskListFilter, UnclaimTaskInput, WeakCriteriaCloseInput, WeakCriteriaInput,
+    WorkerIdentity, WriteStore, DEFAULT_PG_DB, DEFAULT_PRIME_BUDGET_CHARS,
+    DEFAULT_PRIME_NOTES_LIMIT, DEFAULT_REVIEWER_ROLE, MAX_CLOSE_INPUT_BYTES, QM_CONFIG_ENV,
+    QM_SESSION_TOKEN_ENV, QM_WORKER_TASK_ENV,
 };
 use render::{
     build_workflow_prime, render_added_note, render_catchup, render_claimed, render_cleanup_report,
@@ -59,10 +60,11 @@ use render::{
     render_focus_output, render_hold_clear, render_hold_set, render_hold_show, render_holds,
     render_import, render_init, render_label_change, render_lease_line, render_lease_result,
     render_leases, render_message_detail, render_message_output, render_messages_list,
-    render_post_close_cleanup, render_prime, render_review_ask_output, render_review_loop_detail,
-    render_review_loop_summaries, render_review_start_output, render_review_verdict_output,
-    render_schedule_reconcile, render_schedules, render_settle_report, render_status_change,
-    render_steer_drain_result, render_task_detail, render_tasks, render_unclaimed,
+    render_notes_list, render_post_close_cleanup, render_prime_with_budget,
+    render_review_ask_output, render_review_loop_detail, render_review_loop_summaries,
+    render_review_start_output, render_review_verdict_output, render_schedule_reconcile,
+    render_schedules, render_settle_report, render_status_change, render_steer_drain_result,
+    render_submission, render_task_detail, render_tasks, render_unclaimed,
     render_verification_state, render_verify_prime, render_workflow_prime, DepChangeOutput,
     DoctorConnection, DoctorReport, HoldClearOutput, LabelChangeOutput, TaskClaimOutput,
     TaskStatusOutput,
@@ -227,6 +229,28 @@ enum Command {
         #[arg(long)]
         actor: Option<String>,
     },
+    /// Read engineering notes for a task (or fetch one note by --seq)
+    Notes {
+        /// Task identifier
+        id: String,
+        /// Fetch a single note by sequence number
+        #[arg(long)]
+        seq: Option<i32>,
+    },
+    /// Submit completed work at an exact git head SHA for independent review (replaces scraping prose notes)
+    Submit {
+        /// Task identifier (defaults to $QUARTERMASTER_TASK when omitted)
+        id: Option<String>,
+        /// 40-char git head SHA (auto-resolved from worktree or current git HEAD when omitted)
+        #[arg(long)]
+        head: Option<String>,
+        /// Concise summary of completed work and verification
+        #[arg(long, allow_hyphen_values = true)]
+        summary: String,
+        /// Actor submitting the task (default: $QUARTERMASTER_ACTOR or OS user)
+        #[arg(long)]
+        actor: Option<String>,
+    },
     /// Change a task's status (open, in_progress, blocked, needs_me; refuses closed and paused)
     Status {
         /// Task identifier
@@ -320,6 +344,9 @@ enum Command {
         /// Maximum number of recent notes to render (bound is noted when truncated)
         #[arg(long, default_value_t = DEFAULT_PRIME_NOTES_LIMIT)]
         notes_limit: i64,
+        /// Maximum character budget for progressive-disclosure prime output
+        #[arg(long = "budget-chars", default_value_t = DEFAULT_PRIME_BUDGET_CHARS)]
+        budget_chars: usize,
         /// Verification hand-off mode: emit criteria, evidence pointers, context digest, and 1:1 evaluation skeleton for `close --eval`
         #[arg(long)]
         verify: bool,
@@ -478,6 +505,9 @@ enum ReviewCommand {
         /// Focus the fresh reviewer pane in Herdr
         #[arg(long)]
         focus: bool,
+        /// Skip deterministic pre-review conformance gates (operator override)
+        #[arg(long)]
+        skip_gates: bool,
         /// Maximum number of recent notes included in the reviewer brief
         #[arg(long, default_value_t = DEFAULT_PRIME_NOTES_LIMIT)]
         notes_limit: i64,
@@ -1262,6 +1292,77 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             Ok(ExitCode::SUCCESS)
         }
 
+        Command::Notes { id, seq } => {
+            let store = Store::connect_env().await?;
+            if let Some(note_seq) = seq {
+                let Some(note) = store.get_note_by_seq(&id, note_seq).await? else {
+                    return Err(
+                        StoreError::NotFound(format!("note #{note_seq} on task {id}")).into(),
+                    );
+                };
+                if as_json {
+                    print_json(&note)?;
+                } else {
+                    print!("{}", render_notes_list(&id, &[note]));
+                }
+            } else {
+                let notes = store.list_notes(&id).await?;
+                if as_json {
+                    print_json(&notes)?;
+                } else {
+                    print!("{}", render_notes_list(&id, &notes));
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Command::Submit {
+            id,
+            head,
+            summary,
+            actor,
+        } => {
+            let task_id = id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    std::env::var(QM_WORKER_TASK_ENV)
+                        .ok()
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                })
+                .ok_or_else(|| {
+                    DomainError::InvalidInput(format!(
+                        "submit requires a task ID (positional argument or {QM_WORKER_TASK_ENV})"
+                    ))
+                })?;
+            let session_token = read_session_token_env();
+            let actor = resolve_actor(actor.as_deref());
+            let writer = connect_writer_for_cli().await?;
+            let resolved_head = match head.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(h) => h.to_string(),
+                None => resolve_git_head_for_submit(&writer, &task_id).await?,
+            };
+            let submission = writer
+                .submit_task(&SubmitTaskInput {
+                    task_id,
+                    actor,
+                    head_sha: resolved_head,
+                    summary,
+                    session_token,
+                    now: None,
+                })
+                .await?;
+            if as_json {
+                print_json(&submission)?;
+            } else {
+                print!("{}", render_submission(&submission));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
         Command::Status { id, status, actor } => {
             let validated = validate_writable_status(&status)?;
             let actor = resolve_actor(actor.as_deref());
@@ -1681,6 +1782,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
 
             let actor = resolve_actor(actor.as_deref());
             let reason = reason.unwrap_or_default();
+            let session_token = read_session_token_env();
 
             let (writer, res) = if by_operator {
                 if reason.trim().is_empty() {
@@ -1695,6 +1797,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         task_id: id,
                         actor: actor.clone(),
                         reason,
+                        session_token,
                         now: None,
                     })
                     .await?;
@@ -1714,6 +1817,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         reason,
                         attestation,
                         caller_worker_task,
+                        session_token,
                         now: None,
                     })
                     .await?;
@@ -1738,6 +1842,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         actor: actor.clone(),
                         reason,
                         evaluation,
+                        session_token,
                         now: None,
                     })
                     .await?;
@@ -1751,6 +1856,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         actor: actor.clone(),
                         reason,
                         weak: WeakCriteriaInput { why, suggest },
+                        session_token,
                         now: None,
                     })
                     .await?;
@@ -1804,6 +1910,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
         Command::Prime {
             id,
             notes_limit,
+            budget_chars,
             verify,
             skeleton,
         } => {
@@ -1842,15 +1949,37 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             };
 
             let store = Store::connect_env().await?;
-            let data = store
+            let mut data = store
                 .task_prime_data(&task_id, notes_limit, worker_task_env.as_deref())
                 .await?;
+
+            // Attach live git worktree snapshot for L0 orientation (T2.3).
+            let cfg_opt = load_optional_config().ok();
+            let base_branch = cfg_opt
+                .as_ref()
+                .map(|c| c.base_branch().to_string())
+                .unwrap_or_else(|| "main".to_string());
+            let git_probe_path = data
+                .latest_dispatch
+                .as_ref()
+                .map(|d| PathBuf::from(&d.worktree_path))
+                .filter(|p| p.is_dir())
+                .or_else(|| {
+                    cfg_opt
+                        .as_ref()
+                        .and_then(|c| resolve_repo_path(c, data.repo.as_deref()).ok())
+                        .map(|(_, p)| p)
+                        .filter(|p| p.is_dir())
+                });
+            if let Some(probe) = git_probe_path {
+                data.git_state = inspect_git_worktree_state_async(probe, base_branch).await;
+            }
 
             // Only tag the calling Herdr pane when this session IS that task's
             // worker/reviewer (`$QUARTERMASTER_TASK == data.id`), never when an
             // operator inspects another task from an unrelated pane.
             if worker_task_env.as_deref() == Some(data.id.as_str()) {
-                let herdr_socket = load_optional_config().ok().and_then(|c| c.herdr_socket);
+                let herdr_socket = cfg_opt.and_then(|c| c.herdr_socket);
                 refresh_prime_pane_best_effort(herdr_socket.as_deref(), &data, verify).await;
             }
 
@@ -1867,7 +1996,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             } else if as_json {
                 print_json(&data)?;
             } else {
-                print!("{}", render_prime(&data));
+                print!("{}", render_prime_with_budget(&data, budget_chars));
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -2091,6 +2220,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 reset,
                 no_dispatch,
                 focus,
+                skip_gates,
                 notes_limit,
                 actor,
             } => {
@@ -2098,6 +2228,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 let state_dir = default_state_dir()?;
                 let writer = connect_writer_for_cli().await?;
                 let herdr = SocketHerdrBackend::from_env(cfg.herdr_socket.as_deref());
+                let session_token = read_session_token_env();
                 let out = execute_review_start(
                     &writer,
                     &cfg,
@@ -2118,6 +2249,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         notes_limit,
                         requested_by: resolve_actor(actor.as_deref()),
                         allow_idle_worker: false,
+                        skip_gates,
+                        session_token,
                     },
                 )
                 .await?;
@@ -2126,7 +2259,11 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 } else {
                     print!("{}", render_review_start_output(&out));
                 }
-                Ok(ExitCode::SUCCESS)
+                if out.outcome == review::ReviewStartOutcome::GateFailed {
+                    Ok(ExitCode::FAILURE)
+                } else {
+                    Ok(ExitCode::SUCCESS)
+                }
             }
             ReviewCommand::Ask {
                 id,
@@ -2157,6 +2294,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         flagging,
                         default_action: default,
                         within_seconds,
+                        session_token: read_session_token_env(),
                         now: None,
                     },
                     !no_doorbell,
@@ -2206,6 +2344,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         reason: reason.unwrap_or_default(),
                         evaluation,
                         weak_override,
+                        session_token: read_session_token_env(),
                         now: None,
                     },
                     !no_doorbell,
@@ -2920,6 +3059,53 @@ fn build_task_filter(
             })
         }
     }
+}
+
+fn read_session_token_env() -> Option<String> {
+    std::env::var(QM_SESSION_TOKEN_ENV)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+async fn resolve_git_head_for_submit(
+    writer: &WriteStore,
+    task_id: &str,
+) -> Result<String, CliError> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(Some(disp)) = writer
+        .latest_dispatch_by_mode(task_id, DispatchMode::Work)
+        .await
+    {
+        let p = PathBuf::from(&disp.worktree_path);
+        if p.is_dir() {
+            candidates.push(p);
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd);
+    }
+    for dir in candidates {
+        if let Ok(out) = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["rev-parse", "HEAD"])
+            .output()
+        {
+            if out.status.success() {
+                let sha = String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .to_ascii_lowercase();
+                if is_valid_head_sha(&sha) {
+                    return Ok(sha);
+                }
+            }
+        }
+    }
+    Err(DomainError::InvalidInput(
+        "submit requires --head <40-char git SHA> (could not auto-resolve HEAD from task worktree or current directory)".to_string(),
+    )
+    .into())
 }
 
 fn print_json<T: Serialize>(value: &T) -> Result<(), StoreError> {
