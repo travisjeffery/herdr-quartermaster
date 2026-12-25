@@ -46,6 +46,67 @@ Each invocation runs once and exits:
    `reviewer`, `investigator`, `rollout`), launches a Herdr pane with
    `QUARTERMASTER_TASK=<id>` armed, delivers the prime brief, and exits.
 
+## Review hand-off and reconciler
+
+Scheduled workers run with `QUARTERMASTER_TASK=<id>` set, so they cannot
+self-close (`close --eval` refuses self-review and `close --attest` is
+operator-only). When a worker finishes, its brief instructs it to record
+evidence notes and leave a `READY FOR VERIFICATION: <summary>` note (or set
+status `needs_me` with a question when operator input is required), and NOT to
+call `review start`, `close --eval`, or `close --attest` itself.
+
+Hand-off is decoupled from `qm-schedule-runner` so schedule ticks keep their
+configured cadence and `skipped_active` stays untouched. Instead, a separate
+short-interval oneshot reconciler runs inside `qm-cli`:
+
+- Oneshot service: `systemd/quartermaster-schedule-reconcile.service`
+  (`ExecStart=%h/.local/bin/quartermaster schedules reconcile`,
+  `Type=oneshot`, `KillMode=process`)
+- Timer: `systemd/quartermaster-schedule-reconcile.timer` (`*:0/5`, every
+  5 minutes)
+
+```sh
+quartermaster schedules reconcile                 # hand off ready workers & alert on stuck tasks
+quartermaster schedules reconcile --dry-run       # preview actions without mutating Herdr or Postgres
+quartermaster schedules reconcile --json          # machine-readable report
+```
+
+Each reconcile pass:
+
+1. Acquires a dedicated session-level PostgreSQL advisory lock
+   (`schedule_reconcile:global`). Overlapping timer/manual runs exit cleanly
+   with `skipped_locked: true` instead of double-starting reviews or
+   duplicating alerts.
+2. Scans all non-closed tasks carrying a `schedule:*` label and never closes
+   tasks itself (preserving the no-self-review invariant).
+3. Starts an independent review **in-process** (via `review start` with an
+   internal `allow_idle_worker` option; no subprocess shelling out) only when
+   the worker pane is `idle`, `done`, or `exited` **and** has a current-round
+   `READY FOR VERIFICATION` note strictly newer than the latest work dispatch
+   and latest review verdict. No elapsed-time grace from dispatch is used, so a
+   long-running worker that pauses briefly between turns does not get a
+   premature reviewer.
+4. Detects stuck scheduled tasks and emits deduplicated `STUCK ACTIVE:` notes
+   and `schedule.stuck` events on transition only (never repeating on every
+   tick and never writing extra `schedule.evaluated` events or
+   `PR:`/`RUN:`/`RAN:` evidence pointers):
+   - `task_open` / `dispatch_failed_open` — scheduled task left `open`
+   - `task_blocked` — scheduled task in `blocked`
+   - `worker_blocked` / `worker_exited_without_readiness` / `no_work_dispatch`
+   - `reviewer_idle_without_verdict` / `reviewer_blocked` / `reviewer_exited_without_verdict`
+     — reviewer pane stopped without recording a verdict (not treated as still running)
+   - `changes_requested_stalled` — reviewer requested changes and no worker is
+     active or re-ready after the verdict
+   - `review_escalated` / `awaiting_attestation` / `review_passed_unclosed`
+   - `review_start_failed` — in-process review launch returned an error
+5. Clears the active stuck alert (`schedule.stuck_cleared`) if the task later
+   resumes active work or has an independent review started.
+
+Stuck scheduled tasks (including `open`, `blocked`, and `escalated` tasks even
+before the next reconciler tick) are surfaced in both `quartermaster catchup`
+and `quartermaster schedules`, including `--json`. Tasks paused in `needs_me`
+are left for the existing operator queue without `STUCK ACTIVE:` alerts.
+
 ## Quick examples
 
 Add `[schedules.<name>]` tables to `~/.config/quartermaster/config.toml`:

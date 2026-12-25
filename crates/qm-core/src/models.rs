@@ -425,6 +425,8 @@ pub struct CatchupData {
     pub active_review_loops: Vec<ReviewLoopSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_dispatches: Vec<ActiveDispatch>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stuck_scheduled_tasks: Vec<crate::schedules::StuckScheduledTask>,
     #[serde(default)]
     pub pending_cleanups_count: usize,
     #[serde(default)]
@@ -469,6 +471,8 @@ pub struct ScheduleEntry {
     pub last_outcome: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stuck_tasks: Vec<crate::schedules::StuckScheduledTask>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

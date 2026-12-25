@@ -1,0 +1,20 @@
+# Periodic oneshot reconciler handing off finished scheduled tasks to
+# independent review and emitting deduplicated stuck alerts.
+# Install both unit files into ~/.config/systemd/user/, then:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now quartermaster-schedule-reconcile.timer
+[Unit]
+Description=quartermaster: reconcile active scheduled tasks
+Documentation=https://github.com/travisjeffery/herdr-quartermaster/blob/main/docs/schedules.md
+After=quartermaster-postgres.service herdr.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/quartermaster schedules reconcile
+# Optional machine-local overrides (e.g. QM_CONFIG, QM_PG_SOCKET, HERDR_SOCKET_PATH). Absent is fine.
+EnvironmentFile=-%h/.config/quartermaster/schedule-reconcile.env
+Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
+# Keep KillMode=process so dispatched reviewer panes outlive this oneshot exit.
+KillMode=process
+TimeoutStartSec=2min
+Nice=10
