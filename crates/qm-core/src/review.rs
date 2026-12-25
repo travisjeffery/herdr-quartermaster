@@ -41,6 +41,9 @@ pub const ESCALATION_AWAITING_ATTESTATION: &str = "awaiting operator attestation
 /// Default role recorded on fresh review rounds.
 pub const DEFAULT_REVIEWER_ROLE: &str = "reviewer";
 
+/// Default maximum review rounds before escalating to operator (`0` = uncapped).
+pub const DEFAULT_REVIEW_MAX_ROUNDS: i32 = 3;
+
 /// Prefix for review loop notes written on tasks.
 pub const REVIEW_REQUEST_NOTE_PREFIX: &str = "REVIEW REQUEST:";
 pub const REVIEW_VERDICT_NOTE_PREFIX: &str = "REVIEW VERDICT:";

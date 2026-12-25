@@ -316,6 +316,12 @@ pub struct CloseResult {
     pub event_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note_seq: Option<i32>,
+    /// Dependent tasks newly unblocked by closing this task (computed via `TaskDag`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unblocked_task_ids: Vec<String>,
+    /// Open child tasks still active under this task when closed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_child_ids: Vec<String>,
 }
 
 /// Store input for running a deterministic verification evaluation close attempt.

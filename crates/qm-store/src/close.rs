@@ -24,7 +24,7 @@ use crate::review::{
     check_self_review_tx, load_latest_work_dispatch_actor_tx, mark_review_loop_attested_closed_tx,
     sync_pending_review_round_tx, sync_review_loop_on_operator_close_tx,
 };
-use crate::store::Store;
+use crate::store::{load_task_dag_tx, Store};
 use crate::submit::resolve_required_session_tx;
 use crate::write::{
     append_event_with_seq_tx, load_task_aggregate_for_update_tx, persist_task_aggregate_tx,
@@ -239,6 +239,8 @@ impl WriteStore {
             pending_attestation: None,
             event_id: Some(event_id),
             note_seq: None,
+            unblocked_task_ids: Vec::new(),
+            open_child_ids: Vec::new(),
         })
     }
 
@@ -463,6 +465,10 @@ impl WriteStore {
         )
         .await?;
 
+        let cascade = load_task_dag_tx(&tx, now, Some(&task_id))
+            .await?
+            .unblock_cascade(&task_id);
+
         tx.commit().await.map_err(|source| StoreError::Query {
             context: "commit attest_close transaction",
             source,
@@ -478,6 +484,8 @@ impl WriteStore {
             pending_attestation: None,
             event_id: Some(event_id),
             note_seq: None,
+            unblocked_task_ids: cascade.unblocked_task_ids,
+            open_child_ids: cascade.open_child_ids,
         })
     }
 
@@ -587,6 +595,10 @@ impl WriteStore {
         )
         .await?;
 
+        let cascade = load_task_dag_tx(&tx, now, Some(&task_id))
+            .await?
+            .unblock_cascade(&task_id);
+
         tx.commit().await.map_err(|source| StoreError::Query {
             context: "commit close_by_operator transaction",
             source,
@@ -602,6 +614,8 @@ impl WriteStore {
             pending_attestation: None,
             event_id: Some(event_id),
             note_seq: None,
+            unblocked_task_ids: cascade.unblocked_task_ids,
+            open_child_ids: cascade.open_child_ids,
         })
     }
 }
@@ -1061,6 +1075,10 @@ pub(crate) async fn evaluate_close_in_tx(
             )
             .await?;
 
+            let cascade = load_task_dag_tx(tx, now, Some(&task_id))
+                .await?
+                .unblock_cascade(&task_id);
+
             CloseResult {
                 task_id: task_id.clone(),
                 closed: true,
@@ -1071,6 +1089,8 @@ pub(crate) async fn evaluate_close_in_tx(
                 pending_attestation: None,
                 event_id: Some(event_id),
                 note_seq: None,
+                unblocked_task_ids: cascade.unblocked_task_ids,
+                open_child_ids: cascade.open_child_ids,
             }
         }
         EvaluationOutcome::Failed => {
@@ -1126,6 +1146,8 @@ pub(crate) async fn evaluate_close_in_tx(
                 pending_attestation: None,
                 event_id: Some(event_id),
                 note_seq: None,
+                unblocked_task_ids: Vec::new(),
+                open_child_ids: Vec::new(),
             }
         }
         EvaluationOutcome::Weak => {
@@ -1185,6 +1207,8 @@ pub(crate) async fn evaluate_close_in_tx(
                 pending_attestation: None,
                 event_id: Some(event_id),
                 note_seq: None,
+                unblocked_task_ids: Vec::new(),
+                open_child_ids: Vec::new(),
             }
         }
         EvaluationOutcome::Unverifiable => {
@@ -1258,6 +1282,8 @@ pub(crate) async fn evaluate_close_in_tx(
                 pending_attestation: pending,
                 event_id: Some(event_id),
                 note_seq: None,
+                unblocked_task_ids: Vec::new(),
+                open_child_ids: Vec::new(),
             }
         }
     };

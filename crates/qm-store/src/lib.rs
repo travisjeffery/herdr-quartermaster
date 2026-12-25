@@ -11,9 +11,11 @@
 pub mod cleanup;
 pub mod close;
 pub mod config;
+pub mod decisions;
 pub mod dispatch;
 pub mod error;
 pub mod import;
+pub mod listen;
 pub mod messages;
 pub mod migrate;
 pub mod projections;
@@ -33,6 +35,10 @@ pub use config::{
 pub use dispatch::{DispatchClaimResult, DispatchPreflight};
 pub use error::{AlreadyClaimedInfo, ConfigError, LeaseHeldInfo, StoreError};
 pub use import::import_from_legacy;
+pub use listen::{
+    DeadlineKind, EventListener, QmEventNotification, ReconcileEngineLock, ScheduledDeadline,
+    QM_EVENTS_CHANNEL,
+};
 pub use migrate::{run_migrations, validate_schema_status, EmbeddedMigration, MIGRATIONS};
 pub use qm_core::*;
 pub use schedules::{

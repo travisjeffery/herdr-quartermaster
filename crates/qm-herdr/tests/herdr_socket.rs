@@ -1919,3 +1919,116 @@ async fn socket_client_sets_and_clears_recent_agent_view() {
         .expect("agent.view.clear frame");
     assert_eq!(clear_frame.params["source"], HERDR_METADATA_SOURCE);
 }
+
+#[tokio::test]
+async fn socket_client_reuses_persistent_connections_and_pools_concurrent_rpcs() {
+    let dir = scratch_dir("persistent-pool");
+    let socket_path = dir.join("herdr.sock");
+    let listener = UnixListener::bind(&socket_path).expect("bind persistent fake herdr");
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_bg = Arc::clone(&accepts);
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            accepts_bg.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let (reader, mut writer) = stream.into_split();
+                let mut buf_reader = BufReader::new(reader);
+                loop {
+                    let mut line = String::new();
+                    match buf_reader.read_line(&mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                                break;
+                            };
+                            let id = req["id"].as_str().unwrap_or("");
+                            let resp = json!({ "id": id, "result": { "type": "pong" } });
+                            let mut out = serde_json::to_vec(&resp).unwrap();
+                            out.push(b'\n');
+                            if writer.write_all(&out).await.is_err()
+                                || writer.flush().await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let client = HerdrSocketClient::new(&socket_path).with_pool_size(4);
+
+    // 1. Sequential RPCs reuse a single persistent Unix socket connection.
+    for _ in 0..10 {
+        client.ping().await.unwrap();
+    }
+    let seq_stats = client.pool_stats();
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    assert_eq!(seq_stats.connects, 1);
+    assert_eq!(seq_stats.reuses, 9);
+    assert_eq!(seq_stats.reconnects, 0);
+    assert_eq!(seq_stats.idle_connections, 1);
+
+    // 2. Concurrent RPCs scale up to pool size and get reused on subsequent waves.
+    let mut futs = Vec::new();
+    for _ in 0..8 {
+        let c = client.clone();
+        futs.push(tokio::spawn(async move { c.ping().await }));
+    }
+    for f in futs {
+        f.await.unwrap().unwrap();
+    }
+    let after_wave1 = client.pool_stats();
+    assert!(after_wave1.idle_connections <= 4);
+
+    let connects_before_wave2 = after_wave1.connects;
+    let reuses_before_wave2 = after_wave1.reuses;
+    let mut futs2 = Vec::new();
+    for _ in 0..4 {
+        let c = client.clone();
+        futs2.push(tokio::spawn(async move { c.ping().await }));
+    }
+    for f in futs2 {
+        f.await.unwrap().unwrap();
+    }
+    let after_wave2 = client.pool_stats();
+    assert!(
+        after_wave2.reuses > reuses_before_wave2,
+        "pooled connections must be reused across waves"
+    );
+    assert!(
+        after_wave2.connects <= connects_before_wave2 + 4,
+        "pool should bound new connections"
+    );
+
+    handle.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn socket_client_transparently_reconnects_on_single_request_server_eof() {
+    // FakeHerdrServer closes after each single RPC (simulating server restart or
+    // non-persistent server). The pooled client must transparently reconnect.
+    let srv = FakeHerdrServer::start(
+        "reconnect-eof",
+        Arc::new(|method, _params| match method {
+            "ping" => Ok(json!({ "type": "pong" })),
+            _ => Err(("unknown_method", "unsupported")),
+        }),
+    )
+    .await;
+
+    let client = HerdrSocketClient::new(&srv.socket_path).with_pool_size(2);
+    for _ in 0..5 {
+        client.ping().await.unwrap();
+    }
+    let stats = client.pool_stats();
+    assert_eq!(stats.connects, 5);
+    assert_eq!(stats.reconnects, 4);
+    assert_eq!(stats.reuses, 0);
+}

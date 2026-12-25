@@ -12,7 +12,10 @@ pub mod runner;
 pub mod trust;
 pub mod worktree;
 
-pub use client::{HerdrSocketClient, DEFAULT_AGENT_START_TIMEOUT_MS, DEFAULT_RPC_TIMEOUT};
+pub use client::{
+    HerdrPoolStats, HerdrSocketClient, DEFAULT_AGENT_START_TIMEOUT_MS, DEFAULT_RPC_TIMEOUT,
+    DEFAULT_SOCKET_POOL_SIZE,
+};
 pub use error::HerdrError;
 pub use protocol::{
     evaluate_agent_readiness, resolve_socket_path, AgentInfo, AgentReadiness, AgentViewStatus,

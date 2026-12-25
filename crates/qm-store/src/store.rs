@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -6,13 +6,14 @@ use std::time::SystemTime;
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
 use qm_core::{
     format_system_time_rfc3339, is_valid_lease_resource, is_valid_task_status, require_task_id,
-    truncate_to_micros, CatchupData, Clock, DepType, DomainError, Event, Lease, LeaseState,
-    NeedsYouTask, OpenDecision, ScheduleEntry, ScheduleRun, SchemaStatus, SystemClock, TableCounts,
-    TaskClaim, TaskDependency, TaskDetail, TaskHold, TaskKind, TaskListFilter, TaskNote,
-    TaskStatus, TaskSummary, VerdictKind,
+    truncate_to_micros, CatchupData, Clock, DagBlockEdge, DagTaskNode, DepType, DomainError, Event,
+    Lease, LeaseState, NeedsYouTask, OpenDecision, ScheduleEntry, ScheduleRun, SchemaStatus,
+    SystemClock, TableCounts, TaskClaim, TaskDag, TaskDependency, TaskDetail, TaskHold, TaskKind,
+    TaskListFilter, TaskNote, TaskStatus, TaskSummary, TaskThrashAlert, VerdictKind,
+    EVENT_TASK_THRASHING,
 };
 use serde_json::Value;
-use tokio_postgres::{Config as PgConfig, IsolationLevel, NoTls, Row};
+use tokio_postgres::{Config as PgConfig, IsolationLevel, NoTls, Row, Transaction};
 
 use crate::cleanup::{load_latest_cleanup_event_tx, load_pending_cleanups_tx};
 use crate::close::load_task_detail_verification_tx;
@@ -288,7 +289,59 @@ impl Store {
         self.list_ready_tasks_at(repo, limit, self.now()).await
     }
 
-    /// Evaluates task readiness strictly against explicit `now` (never SQL `now()`).
+    /// Builds the in-memory [`TaskDag`] over all non-closed tasks and `blocks`
+    /// edges evaluated at `self.now()`.
+    pub async fn load_task_dag(&self) -> Result<TaskDag, StoreError> {
+        self.load_task_dag_at(self.now()).await
+    }
+
+    /// Builds the in-memory [`TaskDag`] over all non-closed tasks and `blocks`
+    /// edges evaluated at explicit `now`.
+    pub async fn load_task_dag_at(&self, now: SystemTime) -> Result<TaskDag, StoreError> {
+        let now = truncate_to_micros(now);
+        let mut client = self.get_conn().await?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "begin load_task_dag transaction",
+                source,
+            })?;
+        let dag = load_task_dag_tx(&tx, now, None).await?;
+        tx.commit().await.map_err(|source| StoreError::Query {
+            context: "commit load_task_dag transaction",
+            source,
+        })?;
+        Ok(dag)
+    }
+
+    /// Lists active thrashing alerts (`task.thrashing` events recorded on
+    /// non-closed tasks).
+    pub async fn list_thrashing_tasks(&self) -> Result<Vec<TaskThrashAlert>, StoreError> {
+        let mut client = self.get_conn().await?;
+        let tx = client
+            .build_transaction()
+            .read_only(true)
+            .start()
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "begin list_thrashing_tasks transaction",
+                source,
+            })?;
+        let alerts = load_active_thrashing_tasks_tx(&tx).await?;
+        tx.commit().await.map_err(|source| StoreError::Query {
+            context: "commit list_thrashing_tasks transaction",
+            source,
+        })?;
+        Ok(alerts)
+    }
+
+    /// Evaluates task readiness strictly against explicit `now` (never SQL `now()`)
+    /// and ranks ready tasks via [`TaskDag::ready_ranked`] (effective priority
+    /// inheritance, critical-path depth, and direct unblock fan-out).
     pub async fn list_ready_tasks_at(
         &self,
         repo: Option<&str>,
@@ -298,10 +351,14 @@ impl Store {
         if limit < 0 {
             return Err(DomainError::InvalidInput("limit must be non-negative".to_string()).into());
         }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let now = truncate_to_micros(now);
         let mut client = self.get_conn().await?;
         let tx = client
             .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
             .read_only(true)
             .start()
             .await
@@ -310,95 +367,54 @@ impl Store {
                 source,
             })?;
         let repo_clean = repo.map(str::trim).filter(|s| !s.is_empty());
-        let rows = if let Some(repo_key) = repo_clean {
-            tx.query(
-                "SELECT t.id, t.title, t.status, t.priority, t.repo, t.parent_id, \
-                        t.claimed_by, t.claim_fencing, \
-                        FALSE AS held, t.hold_until, t.created_at, t.updated_at, t.closed_at, \
-                        NULL::text AS close_verdict_kind \
-                 FROM qm.tasks t \
-                 WHERE t.status = 'open' \
-                   AND t.task_kind = 'task' \
-                   AND t.repo = $1 \
-                   AND (t.claimed_by = '' OR (t.claim_expires_at IS NOT NULL AND t.claim_expires_at <= $3)) \
-                   AND (t.held_at IS NULL OR (t.hold_until IS NOT NULL AND t.hold_until <= $3)) \
-                   AND NOT EXISTS ( \
-                       SELECT 1 \
-                       FROM qm.task_dependencies d \
-                       LEFT JOIN qm.tasks blocker ON blocker.id = d.depends_on_task_id \
-                       WHERE d.task_id = t.id \
-                         AND d.dep_type = 'blocks' \
-                         AND (d.depends_on_external IS NOT NULL OR blocker.status IS DISTINCT FROM 'closed') \
-                   ) \
-                   AND NOT EXISTS ( \
-                       WITH RECURSIVE ancestors(id, parent_id, status, held_at, hold_until, depth, path) AS ( \
-                           SELECT p.id, p.parent_id, p.status, p.held_at, p.hold_until, 1, ARRAY[t.id, p.id] \
-                           FROM qm.tasks p \
-                           WHERE p.id = t.parent_id \
-                           UNION ALL \
-                           SELECT p.id, p.parent_id, p.status, p.held_at, p.hold_until, a.depth + 1, a.path || p.id \
-                           FROM ancestors a \
-                           JOIN qm.tasks p ON p.id = a.parent_id \
-                           WHERE a.depth < 32 AND NOT (p.id = ANY(a.path)) \
-                       ) \
-                       SELECT 1 FROM ancestors a \
-                       WHERE (a.held_at IS NOT NULL AND (a.hold_until IS NULL OR a.hold_until > $3)) \
-                          OR a.status = 'blocked' \
-                   ) \
-                 ORDER BY t.priority ASC, t.created_at ASC, t.id ASC \
-                 LIMIT $2",
-                &[&repo_key, &limit, &now],
-            )
-            .await
-        } else {
-            tx.query(
-                "SELECT t.id, t.title, t.status, t.priority, t.repo, t.parent_id, \
-                        t.claimed_by, t.claim_fencing, \
-                        FALSE AS held, t.hold_until, t.created_at, t.updated_at, t.closed_at, \
-                        NULL::text AS close_verdict_kind \
-                 FROM qm.tasks t \
-                 WHERE t.status = 'open' \
-                   AND t.task_kind = 'task' \
-                   AND (t.claimed_by = '' OR (t.claim_expires_at IS NOT NULL AND t.claim_expires_at <= $2)) \
-                   AND (t.held_at IS NULL OR (t.hold_until IS NOT NULL AND t.hold_until <= $2)) \
-                   AND NOT EXISTS ( \
-                       SELECT 1 \
-                       FROM qm.task_dependencies d \
-                       LEFT JOIN qm.tasks blocker ON blocker.id = d.depends_on_task_id \
-                       WHERE d.task_id = t.id \
-                         AND d.dep_type = 'blocks' \
-                         AND (d.depends_on_external IS NOT NULL OR blocker.status IS DISTINCT FROM 'closed') \
-                   ) \
-                   AND NOT EXISTS ( \
-                       WITH RECURSIVE ancestors(id, parent_id, status, held_at, hold_until, depth, path) AS ( \
-                           SELECT p.id, p.parent_id, p.status, p.held_at, p.hold_until, 1, ARRAY[t.id, p.id] \
-                           FROM qm.tasks p \
-                           WHERE p.id = t.parent_id \
-                           UNION ALL \
-                           SELECT p.id, p.parent_id, p.status, p.held_at, p.hold_until, a.depth + 1, a.path || p.id \
-                           FROM ancestors a \
-                           JOIN qm.tasks p ON p.id = a.parent_id \
-                           WHERE a.depth < 32 AND NOT (p.id = ANY(a.path)) \
-                       ) \
-                       SELECT 1 FROM ancestors a \
-                       WHERE (a.held_at IS NOT NULL AND (a.hold_until IS NULL OR a.hold_until > $2)) \
-                          OR a.status = 'blocked' \
-                   ) \
-                 ORDER BY t.priority ASC, t.created_at ASC, t.id ASC \
-                 LIMIT $1",
-                &[&limit, &now],
-            )
-            .await
+        let dag = load_task_dag_tx(&tx, now, None).await?;
+        let mut ranked = dag.ready_ranked(repo_clean);
+        ranked.truncate(limit as usize);
+        if ranked.is_empty() {
+            tx.commit().await.map_err(|source| StoreError::Query {
+                context: "commit read-only transaction",
+                source,
+            })?;
+            return Ok(Vec::new());
         }
-        .map_err(|source| StoreError::Query {
-            context: "list ready tasks",
-            source,
-        })?;
+
+        let ranked_ids: Vec<String> = ranked.iter().map(|r| r.task_id.clone()).collect();
+        let rows = tx
+            .query(
+                "SELECT t.id, t.title, t.status, t.priority, t.repo, t.parent_id, \
+                        t.claimed_by, t.claim_fencing, \
+                        FALSE AS held, t.hold_until, t.created_at, t.updated_at, t.closed_at, \
+                        NULL::text AS close_verdict_kind \
+                 FROM qm.tasks t \
+                 WHERE t.id = ANY($1)",
+                &[&ranked_ids],
+            )
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "fetch ready task summaries",
+                source,
+            })?;
         tx.commit().await.map_err(|source| StoreError::Query {
             context: "commit read-only transaction",
             source,
         })?;
-        Ok(rows.iter().map(scan_task_summary).collect())
+
+        let mut by_id: HashMap<String, TaskSummary> = HashMap::with_capacity(rows.len());
+        for row in &rows {
+            let summary = scan_task_summary(row);
+            by_id.insert(summary.id.clone(), summary);
+        }
+
+        let mut out = Vec::with_capacity(ranked.len());
+        for r in ranked {
+            if let Some(mut summary) = by_id.remove(&r.task_id) {
+                summary.effective_priority = Some(r.effective_priority);
+                summary.critical_path_depth = Some(r.critical_path_depth);
+                summary.unblocks_count = Some(r.direct_unblocks_count);
+                out.push(summary);
+            }
+        }
+        Ok(out)
     }
 
     pub async fn task_detail(&self, id: &str, note_limit: i64) -> Result<TaskDetail, StoreError> {
@@ -605,6 +621,7 @@ impl Store {
         let recently_closed: Vec<TaskSummary> = closed_rows.iter().map(scan_task_summary).collect();
         let active_dispatches = load_active_dispatches_tx(&tx).await?;
         let stuck_scheduled_tasks = load_stuck_scheduled_tasks_tx(&tx).await?;
+        let thrashing_tasks = load_active_thrashing_tasks_tx(&tx).await?;
         let pending_cleanups = load_pending_cleanups_tx(&tx).await?;
         let awaiting_attestation = load_awaiting_attestation_tasks_tx(&tx).await?;
         let active_review_loops = load_review_loop_summaries_tx(&tx, false).await?;
@@ -628,6 +645,7 @@ impl Store {
             active_review_loops,
             active_dispatches,
             stuck_scheduled_tasks,
+            thrashing_tasks,
             pending_cleanups_count: pending_cleanups.len(),
             pending_cleanups,
             overdue_handoffs,
@@ -1434,7 +1452,164 @@ fn scan_task_summary(row: &Row) -> TaskSummary {
         updated_at: format_system_time_rfc3339(updated_at),
         closed_at: closed_at.map(format_system_time_rfc3339),
         close_verdict_kind,
+        effective_priority: None,
+        critical_path_depth: None,
+        unblocks_count: None,
     }
+}
+
+/// Loads all non-closed tasks (plus optionally one specific closed task such as
+/// the task being closed right now) and their `blocks` edges inside an active
+/// transaction to construct a [`TaskDag`].
+pub(crate) async fn load_task_dag_tx(
+    tx: &Transaction<'_>,
+    now: SystemTime,
+    include_task_id: Option<&str>,
+) -> Result<TaskDag, StoreError> {
+    let task_rows = if let Some(tid) = include_task_id {
+        tx.query(
+            "SELECT id, status, priority, task_kind, repo, parent_id, \
+                    (claimed_by <> '' AND (claim_expires_at IS NULL OR claim_expires_at > $1)) AS claimed, \
+                    (held_at IS NOT NULL AND (hold_until IS NULL OR hold_until > $1)) AS held, \
+                    created_at \
+             FROM qm.tasks \
+             WHERE status <> 'closed' OR id = $2",
+            &[&now, &tid],
+        )
+        .await
+    } else {
+        tx.query(
+            "SELECT id, status, priority, task_kind, repo, parent_id, \
+                    (claimed_by <> '' AND (claim_expires_at IS NULL OR claim_expires_at > $1)) AS claimed, \
+                    (held_at IS NOT NULL AND (hold_until IS NULL OR hold_until > $1)) AS held, \
+                    created_at \
+             FROM qm.tasks \
+             WHERE status <> 'closed'",
+            &[&now],
+        )
+        .await
+    }
+    .map_err(|source| StoreError::Query {
+        context: "load tasks for TaskDag",
+        source,
+    })?;
+
+    let mut nodes = Vec::with_capacity(task_rows.len());
+    for row in &task_rows {
+        let status_raw: String = row.get(1);
+        let kind_raw: String = row.get(3);
+        let created_at: SystemTime = row.get(8);
+        nodes.push(DagTaskNode {
+            id: row.get(0),
+            status: TaskStatus::parse(&status_raw).unwrap_or(TaskStatus::Open),
+            priority: row.get(2),
+            task_kind: TaskKind::parse(&kind_raw).unwrap_or(TaskKind::Task),
+            repo: row.get(4),
+            parent_id: row.get(5),
+            claimed: row.get(6),
+            held: row.get(7),
+            created_at: format_system_time_rfc3339(created_at),
+        });
+    }
+
+    let edge_rows = tx
+        .query(
+            "SELECT d.task_id, d.depends_on_task_id, d.depends_on_external \
+             FROM qm.task_dependencies d \
+             JOIN qm.tasks t ON t.id = d.task_id \
+             WHERE d.dep_type = 'blocks' AND t.status <> 'closed'",
+            &[],
+        )
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "load blocks edges for TaskDag",
+            source,
+        })?;
+
+    let mut edges = Vec::with_capacity(edge_rows.len());
+    for row in &edge_rows {
+        edges.push(DagBlockEdge {
+            task_id: row.get(0),
+            depends_on_task_id: row.get(1),
+            depends_on_external: row.get(2),
+        });
+    }
+
+    Ok(TaskDag::build(nodes, &edges))
+}
+
+/// Loads the latest `task.thrashing` alert per non-closed task where the alert
+/// has not been superseded by a newer `task.closed`, `task.submitted`, or
+/// `task.status_changed` event.
+pub(crate) async fn load_active_thrashing_tasks_tx(
+    tx: &Transaction<'_>,
+) -> Result<Vec<TaskThrashAlert>, StoreError> {
+    let rows = tx
+        .query(
+            "SELECT DISTINCT ON (e.entity_id) \
+                    e.entity_id, e.event_id, e.payload::text, e.created_at \
+             FROM qm.events e \
+             JOIN qm.tasks t ON t.id = e.entity_id \
+             WHERE e.entity_type = 'task' \
+               AND e.kind = $1 \
+               AND t.status <> 'closed' \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM qm.events newer \
+                   WHERE newer.entity_type = 'task' \
+                     AND newer.entity_id = e.entity_id \
+                     AND newer.seq > e.seq \
+                     AND newer.kind IN ('task.closed', 'task.submitted', 'task.status_changed', 'review.verdict') \
+               ) \
+             ORDER BY e.entity_id ASC, e.seq DESC",
+            &[&EVENT_TASK_THRASHING],
+        )
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "load active thrashing task alerts",
+            source,
+        })?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let task_id: String = row.get(0);
+        let event_id: String = row.get(1);
+        let payload_raw: String = row.get(2);
+        let created_at: SystemTime = row.get(3);
+        let payload: Value = serde_json::from_str(&payload_raw).unwrap_or(Value::Null);
+        let reason_code = payload
+            .get("reason_code")
+            .and_then(Value::as_str)
+            .unwrap_or("thrash_loop_detected")
+            .to_string();
+        let summary = payload
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("worker thrashing detected by hook loop guard")
+            .to_string();
+        let tool_calls_total = payload
+            .get("tool_calls_total")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let consecutive_failures = payload
+            .get("consecutive_failures")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32;
+        out.push(TaskThrashAlert {
+            task_id,
+            reason_code,
+            summary,
+            tool_calls_total,
+            consecutive_failures,
+            event_id,
+            detected_at: format_system_time_rfc3339(created_at),
+        });
+    }
+    out.sort_by(|a, b| {
+        b.detected_at
+            .cmp(&a.detected_at)
+            .then_with(|| a.task_id.cmp(&b.task_id))
+    });
+    Ok(out)
 }
 
 fn scan_task_hold(row: Row) -> TaskHold {

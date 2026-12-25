@@ -4,9 +4,10 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+futures-util = "0.3"
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "time"] }
 qm-core = { path = "../qm-core" }
 qm-herdr = { path = "../qm-herdr" }
 qm-store = { path = "../qm-store" }

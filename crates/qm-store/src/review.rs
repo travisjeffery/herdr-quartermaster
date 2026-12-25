@@ -11,8 +11,8 @@ use qm_core::{
     RequestReviewOutcome, RequestReviewResult, ReviewAskInput, ReviewAskResult, ReviewFinding,
     ReviewLoop, ReviewLoopStatus, ReviewLoopSummary, ReviewRound, ReviewVerdict,
     ReviewVerdictInput, ReviewVerdictResult, TaskNote, TaskStatus, DEFAULT_REVIEWER_ROLE,
-    ESCALATION_AWAITING_ATTESTATION, EVENT_MESSAGE_SENT, EVENT_REVIEW_ESCALATED,
-    EVENT_REVIEW_REQUESTED, EVENT_REVIEW_VERDICT, MESSAGE_MAX_BODY_CHARS,
+    DEFAULT_REVIEW_MAX_ROUNDS, ESCALATION_AWAITING_ATTESTATION, EVENT_MESSAGE_SENT,
+    EVENT_REVIEW_ESCALATED, EVENT_REVIEW_REQUESTED, EVENT_REVIEW_VERDICT, MESSAGE_MAX_BODY_CHARS,
     MESSAGE_MAX_DEFAULT_CHARS, MSG_KIND_REVIEW_QUESTION, MSG_KIND_TELL, MSG_STATE_OPEN,
     QUESTION_MIN_WITHIN_SECS, REVIEW_QUESTION_DEFAULT_ACTION, REVIEW_QUESTION_DEFAULT_WITHIN_SECS,
     REVIEW_QUESTION_MAX_WITHIN_SECS, REVIEW_STATE_CAN_MERGE, REVIEW_STATE_CHANGES_REQUESTED,
@@ -228,11 +228,17 @@ impl WriteStore {
 
         let effective_max_rounds = match (existing.as_ref(), input.max_rounds, input.reset) {
             (Some(_), Some(cap), true) => cap,
-            (Some(lp), None, true) => lp.max_rounds,
+            (Some(lp), None, true) => {
+                if lp.max_rounds > 0 {
+                    lp.max_rounds
+                } else {
+                    DEFAULT_REVIEW_MAX_ROUNDS
+                }
+            }
             (Some(lp), Some(cap), false) if lp.max_rounds == 0 => cap,
             (Some(lp), _, false) => lp.max_rounds,
             (None, Some(cap), _) => cap,
-            (None, None, _) => 0,
+            (None, None, _) => DEFAULT_REVIEW_MAX_ROUNDS,
         };
 
         let next_round: i32 = match &existing {

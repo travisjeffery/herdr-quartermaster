@@ -9,23 +9,25 @@ use qm_core::{
     validate_lease_purpose, validate_lease_ttl, ClaimState, ClaimTaskInput, Clock, CreateTaskInput,
     DomainError, DomainEvent, Event, HoldState, IdSource, ImportReport, Lease, LeaseAcquireInput,
     LeaseOutcome, LeaseReleaseInput, LeaseRenewInput, LeaseResult, LeaseState, RandomIdSource,
-    SchemaStatus, SetHoldInput, SystemClock, TaskAggregate, TaskCommand, TaskDetail, TaskHold,
-    TaskNote, TaskStatus, UnclaimTaskInput, VersionedEnvelope, DEFAULT_TASK_ISSUE_TYPE,
-    DEFAULT_TASK_PRIORITY, DEP_BLOCKS, ENVELOPE_VERSION, EVENT_MESSAGE_WITHDRAWN,
-    EXTERNAL_DEP_PREFIX, LEASE_END_RELEASED, LEASE_END_TTL, LEASE_STATE_EXPIRED, LEASE_STATE_HELD,
-    LEASE_STATE_RELEASED, LEASE_TTL_DEFAULT_SECS, MSG_KIND_FILE_CLAIM, MSG_STATE_GRANTED,
-    MSG_STATE_WITHDRAWN, TASK_ID_ATTEMPTS, TASK_KIND_DEFAULT,
+    SchemaStatus, SetHoldInput, SystemClock, TaskAggregate, TaskCommand, TaskDag, TaskDetail,
+    TaskHold, TaskNote, TaskStatus, TaskThrashAlert, UnclaimTaskInput, VersionedEnvelope,
+    DEFAULT_TASK_ISSUE_TYPE, DEFAULT_TASK_PRIORITY, DEP_BLOCKS, ENVELOPE_VERSION,
+    EVENT_MESSAGE_WITHDRAWN, EVENT_TASK_THRASHING, EXTERNAL_DEP_PREFIX, LEASE_END_RELEASED,
+    LEASE_END_TTL, LEASE_STATE_EXPIRED, LEASE_STATE_HELD, LEASE_STATE_RELEASED,
+    LEASE_TTL_DEFAULT_SECS, MSG_KIND_FILE_CLAIM, MSG_STATE_GRANTED, MSG_STATE_WITHDRAWN,
+    TASK_ID_ATTEMPTS, TASK_KIND_DEFAULT,
 };
 use serde_json::{json, Value};
 use tokio_postgres::error::SqlState;
-use tokio_postgres::{Config as PgConfig, NoTls, Transaction};
+use tokio_postgres::{Config as PgConfig, IsolationLevel, NoTls, Transaction};
 
 use crate::error::{LeaseHeldInfo, StoreError};
 use crate::import;
 use crate::migrate::{read_schema_status_from_client, run_migrations, validate_schema_status};
 use crate::store::{
     fetch_events, fetch_hold, fetch_holds, fetch_leases, fetch_note_by_seq, fetch_notes,
-    fetch_show_lease, fetch_task_detail, scan_lease, ConnectConfig,
+    fetch_show_lease, fetch_task_detail, load_active_thrashing_tasks_tx, load_task_dag_tx,
+    scan_lease, ConnectConfig,
 };
 
 const LEASE_ACQUIRE_IDEM_FAMILY: &str = "lease_acquire";
@@ -1748,6 +1750,183 @@ impl WriteStore {
         })?;
 
         Ok(result)
+    }
+
+    /// Expires all currently `held` leases whose `expires_at <= now` inside one
+    /// transaction, recording canonical `lease.expired` events.
+    pub async fn expire_overdue_leases(
+        &self,
+        actor: &str,
+        now: Option<SystemTime>,
+    ) -> Result<Vec<Lease>, StoreError> {
+        let actor = actor.trim().to_string();
+        let now = truncate_to_micros(now.unwrap_or_else(|| self.now()));
+
+        let mut client = self.get_conn().await?;
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "begin expire_overdue_leases transaction",
+                source,
+            })?;
+
+        let rows = tx
+            .query(
+                "UPDATE qm.leases \
+                 SET state = $1, ended_at = expires_at, end_reason = $2, updated_at = $3 \
+                 WHERE state = $4 AND expires_at <= $3 \
+                 RETURNING resource, lease_id, holder_task_id, fencing, state, purpose, ttl_seconds, \
+                           acquired_at, expires_at, renewed_at, ended_at, end_reason, actor, updated_at",
+                &[&LEASE_STATE_EXPIRED, &LEASE_END_TTL, &now, &LEASE_STATE_HELD],
+            )
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "expire overdue leases",
+                source,
+            })?;
+
+        let mut expired = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let lease = scan_lease(row);
+            append_event_tx(
+                &tx,
+                "lease.expired",
+                "lease",
+                &lease.resource,
+                &actor,
+                &lease_event_payload(&lease, None, None),
+                now,
+            )
+            .await?;
+            expired.push(lease);
+        }
+
+        tx.commit().await.map_err(|source| StoreError::Query {
+            context: "commit expire_overdue_leases transaction",
+            source,
+        })?;
+
+        Ok(expired)
+    }
+
+    /// Records a deduplicated `task.thrashing` event emitted by the hook loop
+    /// guard when a worker repeats the same failing tool call without progress
+    /// or exceeds its tool-call budget.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_task_thrashing(
+        &self,
+        task_id: &str,
+        reason_code: &str,
+        summary: &str,
+        tool_calls_total: u64,
+        consecutive_failures: u32,
+        actor: &str,
+        now: Option<SystemTime>,
+    ) -> Result<String, StoreError> {
+        let task_id = require_task_id(task_id, "task id")?;
+        let reason_code = reason_code.trim();
+        let summary = summary.trim();
+        if reason_code.is_empty() || summary.is_empty() {
+            return Err(DomainError::InvalidInput(
+                "thrashing reason_code and summary are required".to_string(),
+            )
+            .into());
+        }
+        let actor = actor.trim();
+        let now = truncate_to_micros(now.unwrap_or_else(|| self.now()));
+
+        let mut client = self.get_conn().await?;
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "begin record_task_thrashing transaction",
+                source,
+            })?;
+
+        let exists = tx
+            .query_opt("SELECT status FROM qm.tasks WHERE id = $1", &[&task_id])
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "check task exists for record_task_thrashing",
+                source,
+            })?;
+        let Some(row) = exists else {
+            tx.rollback().await.ok();
+            return Err(StoreError::TaskNotFound(task_id));
+        };
+        let status: String = row.get(0);
+        if status == "closed" {
+            tx.rollback().await.ok();
+            return Err(StoreError::InvalidTransition(format!(
+                "cannot record thrashing alert on closed task {task_id}"
+            )));
+        }
+
+        let event_id = append_event_tx(
+            &tx,
+            EVENT_TASK_THRASHING,
+            "task",
+            &task_id,
+            actor,
+            &json!({
+                "reason_code": reason_code,
+                "summary": summary,
+                "tool_calls_total": tool_calls_total,
+                "consecutive_failures": consecutive_failures,
+            }),
+            now,
+        )
+        .await?;
+
+        tx.commit().await.map_err(|source| StoreError::Query {
+            context: "commit record_task_thrashing transaction",
+            source,
+        })?;
+        Ok(event_id)
+    }
+
+    /// Builds the in-memory [`TaskDag`] evaluated at `now`.
+    pub async fn load_task_dag_at(&self, now: SystemTime) -> Result<TaskDag, StoreError> {
+        let now = truncate_to_micros(now);
+        let mut client = self.get_conn().await?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "begin load_task_dag transaction",
+                source,
+            })?;
+        let dag = load_task_dag_tx(&tx, now, None).await?;
+        tx.commit().await.map_err(|source| StoreError::Query {
+            context: "commit load_task_dag transaction",
+            source,
+        })?;
+        Ok(dag)
+    }
+
+    /// Lists active thrashing alerts on non-closed tasks.
+    pub async fn list_thrashing_tasks(&self) -> Result<Vec<TaskThrashAlert>, StoreError> {
+        let mut client = self.get_conn().await?;
+        let tx = client
+            .build_transaction()
+            .read_only(true)
+            .start()
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "begin list_thrashing_tasks transaction",
+                source,
+            })?;
+        let alerts = load_active_thrashing_tasks_tx(&tx).await?;
+        tx.commit().await.map_err(|source| StoreError::Query {
+            context: "commit list_thrashing_tasks transaction",
+            source,
+        })?;
+        Ok(alerts)
     }
 }
 

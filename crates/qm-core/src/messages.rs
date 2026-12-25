@@ -849,7 +849,21 @@ pub fn render_hook_output(
     event: HookEvent,
     result: &SteerDrainResult,
 ) -> HookRenderOutput {
-    if result.items.is_empty() {
+    render_hook_output_with_warning(client, event, result, None)
+}
+
+/// Renders the harness-specific JSON stdout payload for `(client, event)`,
+/// optionally combining a local loop-guard warning (`[QUARTERMASTER LOOP GUARD]`)
+/// with any drained sibling messages.
+pub fn render_hook_output_with_warning(
+    client: HookClient,
+    event: HookEvent,
+    result: &SteerDrainResult,
+    loop_guard_warning: Option<&str>,
+) -> HookRenderOutput {
+    let warning = loop_guard_warning.map(str::trim).filter(|s| !s.is_empty());
+
+    if result.items.is_empty() && warning.is_none() {
         return render_hook_noop(client, event);
     }
 
@@ -858,9 +872,24 @@ pub fn render_hook_output(
             let urgent: Vec<SteerItem> =
                 result.items.iter().filter(|i| i.urgent).cloned().collect();
             if urgent.is_empty() {
+                if let Some(warn) = warning {
+                    let payload = serde_json::json!({
+                        "decision": "deny",
+                        "reason": warn,
+                    });
+                    return HookRenderOutput {
+                        stdout: Some(payload.to_string()),
+                        denied: true,
+                        injected: true,
+                    };
+                }
                 return render_hook_noop(client, event);
             }
-            let text = render_steer_context(&urgent);
+            let mut text = render_steer_context(&urgent);
+            if let Some(warn) = warning {
+                text.push_str("\n\n");
+                text.push_str(warn);
+            }
             let payload = serde_json::json!({
                 "decision": "deny",
                 "reason": text,
@@ -877,7 +906,11 @@ pub fn render_hook_output(
             if urgent.is_empty() {
                 return render_hook_noop(client, event);
             }
-            let text = render_steer_context(&urgent);
+            let mut text = render_steer_context(&urgent);
+            if let Some(warn) = warning {
+                text.push_str("\n\n");
+                text.push_str(warn);
+            }
             let payload = serde_json::json!({
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
@@ -892,7 +925,16 @@ pub fn render_hook_output(
             }
         }
         (HookClient::Claude | HookClient::Codex, HookEvent::PostToolUse) => {
-            let text = render_steer_context(&result.items);
+            let mut text = render_steer_context(&result.items);
+            if let Some(warn) = warning {
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(warn);
+            }
+            if text.is_empty() {
+                return render_hook_noop(client, event);
+            }
             let payload = serde_json::json!({
                 "hookSpecificOutput": {
                     "hookEventName": "PostToolUse",
@@ -906,7 +948,16 @@ pub fn render_hook_output(
             }
         }
         (HookClient::Agy, HookEvent::PreInvocation) => {
-            let text = render_steer_context(&result.items);
+            let mut text = render_steer_context(&result.items);
+            if let Some(warn) = warning {
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(warn);
+            }
+            if text.is_empty() {
+                return render_hook_noop(client, event);
+            }
             let payload = serde_json::json!({
                 "injectSteps": [
                     {

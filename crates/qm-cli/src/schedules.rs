@@ -6,8 +6,8 @@ use qm_store::{
     agent_name_for_task, classify_worker_pane_status,
     has_current_round_ready_for_verification_note, has_current_round_submission, parse_rfc3339_utc,
     reviewer_agent_name_for_task, ActiveScheduledTaskRecord, DispatchMode, DomainError, QmConfig,
-    RecordScheduleStuckInput, ReviewLoop, ScheduledPaneState, WriteStore, DEFAULT_REVIEWER_ROLE,
-    REVIEW_STATE_CHANGES_REQUESTED,
+    RecordScheduleStuckInput, ReviewLoop, ScheduledPaneState, TaskThrashAlert, WriteStore,
+    DEFAULT_REVIEWER_ROLE, REVIEW_STATE_CHANGES_REQUESTED,
 };
 use serde::Serialize;
 
@@ -148,13 +148,22 @@ async fn reconcile_locked(
     readiness: ReadinessPolicy,
 ) -> Result<ScheduleReconcileReport, CliError> {
     let tasks = writer.list_active_scheduled_tasks().await?;
+    let thrashing_alerts = writer.list_thrashing_tasks().await.unwrap_or_default();
+    let thrash_by_task: std::collections::HashMap<&str, &TaskThrashAlert> = thrashing_alerts
+        .iter()
+        .map(|a| (a.task_id.as_str(), a))
+        .collect();
     let mut items = Vec::with_capacity(tasks.len());
     let mut reviews_started = 0usize;
     let mut stuck_count = 0usize;
     let mut alerts_recorded = 0usize;
 
     for task in &tasks {
-        let item = reconcile_one_task(writer, cfg, state_dir, herdr, req, readiness, task).await?;
+        let thrash = thrash_by_task.get(task.id.as_str()).copied();
+        let item = reconcile_single_scheduled_task(
+            writer, cfg, state_dir, herdr, req, readiness, task, thrash,
+        )
+        .await?;
         match item.action {
             ScheduleReconcileAction::ReviewStarted => reviews_started += 1,
             ScheduleReconcileAction::StuckAlerted
@@ -180,7 +189,8 @@ async fn reconcile_locked(
     })
 }
 
-async fn reconcile_one_task(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn reconcile_single_scheduled_task(
     writer: &WriteStore,
     cfg: &QmConfig,
     state_dir: &Path,
@@ -188,6 +198,7 @@ async fn reconcile_one_task(
     req: &ScheduleReconcileRequest,
     readiness: ReadinessPolicy,
     task: &ActiveScheduledTaskRecord,
+    thrashing: Option<&TaskThrashAlert>,
 ) -> Result<ScheduleReconcileItem, CliError> {
     // 1. Open / blocked / needs_me statuses are handled directly without
     //    assuming a live worker pane.
@@ -417,6 +428,21 @@ async fn reconcile_one_task(
 
     match worker_state {
         ScheduledPaneState::Working => {
+            // Even when Herdr reports `working`, surface a hook-detected
+            // stall/thrash loop immediately instead of hiding infinite loops.
+            if let Some(alert) = thrashing {
+                let summary = format!("worker thrashing detected: {}", alert.summary);
+                return record_stuck_item(
+                    writer,
+                    req,
+                    task,
+                    "worker_thrashing",
+                    &summary,
+                    Some(worker_state.as_str()),
+                    review_loop.as_ref().map(|l| l.current_round),
+                )
+                .await;
+            }
             if !req.dry_run {
                 let _ = writer
                     .clear_schedule_stuck_if_active(&task.id, &req.actor, "worker_working", None)
@@ -1117,6 +1143,7 @@ worktree = false
             active_review_loops: Vec::new(),
             active_dispatches: Vec::new(),
             stuck_scheduled_tasks: vec![stuck.clone()],
+            thrashing_tasks: Vec::new(),
             pending_cleanups_count: 0,
             pending_cleanups: Vec::new(),
             overdue_handoffs: Vec::new(),
