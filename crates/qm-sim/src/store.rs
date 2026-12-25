@@ -624,6 +624,8 @@ impl SimStore {
             duration_ms: 5,
             actor: actor.to_string(),
             review_round: None,
+            cwd: String::new(),
+            receipt_sha256: String::new(),
             event_id,
             recorded_at: format_system_time_rfc3339(now),
         };

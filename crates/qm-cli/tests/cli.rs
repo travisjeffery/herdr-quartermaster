@@ -360,7 +360,7 @@ port = 5432
         }
         let init_json: Value =
             serde_json::from_slice(&init_out.stdout).map_err(|e| e.to_string())?;
-        if init_json["max_version"] != 5 {
+        if init_json["max_version"] != 6 {
             return Err(format!("unexpected init json: {init_json}"));
         }
 
@@ -7880,7 +7880,7 @@ async fn ready_cli_verify_projections_and_cleanup_sweep_lock_via_cli() {
             .expect("spawn quartermaster-rs")
     };
 
-    // 1. init applies migrations 1..=5.
+    // 1. init applies migrations 1..=6.
     let init = run(&["init", "--json"]);
     assert!(
         init.status.success(),
@@ -7888,7 +7888,7 @@ async fn ready_cli_verify_projections_and_cleanup_sweep_lock_via_cli() {
         String::from_utf8_lossy(&init.stderr)
     );
     let init_json: Value = serde_json::from_slice(&init.stdout).expect("valid init json");
-    assert_eq!(init_json["max_version"], json!(5));
+    assert_eq!(init_json["max_version"], json!(6));
 
     // 2. Create ready task, externally blocked task, and claimed task via CLI.
     let c_ready = run(&[
@@ -8924,6 +8924,319 @@ async fn sprint4_reconcile_decisions_dag_and_hook_loop_guard_e2e() {
     assert_eq!(rec_json["locked"], true);
     assert_eq!(rec_json["concurrency"], 4);
     assert_eq!(rec_json["thrashing_detected"], 1);
+
+    let _ = fs::remove_dir_all(&tmp);
+    let _ = admin
+        .execute("SELECT pg_advisory_unlock($1)", &[&CLI_TEST_LOCK_KEY])
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sprint5_frontier_cli_receipts_handoff_trace_eval_and_candidates() {
+    let Some((host, user)) =
+        scratch_socket_or_skip("sprint5_frontier_cli_receipts_handoff_trace_eval_and_candidates")
+    else {
+        return;
+    };
+    if !ensure_database(&host, &user, DEFAULT_CLI_TEST_DB)
+        .await
+        .expect("ensure cli test database")
+    {
+        eprintln!(
+            "skipping sprint5_frontier_cli_receipts_handoff_trace_eval_and_candidates: cannot connect to {host}"
+        );
+        return;
+    }
+
+    let mut admin_cfg = PgConfig::new();
+    admin_cfg
+        .host(&host)
+        .user(&user)
+        .dbname(DEFAULT_CLI_TEST_DB);
+    let (admin, conn) = admin_cfg.connect(NoTls).await.expect("connect admin");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    admin
+        .execute("SELECT pg_advisory_lock($1)", &[&CLI_TEST_LOCK_KEY])
+        .await
+        .expect("acquire cli test lock");
+    admin
+        .batch_execute("DROP SCHEMA IF EXISTS qm CASCADE;")
+        .await
+        .expect("drop qm schema");
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp = std::env::temp_dir().join(format!("qm-cli-sprint5-{}-{nanos}", std::process::id()));
+    let repo_dir = tmp.join("demo-repo");
+    let state_dir = tmp.join("state");
+    fs::create_dir_all(&repo_dir).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+
+    // Initialize a real git repo for `--capture` and `exec --receipt`.
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.com"]);
+    fs::write(repo_dir.join("main.rs"), "fn main() {}\n").unwrap();
+    git(&["add", "main.rs"]);
+    git(&["commit", "-m", "initial"]);
+
+    let cfg_path = tmp.join("config.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            "herdr_socket = \"{}\"\n[repos]\ndemo = \"{}\"\n",
+            tmp.join("absent.sock").display(),
+            repo_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_quartermaster-rs");
+    let run_cli = |args: &[&str], stdin_str: Option<&str>| -> std::process::Output {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.args(args)
+            .env("QM_PG_SOCKET", &host)
+            .env("QM_PG_USER", &user)
+            .env("QM_PG_DB", DEFAULT_CLI_TEST_DB)
+            .env("QM_CONFIG", &cfg_path)
+            .env("QM_STATE_DIR", &state_dir)
+            .env_remove("QUARTERMASTER_TASK")
+            .env_remove("QM_SESSION_TOKEN")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if stdin_str.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        let mut child = cmd.spawn().expect("spawn cli");
+        if let Some(s) = stdin_str {
+            use std::io::Write;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(s.as_bytes())
+                .unwrap();
+        }
+        child.wait_with_output().unwrap()
+    };
+
+    assert!(run_cli(&["init"], None).status.success());
+
+    let created: Value = serde_json::from_slice(
+        &run_cli(
+            &[
+                "create",
+                "Sprint 5 CLI task",
+                "--repo",
+                "demo",
+                "--acceptance",
+                "- Command receipt passes",
+                "--json",
+            ],
+            None,
+        )
+        .stdout,
+    )
+    .unwrap();
+    let tid = created["id"].as_str().unwrap().to_string();
+
+    // 1. T3.1: `exec --receipt` records a cryptographic receipt & `receipts` reads/verifies it.
+    let exec_out = run_cli(
+        &[
+            "exec",
+            "--task",
+            &tid,
+            "--receipt",
+            "--cwd",
+            &repo_dir.to_string_lossy(),
+            "--actor",
+            "claude",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "echo frontier-ok",
+        ],
+        None,
+    );
+    assert!(
+        exec_out.status.success(),
+        "exec --receipt failed: {}",
+        String::from_utf8_lossy(&exec_out.stderr)
+    );
+    let exec_json: Value = serde_json::from_slice(&exec_out.stdout).unwrap();
+    let art_id = exec_json["artifact"]["artifact_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(art_id.starts_with("art-"));
+    assert_eq!(exec_json["passed"], true);
+    assert_eq!(exec_json["head_sha"].as_str().unwrap().len(), 40);
+
+    let list_rec = run_cli(&["receipts", &tid, "--json"], None);
+    assert!(list_rec.status.success());
+    let recs: Value = serde_json::from_slice(&list_rec.stdout).unwrap();
+    assert_eq!(recs.as_array().unwrap().len(), 1);
+    assert_eq!(recs[0]["artifact_id"], art_id);
+
+    let single_rec = run_cli(&["receipts", &art_id], None);
+    assert!(single_rec.status.success());
+    let single_txt = String::from_utf8_lossy(&single_rec.stdout);
+    assert!(single_txt.contains("VERIFIED"));
+
+    // 2. T3.4: `msg handoff --capture --failing-test ... --receipt ...` captures WIP git state.
+    fs::write(
+        repo_dir.join("main.rs"),
+        "fn main() { println!(\"wip\"); }\n",
+    )
+    .unwrap();
+    let ho_out = run_cli(
+        &[
+            "msg",
+            "handoff",
+            &tid,
+            "Captured WIP state",
+            "--proven",
+            "builds cleanly",
+            "--unproven",
+            "edge test pending",
+            "--stopped",
+            "main.rs:1",
+            "--worktree",
+            &repo_dir.to_string_lossy(),
+            "--capture",
+            "--failing-test",
+            "edge_test",
+            "--receipt",
+            &art_id,
+            "--no-doorbell",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        ho_out.status.success(),
+        "msg handoff --capture failed: {}",
+        String::from_utf8_lossy(&ho_out.stderr)
+    );
+    let ho_json: Value = serde_json::from_slice(&ho_out.stdout).unwrap();
+    let ho_id = ho_json["message"]["id"].as_str().unwrap().to_string();
+    assert!(ho_json["message"]["metadata"]["diffstat"]
+        .as_str()
+        .unwrap()
+        .contains("main.rs"));
+    assert!(ho_json["message"]["metadata"]["wip_patch"]
+        .as_str()
+        .unwrap()
+        .contains("println!(\"wip\")"));
+    assert_eq!(
+        ho_json["message"]["metadata"]["failing_tests"][0],
+        "edge_test"
+    );
+    assert_eq!(ho_json["message"]["metadata"]["receipt_ids"][0], art_id);
+
+    let ho_show = run_cli(&["msg", "show", &ho_id], None);
+    assert!(ho_show.status.success());
+    let ho_show_txt = String::from_utf8_lossy(&ho_show.stdout);
+    assert!(ho_show_txt.contains("Failing:  edge_test"));
+    assert!(ho_show_txt.contains("WIP Patch: sha256="));
+
+    // 3. T3.1: `close --eval --require-receipts` rejects prose source and accepts bound `art-...` receipt!
+    let prose_eval = r#"{"criteria":[{"criterion":"Command receipt passes","status":"passed","evidence":"trust me","source":"terminal"}]}"#;
+    let close_bad = run_cli(
+        &[
+            "close",
+            &tid,
+            "--eval",
+            "-",
+            "--require-receipts",
+            "--actor",
+            "verifier",
+        ],
+        Some(prose_eval),
+    );
+    assert!(!close_bad.status.success());
+
+    let bound_eval = format!(
+        r#"{{"criteria":[{{"criterion":"Command receipt passes","status":"passed","evidence":"sh echoed frontier-ok","source":"{art_id}"}}]}}"#
+    );
+    let close_ok = run_cli(
+        &[
+            "close",
+            &tid,
+            "--eval",
+            "-",
+            "--require-receipts",
+            "--actor",
+            "verifier",
+            "--json",
+        ],
+        Some(&bound_eval),
+    );
+    assert!(
+        close_ok.status.success(),
+        "close --eval --require-receipts failed: {}",
+        String::from_utf8_lossy(&close_ok.stderr)
+    );
+    let close_json: Value = serde_json::from_slice(&close_ok.stdout).unwrap();
+    assert_eq!(close_json["closed"], true);
+    assert_eq!(
+        close_json["verdict"]["evidence"]["bound_artifacts"][0]["artifact_id"],
+        art_id
+    );
+
+    // 4. T3.3: `trace --format jsonl`, `trace --format otel`, and `eval --format json`.
+    let trace_jsonl = run_cli(&["trace", &tid, "--format", "jsonl"], None);
+    assert!(trace_jsonl.status.success());
+    let jlines: Vec<&str> = std::str::from_utf8(&trace_jsonl.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert!(jlines.len() >= 3);
+    for l in &jlines {
+        let v: Value = serde_json::from_str(l).unwrap();
+        assert_eq!(v["trace_id"].as_str().unwrap().len(), 32);
+    }
+
+    let trace_otel = run_cli(&["trace", &tid, "--format", "otel"], None);
+    assert!(trace_otel.status.success());
+    let otel_json: Value = serde_json::from_slice(&trace_otel.stdout).unwrap();
+    assert!(
+        otel_json["resourceSpans"][0]["scopeSpans"][0]["spans"]
+            .as_array()
+            .unwrap()
+            .len()
+            >= 3
+    );
+
+    let eval_out = run_cli(&["eval", "--repo", "demo", "--format", "json"], None);
+    assert!(eval_out.status.success());
+    let eval_json: Value = serde_json::from_slice(&eval_out.stdout).unwrap();
+    assert_eq!(eval_json["tasks_total"], 1);
+    assert_eq!(eval_json["tasks_closed"], 1);
+    assert_eq!(eval_json["total_command_receipts"], 1);
+
+    // 5. T3.2: `candidates status --json` succeeds cleanly on read-only Store.
+    let cand_status = run_cli(&["candidates", "status", "--all", "--json"], None);
+    assert!(cand_status.status.success());
+    assert!(serde_json::from_slice::<Value>(&cand_status.stdout)
+        .unwrap()
+        .is_array());
 
     let _ = fs::remove_dir_all(&tmp);
     let _ = admin

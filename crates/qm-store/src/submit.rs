@@ -5,12 +5,14 @@
 use std::time::SystemTime;
 
 use qm_core::{
-    authorize_submit_with_session, criteria_digest, enumerate_criteria, evaluation_context_digest,
-    extract_evidence_pointers, format_system_time_rfc3339, hash_session_token, require_head_sha,
+    authorize_submit_with_session, compute_evidence_receipt_sha256, criteria_digest,
+    enumerate_criteria, evaluation_context_digest, extract_evidence_pointers,
+    format_system_time_rfc3339, hash_session_token, is_valid_artifact_id, require_head_sha,
     require_task_id, truncate_snippet, truncate_to_micros, DispatchSession, DomainError,
-    EvidenceArtifact, EvidenceArtifactKind, RecordEvidenceArtifactInput, SessionRole,
-    SubmitTaskInput, TaskNote, TaskSubmission, EVENT_REVIEW_GATE_FAILED, EVENT_REVIEW_GATE_PASSED,
-    EVENT_TASK_SUBMITTED, MAX_ARTIFACT_SNIPPET_BYTES,
+    EvidenceArtifact, EvidenceArtifactKind, EvidencePointers, RecordEvidenceArtifactInput,
+    SessionRole, SubmitTaskInput, TaskNote, TaskSubmission, EVENT_COMMAND_RECEIPT,
+    EVENT_REVIEW_GATE_FAILED, EVENT_REVIEW_GATE_PASSED, EVENT_TASK_SUBMITTED,
+    MAX_ARTIFACT_SNIPPET_BYTES,
 };
 use serde_json::json;
 use tokio_postgres::{IsolationLevel, Row, Transaction};
@@ -74,6 +76,31 @@ impl Store {
             source,
         })?;
         Ok(artifacts)
+    }
+
+    /// Reads one evidence artifact by its `art-<12 hex>` identifier.
+    pub async fn get_evidence_artifact(
+        &self,
+        artifact_id: &str,
+    ) -> Result<EvidenceArtifact, StoreError> {
+        let artifact_id = require_artifact_id(artifact_id)?;
+        let mut client = self.get_conn().await?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "begin get_evidence_artifact transaction",
+                source,
+            })?;
+        let art = load_evidence_artifact_by_id_tx(&tx, &artifact_id).await?;
+        tx.commit().await.map_err(|source| StoreError::Query {
+            context: "commit get_evidence_artifact transaction",
+            source,
+        })?;
+        art.ok_or_else(|| StoreError::NotFound(format!("evidence artifact {artifact_id}")))
     }
 
     /// Resolves a raw `QM_SESSION_TOKEN` by looking up its SHA-256 hash in
@@ -160,6 +187,31 @@ impl WriteStore {
             source,
         })?;
         Ok(artifacts)
+    }
+
+    /// Reads one evidence artifact by its `art-<12 hex>` identifier.
+    pub async fn get_evidence_artifact(
+        &self,
+        artifact_id: &str,
+    ) -> Result<EvidenceArtifact, StoreError> {
+        let artifact_id = require_artifact_id(artifact_id)?;
+        let mut client = self.get_conn().await?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "begin get_evidence_artifact transaction",
+                source,
+            })?;
+        let art = load_evidence_artifact_by_id_tx(&tx, &artifact_id).await?;
+        tx.commit().await.map_err(|source| StoreError::Query {
+            context: "commit get_evidence_artifact transaction",
+            source,
+        })?;
+        art.ok_or_else(|| StoreError::NotFound(format!("evidence artifact {artifact_id}")))
     }
 
     /// Resolves a raw `QM_SESSION_TOKEN` by looking up its SHA-256 hash.
@@ -279,7 +331,7 @@ impl WriteStore {
 
         let criteria = enumerate_criteria(&acceptance_criteria);
         let crit_digest = criteria_digest(&criteria)?;
-        let ptrs = extract_evidence_pointers(&notes);
+        let ptrs = load_evidence_pointers_tx(&tx, &task_id, &notes).await?;
         let ctx_digest = evaluation_context_digest(&title, &description, &criteria, &ptrs)?;
 
         let submission_id = self.next_protocol_id("sub")?;
@@ -413,11 +465,29 @@ impl WriteStore {
 
         let artifact_id = self.next_protocol_id("art")?;
         let event_id = self.next_protocol_id("evt")?;
-        let event_kind = if input.passed {
-            EVENT_REVIEW_GATE_PASSED
-        } else {
-            EVENT_REVIEW_GATE_FAILED
+        let event_kind = match input.kind {
+            EvidenceArtifactKind::CommandReceipt => EVENT_COMMAND_RECEIPT,
+            EvidenceArtifactKind::ReviewGate => {
+                if input.passed {
+                    EVENT_REVIEW_GATE_PASSED
+                } else {
+                    EVENT_REVIEW_GATE_FAILED
+                }
+            }
         };
+        let cwd = input.cwd.trim();
+        let receipt_sha256 = compute_evidence_receipt_sha256(
+            &artifact_id,
+            &task_id,
+            input.kind,
+            &head_sha,
+            command,
+            &input.argv,
+            input.exit_code,
+            input.passed,
+            &input.stdout_sha256,
+            &input.stderr_sha256,
+        )?;
 
         let payload = json!({
             "artifact_id": artifact_id,
@@ -430,6 +500,8 @@ impl WriteStore {
             "passed": input.passed,
             "stdout_sha256": input.stdout_sha256,
             "stderr_sha256": input.stderr_sha256,
+            "receipt_sha256": receipt_sha256,
+            "cwd": cwd,
             "duration_ms": duration_ms,
             "review_round": input.review_round,
         });
@@ -445,11 +517,13 @@ impl WriteStore {
             "INSERT INTO qm.evidence_artifacts ( \
                  artifact_id, task_id, kind, gate_name, head_sha, command, \
                  argv_json, exit_code, passed, stdout_sha256, stderr_sha256, \
-                 output_snippet, duration_ms, actor, review_round, event_id, recorded_at \
+                 output_snippet, duration_ms, actor, review_round, cwd, receipt_sha256, \
+                 event_id, recorded_at \
              ) VALUES ( \
                  $1, $2, $3, $4, $5, $6, \
                  $7::text::jsonb, $8, $9, $10, $11, \
-                 $12, $13, $14, $15, $16, $17 \
+                 $12, $13, $14, $15, $16, $17, \
+                 $18, $19 \
              )",
             &[
                 &artifact_id,
@@ -467,6 +541,8 @@ impl WriteStore {
                 &duration_ms,
                 &actor,
                 &input.review_round,
+                &cwd,
+                &receipt_sha256,
                 &event_id,
                 &now,
             ],
@@ -498,6 +574,8 @@ impl WriteStore {
             duration_ms,
             actor: actor.to_string(),
             review_round: input.review_round,
+            cwd: cwd.to_string(),
+            receipt_sha256,
             event_id,
             recorded_at: format_system_time_rfc3339(now),
         })
@@ -549,7 +627,38 @@ pub(crate) async fn lookup_session_token_tx(
             source,
         })?;
     let Some(row) = row else {
-        return Ok(None);
+        // Fallback: check speculative multi-candidate worker sessions (`qm.candidates`).
+        let cand = tx
+            .query_opt(
+                "SELECT c.candidate_id, c.task_id, c.agent_kind, c.state, t.claim_fencing \
+                 FROM qm.candidates c \
+                 JOIN qm.tasks t ON t.id = c.task_id \
+                 WHERE c.session_token_hash = $1",
+                &[&hash],
+            )
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "resolve candidate hashed session token",
+                source,
+            })?;
+        let Some(cand) = cand else {
+            return Ok(None);
+        };
+        let cand_state: String = cand.get(3);
+        let mapped_state = match cand_state.as_str() {
+            "launching" => "launching",
+            "running" | "gate_passed" | "winner" => "active",
+            _ => "detached",
+        };
+        return Ok(Some(DispatchSession {
+            dispatch_event_id: cand.get(0),
+            task_id: cand.get(1),
+            role: SessionRole::Worker,
+            actor: cand.get(2),
+            claim_fencing: cand.get(4),
+            review_round: None,
+            state: mapped_state.to_string(),
+        }));
     };
     let role_raw: String = row.get(2);
     let role = if role_raw.is_empty() {
@@ -590,6 +699,64 @@ pub(crate) async fn load_latest_submission_tx(
     Ok(row.map(|r| scan_submission_row(&r)))
 }
 
+fn require_artifact_id(id: &str) -> Result<String, DomainError> {
+    let trimmed = id.trim();
+    if !is_valid_artifact_id(trimmed) {
+        return Err(DomainError::InvalidInput(format!(
+            "evidence artifact id {trimmed:?} must match ^art-[0-9a-f]{{12}}$"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Extracts evidence pointers from `notes` and augments them with recorded
+/// `command_receipt` artifact IDs for `task_id` (ordered deterministically) so
+/// `evaluation_context_digest` binds to command receipts identically across
+/// `prime`, `submit`, `close`, `verdicts`, and `catchup`.
+pub(crate) async fn load_evidence_pointers_tx(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    notes: &[TaskNote],
+) -> Result<EvidencePointers, StoreError> {
+    let mut ptrs = extract_evidence_pointers(notes);
+    let rows = tx
+        .query(
+            "SELECT artifact_id FROM qm.evidence_artifacts \
+             WHERE task_id = $1 AND kind = 'command_receipt' \
+             ORDER BY recorded_at ASC, artifact_id ASC",
+            &[&task_id],
+        )
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "load command receipt IDs for evidence pointers",
+            source,
+        })?;
+    ptrs.artifact_ids = rows.into_iter().map(|r| r.get(0)).collect();
+    Ok(ptrs)
+}
+
+pub(crate) async fn load_evidence_artifact_by_id_tx(
+    tx: &Transaction<'_>,
+    artifact_id: &str,
+) -> Result<Option<EvidenceArtifact>, StoreError> {
+    let row = tx
+        .query_opt(
+            "SELECT artifact_id, task_id, kind, gate_name, head_sha, command, \
+                    argv_json::text, exit_code, passed, stdout_sha256, stderr_sha256, \
+                    output_snippet, duration_ms, actor, review_round, cwd, receipt_sha256, \
+                    event_id, recorded_at \
+             FROM qm.evidence_artifacts \
+             WHERE artifact_id = $1",
+            &[&artifact_id],
+        )
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "load evidence artifact by id",
+            source,
+        })?;
+    row.as_ref().map(scan_artifact_row).transpose()
+}
+
 pub(crate) async fn load_evidence_artifacts_tx(
     tx: &Transaction<'_>,
     task_id: &str,
@@ -601,7 +768,8 @@ pub(crate) async fn load_evidence_artifacts_tx(
         tx.query(
             "SELECT artifact_id, task_id, kind, gate_name, head_sha, command, \
                     argv_json::text, exit_code, passed, stdout_sha256, stderr_sha256, \
-                    output_snippet, duration_ms, actor, review_round, event_id, recorded_at \
+                    output_snippet, duration_ms, actor, review_round, cwd, receipt_sha256, \
+                    event_id, recorded_at \
              FROM qm.evidence_artifacts \
              WHERE task_id = $1 AND head_sha = $2 \
              ORDER BY recorded_at DESC, artifact_id DESC \
@@ -613,7 +781,8 @@ pub(crate) async fn load_evidence_artifacts_tx(
         tx.query(
             "SELECT artifact_id, task_id, kind, gate_name, head_sha, command, \
                     argv_json::text, exit_code, passed, stdout_sha256, stderr_sha256, \
-                    output_snippet, duration_ms, actor, review_round, event_id, recorded_at \
+                    output_snippet, duration_ms, actor, review_round, cwd, receipt_sha256, \
+                    event_id, recorded_at \
              FROM qm.evidence_artifacts \
              WHERE task_id = $1 \
              ORDER BY recorded_at DESC, artifact_id DESC \
@@ -651,7 +820,7 @@ fn scan_artifact_row(row: &Row) -> Result<EvidenceArtifact, StoreError> {
     let kind = EvidenceArtifactKind::parse(&kind_raw)?;
     let argv_raw: String = row.get(6);
     let argv: Vec<String> = serde_json::from_str(&argv_raw).unwrap_or_default();
-    let recorded_at: SystemTime = row.get(16);
+    let recorded_at: SystemTime = row.get(18);
     Ok(EvidenceArtifact {
         artifact_id: row.get(0),
         task_id: row.get(1),
@@ -668,7 +837,9 @@ fn scan_artifact_row(row: &Row) -> Result<EvidenceArtifact, StoreError> {
         duration_ms: row.get(12),
         actor: row.get(13),
         review_round: row.get(14),
-        event_id: row.get(15),
+        cwd: row.get(15),
+        receipt_sha256: row.get(16),
+        event_id: row.get(17),
         recorded_at: format_system_time_rfc3339(recorded_at),
     })
 }

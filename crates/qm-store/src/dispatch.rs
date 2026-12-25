@@ -2,14 +2,14 @@ use std::time::{Duration, SystemTime};
 
 use qm_core::{
     advisory_lock_id, criteria_digest, enumerate_criteria, evaluation_context_digest,
-    extract_evidence_pointers, format_system_time_rfc3339, require_task_id,
-    sort_prime_dependencies, transition_task, truncate_to_micros, validate_claim_ttl,
-    ActiveDispatch, AttachDispatchResult, ClaimTaskInput, DepType, DispatchFailureRecord,
-    DispatchFailureSummary, DispatchMode, DispatchRecord, DispatchRetrySummary, DomainError,
-    DomainEvent, PrimeData, PrimeDependency, RecordDispatchAttachInput, RecordDispatchFailureInput,
-    RecordDispatchInput, TaskClaim, TaskCommand, TaskDetail, TaskHold, TaskKind, TaskNote,
-    TaskRelationSummary, TaskStatus, WorkerIdentity, DEFAULT_PRIME_CHILDREN_LIMIT, DEP_BLOCKS,
-    EVENT_TASK_DISPATCHED, EVENT_TASK_DISPATCH_ATTACHED, EVENT_TASK_DISPATCH_FAILED,
+    format_system_time_rfc3339, require_task_id, sort_prime_dependencies, transition_task,
+    truncate_to_micros, validate_claim_ttl, ActiveDispatch, AttachDispatchResult, ClaimTaskInput,
+    DepType, DispatchFailureRecord, DispatchFailureSummary, DispatchMode, DispatchRecord,
+    DispatchRetrySummary, DomainError, DomainEvent, PrimeData, PrimeDependency,
+    RecordDispatchAttachInput, RecordDispatchFailureInput, RecordDispatchInput, TaskClaim,
+    TaskCommand, TaskDetail, TaskHold, TaskKind, TaskNote, TaskRelationSummary, TaskStatus,
+    WorkerIdentity, DEFAULT_PRIME_CHILDREN_LIMIT, DEP_BLOCKS, EVENT_TASK_DISPATCHED,
+    EVENT_TASK_DISPATCH_ATTACHED, EVENT_TASK_DISPATCH_FAILED,
 };
 use serde_json::{json, Value};
 use tokio_postgres::{IsolationLevel, Transaction};
@@ -25,7 +25,9 @@ use crate::projections::{
 use crate::review::load_review_loop_tx;
 use crate::schedules::load_active_schedule_alert_tx;
 use crate::store::{fetch_task_detail, Store};
-use crate::submit::{load_evidence_artifacts_tx, load_latest_submission_tx};
+use crate::submit::{
+    load_evidence_artifacts_tx, load_evidence_pointers_tx, load_latest_submission_tx,
+};
 use crate::write::{
     append_event_tx, append_event_with_seq_tx, load_task_aggregate_for_update_tx,
     persist_task_aggregate_tx, WriteStore,
@@ -1332,7 +1334,7 @@ pub(crate) async fn fetch_task_prime_data(
     let total_notes = all_notes.len() as i64;
     let criteria = enumerate_criteria(&acceptance_criteria);
     let crit_digest = criteria_digest(&criteria)?;
-    let evidence_pointers = extract_evidence_pointers(&all_notes);
+    let evidence_pointers = load_evidence_pointers_tx(&tx, &task_id, &all_notes).await?;
     let context_digest =
         evaluation_context_digest(&title, &description, &criteria, &evidence_pointers)?;
 

@@ -5,6 +5,7 @@
 //! No Postgres, tokio, or filesystem I/O lives here; `qm-store` and
 //! `qm-herdr` are the I/O edges that depend on `qm-core`.
 
+pub mod candidates;
 pub mod cleanup;
 pub mod close;
 pub mod config;
@@ -26,6 +27,19 @@ pub mod state;
 pub mod submit;
 pub mod telemetry;
 pub mod time;
+pub mod trace;
+
+pub use candidates::{
+    candidate_agent_name, candidate_branch_name, comparative_reviewer_agent_name,
+    is_valid_candidate_id, is_valid_candidate_run_id, resolve_candidate_slots,
+    validate_candidate_count, CandidateCleanupItem, CandidateEntry, CandidateRun,
+    CandidateRunState, CandidateSlotSpec, CandidateState, CreateCandidateRunInput,
+    RecordCandidateGateInput, RecordCandidateInput, SelectCandidateWinnerInput,
+    EVENT_CANDIDATE_CLEANED, EVENT_CANDIDATE_DISPATCHED, EVENT_CANDIDATE_GATED,
+    EVENT_CANDIDATE_REVIEW_STARTED, EVENT_CANDIDATE_RUN_FAILED, EVENT_CANDIDATE_RUN_STARTED,
+    EVENT_CANDIDATE_SELECTED, MAX_CANDIDATES, MIN_CANDIDATES, QM_CANDIDATE_ID_ENV,
+    QM_CANDIDATE_INDEX_ENV, QM_CANDIDATE_RUN_ENV,
+};
 
 pub use cleanup::{
     evaluate_cleanup_worker_teardown, format_cleanup_note, format_grace_duration,
@@ -86,19 +100,21 @@ pub use messages::{
     project_effective_state, render_hook_noop, render_hook_output, render_hook_output_with_warning,
     render_steer_context, require_message_id, validate_message_text, validate_within_bounds,
     ActiveFileClaim, AnswerMessageInput, AskQuestionInput, BroadcastInput, DoorbellOutcome,
-    FileClaimInput, FileClaimResult, HandoffInput, HookClient, HookEvent, HookRenderOutput,
-    InboxDirtyLevel, InterfaceProposalInput, Message, PickupHandoffInput, PrimeSiblingInbox,
-    ReleaseFileClaimInput, SendTellInput, SettleMessagesReport, SiblingActivityItem,
-    SteerDrainResult, SteerItem, BROADCAST_DEFAULT_TTL_SECS, BROADCAST_MAX_TTL_SECS,
-    BROADCAST_MIN_TTL_SECS, BROADCAST_NOTE_PREFIX, DEFAULT_PRIME_SIBLING_LIMIT,
-    EVENT_MESSAGE_ACKNOWLEDGED, EVENT_MESSAGE_ANSWERED, EVENT_MESSAGE_DEFAULTED,
-    EVENT_MESSAGE_EXPIRED, EVENT_MESSAGE_HOOK_DELIVERED, EVENT_MESSAGE_PICKED_UP,
-    EVENT_MESSAGE_SENT, EVENT_MESSAGE_WITHDRAWN, FILE_CLAIM_DEFAULT_TTL_SECS,
-    FILE_CLAIM_MAX_PATH_CHARS, HANDOFF_DEFAULT_WITHIN_SECS, HANDOFF_MAX_WITHIN_SECS,
-    INBOX_DIRTY_DIR_NAME, INBOX_DIRTY_NORMAL, INBOX_DIRTY_URGENT, MESSAGE_MAX_ANSWER_CHARS,
-    MESSAGE_MAX_BODY_CHARS, MESSAGE_MAX_DEFAULT_CHARS, MSG_KIND_BROADCAST, MSG_KIND_FILE_CLAIM,
-    MSG_KIND_HANDOFF, MSG_KIND_INTERFACE_PROPOSAL, MSG_KIND_QUESTION, MSG_KIND_REVIEW_QUESTION,
-    MSG_KIND_TELL, MSG_META_ANSWER_HOOK_DELIVERED_BY_TASK, MSG_META_ANSWER_URGENT,
+    FileClaimInput, FileClaimResult, HandoffCheckpoint, HandoffInput, HandoffResumeStatus,
+    HookClient, HookEvent, HookRenderOutput, InboxDirtyLevel, InterfaceProposalInput, Message,
+    PickupHandoffInput, PrimeSiblingInbox, ReleaseFileClaimInput, SendTellInput,
+    SettleMessagesReport, SiblingActivityItem, SteerDrainResult, SteerItem,
+    BROADCAST_DEFAULT_TTL_SECS, BROADCAST_MAX_TTL_SECS, BROADCAST_MIN_TTL_SECS,
+    BROADCAST_NOTE_PREFIX, DEFAULT_PRIME_SIBLING_LIMIT, EVENT_MESSAGE_ACKNOWLEDGED,
+    EVENT_MESSAGE_ANSWERED, EVENT_MESSAGE_DEFAULTED, EVENT_MESSAGE_EXPIRED,
+    EVENT_MESSAGE_HOOK_DELIVERED, EVENT_MESSAGE_PICKED_UP, EVENT_MESSAGE_SENT,
+    EVENT_MESSAGE_WITHDRAWN, FILE_CLAIM_DEFAULT_TTL_SECS, FILE_CLAIM_MAX_PATH_CHARS,
+    HANDOFF_DEFAULT_WITHIN_SECS, HANDOFF_MAX_DIFFSTAT_BYTES, HANDOFF_MAX_LIST_ITEMS,
+    HANDOFF_MAX_WIP_PATCH_BYTES, HANDOFF_MAX_WITHIN_SECS, INBOX_DIRTY_DIR_NAME, INBOX_DIRTY_NORMAL,
+    INBOX_DIRTY_URGENT, MESSAGE_MAX_ANSWER_CHARS, MESSAGE_MAX_BODY_CHARS,
+    MESSAGE_MAX_DEFAULT_CHARS, MSG_KIND_BROADCAST, MSG_KIND_FILE_CLAIM, MSG_KIND_HANDOFF,
+    MSG_KIND_INTERFACE_PROPOSAL, MSG_KIND_QUESTION, MSG_KIND_REVIEW_QUESTION, MSG_KIND_TELL,
+    MSG_META_ANSWER_HOOK_DELIVERED_BY_TASK, MSG_META_ANSWER_URGENT,
     MSG_META_HOOK_DELIVERED_BY_TASK, MSG_META_URGENT, MSG_STATE_ACKNOWLEDGED, MSG_STATE_ANSWERED,
     MSG_STATE_DEFAULTED, MSG_STATE_EXPIRED, MSG_STATE_GRANTED, MSG_STATE_OPEN, MSG_STATE_PICKED_UP,
     MSG_STATE_WITHDRAWN, QUESTION_DEFAULT_WITHIN_SECS, QUESTION_MAX_WITHIN_SECS,
@@ -176,10 +192,12 @@ pub use state::{
     TaskTransition, TransitionError, VerdictKind, ROUTE_RESULT_OPERATOR_CLOSED,
 };
 pub use submit::{
-    has_current_round_submission, is_valid_artifact_id, is_valid_submission_id, truncate_snippet,
+    compute_evidence_receipt_sha256, extract_artifact_id_ref, has_current_round_submission,
+    is_valid_artifact_id, is_valid_submission_id, truncate_snippet,
+    validate_criterion_artifact_bindings, verify_evidence_artifact_receipt, BoundEvidenceArtifact,
     EvidenceArtifact, EvidenceArtifactKind, GateSuiteReport, RecordEvidenceArtifactInput,
-    SubmitTaskInput, TaskSubmission, EVENT_REVIEW_GATE_FAILED, EVENT_REVIEW_GATE_PASSED,
-    EVENT_TASK_SUBMITTED, MAX_ARTIFACT_SNIPPET_BYTES,
+    SubmitTaskInput, TaskSubmission, EVENT_COMMAND_RECEIPT, EVENT_REVIEW_GATE_FAILED,
+    EVENT_REVIEW_GATE_PASSED, EVENT_TASK_SUBMITTED, MAX_ARTIFACT_SNIPPET_BYTES,
 };
 pub use telemetry::{
     evaluate_hook_telemetry, hash_tool_call, parse_hook_stdin_sample, should_probe_git_progress,
@@ -191,4 +209,10 @@ pub use telemetry::{
 pub use time::{
     format_system_time_rfc3339, parse_duration_seconds, parse_rfc3339_utc,
     parse_timestamp_or_duration, truncate_to_micros,
+};
+pub use trace::{
+    build_task_trace, deterministic_span_id, deterministic_trace_id, evaluate_replay_corpus,
+    render_trace_jsonl, render_trace_otel_json, replay_task_metrics, AgentModelRoi,
+    ReplayEvalReport, RepoEvalSummary, SpanStatus, TaskReplayMetrics, TaskTrace, TaskTraceInput,
+    TraceSpan, TraceTaskInfo,
 };

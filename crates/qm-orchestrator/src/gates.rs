@@ -271,6 +271,7 @@ pub async fn run_pre_review_gates(
                     duration_ms,
                     actor: req.actor.to_string(),
                     review_round: req.review_round,
+                    cwd: wt.to_string_lossy().to_string(),
                     now: None,
                 })
                 .await?;
@@ -309,6 +310,7 @@ pub async fn run_pre_review_gates(
                 duration_ms: out.duration_ms,
                 actor: req.actor.to_string(),
                 review_round: req.review_round,
+                cwd: req.review_workdir.to_string_lossy().to_string(),
                 now: None,
             })
             .await?;
@@ -359,6 +361,7 @@ pub async fn run_pre_review_gates(
                 duration_ms: out.duration_ms,
                 actor: req.actor.to_string(),
                 review_round: req.review_round,
+                cwd: req.review_workdir.to_string_lossy().to_string(),
                 now: None,
             })
             .await?;

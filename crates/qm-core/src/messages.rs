@@ -87,6 +87,13 @@ pub const MESSAGE_MAX_DEFAULT_CHARS: usize = 2_000;
 pub const MESSAGE_MAX_ANSWER_CHARS: usize = 8_000;
 pub const FILE_CLAIM_MAX_PATH_CHARS: usize = 500;
 
+/// Maximum raw WIP patch size (64 KiB) captured in a rich handoff artifact.
+pub const HANDOFF_MAX_WIP_PATCH_BYTES: usize = 64 * 1024;
+/// Maximum diffstat size (8 KiB) captured in a rich handoff artifact.
+pub const HANDOFF_MAX_DIFFSTAT_BYTES: usize = 8 * 1024;
+/// Maximum number of untracked files or failing test names captured in a handoff.
+pub const HANDOFF_MAX_LIST_ITEMS: usize = 100;
+
 /// Maximum number of active broadcasts or sibling activity items surfaced in `prime`.
 pub const DEFAULT_PRIME_SIBLING_LIMIT: i64 = 12;
 
@@ -475,6 +482,112 @@ pub struct FileClaimResult {
     pub path: String,
 }
 
+/// Rich checkpoint state optionally captured into a `handoff` message's
+/// metadata (T3.4) so `dispatch --from-handoff <msg-id>` can bootstrap a
+/// continuation pane directly from the exact stopping point.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HandoffCheckpoint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diffstat: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub untracked_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wip_patch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wip_patch_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub wip_patch_truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing_tests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receipt_ids: Vec<String>,
+}
+
+impl HandoffCheckpoint {
+    pub fn is_empty(&self) -> bool {
+        self.branch.is_none()
+            && self.head_sha.is_none()
+            && self.worktree_path.is_none()
+            && self.diffstat.is_none()
+            && self.untracked_files.is_empty()
+            && self.wip_patch.is_none()
+            && self.failing_tests.is_empty()
+            && self.receipt_ids.is_empty()
+    }
+
+    /// Extracts rich checkpoint metadata from a `handoff` [`Message`].
+    pub fn from_message(msg: &Message) -> Option<Self> {
+        if msg.kind != MessageKind::Handoff {
+            return None;
+        }
+        let meta = msg.metadata.as_object()?;
+        let opt_str = |key: &str| {
+            meta.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        };
+        let str_list = |key: &str| -> Vec<String> {
+            meta.get(key)
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        Some(Self {
+            branch: opt_str("branch"),
+            head_sha: opt_str("head_sha"),
+            worktree_path: opt_str("worktree_path"),
+            diffstat: meta
+                .get("diffstat")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(ToString::to_string),
+            untracked_files: str_list("untracked_files"),
+            wip_patch: meta
+                .get("wip_patch")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            wip_patch_sha256: opt_str("wip_patch_sha256"),
+            wip_patch_truncated: meta
+                .get("wip_patch_truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            failing_tests: str_list("failing_tests"),
+            receipt_ids: str_list("receipt_ids"),
+        })
+    }
+}
+
+/// Summary of how a handoff checkpoint was applied to a continuation worktree
+/// during `dispatch --from-handoff <msg-id>`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HandoffResumeStatus {
+    pub handoff_message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_head_sha: Option<String>,
+    pub wip_patch_applied: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub wip_patch_note: String,
+    pub picked_up: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct HandoffInput {
     pub to_task_id: String,
@@ -487,6 +600,7 @@ pub struct HandoffInput {
     pub branch: Option<String>,
     pub head_sha: Option<String>,
     pub worktree_path: Option<String>,
+    pub checkpoint: Option<HandoffCheckpoint>,
     pub within_seconds: Option<i64>,
     pub urgent: bool,
     pub now: Option<SystemTime>,

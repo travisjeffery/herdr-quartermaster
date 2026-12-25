@@ -6,6 +6,7 @@
 
 mod cleanup;
 mod dispatch;
+mod frontier;
 mod herdr_metadata;
 mod messages;
 mod reconcile;
@@ -15,7 +16,7 @@ mod schedules;
 mod store_ops;
 
 use std::fs;
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal, Read, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
@@ -23,8 +24,14 @@ use std::time::{Duration, SystemTime};
 use clap::{Parser, Subcommand};
 use cleanup::{execute_cleanup_sweep, execute_cleanup_task, run_post_close_cleanup, CleanupStore};
 use dispatch::{
-    execute_dispatch, execute_dispatch_attach, execute_focus, AttachDispatchRequest, CliError,
-    DispatchRequest, GitWorktreePreparer,
+    execute_dispatch, execute_dispatch_attach, execute_dispatch_with_options, execute_focus,
+    AttachDispatchRequest, CliError, DispatchOptions, DispatchRequest, GitWorktreePreparer,
+};
+use frontier::{
+    render_candidate_dispatch_brief, render_candidate_evaluate_report, render_candidate_run_detail,
+    render_candidate_runs_list, render_candidate_select_report, render_comparative_review_brief,
+    render_evidence_artifact_detail, render_evidence_artifacts_list, render_exec_receipt_output,
+    render_multi_candidate_report, render_replay_eval_report_text, render_task_trace_text,
 };
 use herdr_metadata::{
     execute_herdr_sort, execute_herdr_sync, refresh_prime_pane_best_effort,
@@ -37,26 +44,35 @@ use messages::{
     execute_propose_interface, execute_release_file_claim, execute_send_tell,
     read_inbox_dirty_snapshot, sync_inbox_dirty_after_drain,
 };
-use qm_herdr::{inspect_git_worktree_state_async, SocketHerdrBackend};
+use qm_herdr::{
+    capture_handoff_git_snapshot_async, inspect_git_worktree_state_async, ReadinessPolicy,
+    SocketHerdrBackend,
+};
 use qm_orchestrator::{
-    ReconcileConfig, WatchConfig, DEFAULT_RECONCILE_ACTION_TIMEOUT, DEFAULT_RECONCILE_CONCURRENCY,
+    execute_candidate_evaluate_and_review, execute_candidate_select_and_cleanup,
+    execute_command_with_receipt, execute_multi_candidate_dispatch, load_enriched_task_trace,
+    run_offline_replay_eval, CandidateEvaluateRequest, CommandGateRunner, ExecReceiptRequest,
+    GitCandidateWorktreePreparer, MultiCandidateDispatchRequest, ReconcileConfig, WatchConfig,
+    DEFAULT_EXEC_TIMEOUT, DEFAULT_RECONCILE_ACTION_TIMEOUT, DEFAULT_RECONCILE_CONCURRENCY,
     DEFAULT_WATCH_DEBOUNCE, DEFAULT_WATCH_POLL_INTERVAL,
 };
 use qm_store::{
     build_evaluation_skeleton, check_config, default_config_path, default_schedules_dir,
-    default_state_dir, is_valid_head_sha, is_valid_task_status, load_config_from_path,
-    parse_attestation_json, parse_cleanup_idle_grace, parse_duration_seconds,
-    parse_evaluation_json, parse_timestamp_or_duration, resolve_repo_path, resolve_worktree_root,
+    default_state_dir, is_valid_artifact_id, is_valid_head_sha, is_valid_task_status,
+    load_config_from_path, parse_attestation_json, parse_cleanup_idle_grace,
+    parse_duration_seconds, parse_evaluation_json, parse_rfc3339_utc, parse_timestamp_or_duration,
+    render_trace_jsonl, render_trace_otel_json, resolve_repo_path, resolve_worktree_root,
     validate_writable_status, AnswerDecisionInput, AnswerMessageInput, AskQuestionInput,
     AttestCloseInput, BroadcastInput, ClaimTaskInput, CleanupTrigger, CloseResult, ConnectConfig,
-    CreateTaskInput, DispatchMode, DomainError, EvaluateCloseInput, FileClaimInput, HandoffInput,
-    HookClient, HookEvent, InterfaceProposalInput, LeaseAcquireInput, LeaseReleaseInput,
-    LeaseRenewInput, OperatorCloseInput, PickupHandoffInput, QmConfig, ReleaseFileClaimInput,
-    ReviewAskInput, ReviewVerdictInput, SendTellInput, SetHoldInput, Store, StoreError,
-    SubmitTaskInput, TaskCleanupReport, TaskListFilter, UnclaimTaskInput, WeakCriteriaCloseInput,
-    WeakCriteriaInput, WithdrawDecisionInput, WorkerIdentity, WriteStore, DEFAULT_PG_DB,
-    DEFAULT_PRIME_BUDGET_CHARS, DEFAULT_PRIME_NOTES_LIMIT, DEFAULT_REVIEWER_ROLE,
-    MAX_CLOSE_INPUT_BYTES, QM_CONFIG_ENV, QM_SESSION_TOKEN_ENV, QM_WORKER_TASK_ENV,
+    CreateTaskInput, DispatchMode, DomainError, EvaluateCloseInput, FileClaimInput,
+    HandoffCheckpoint, HandoffInput, HookClient, HookEvent, InterfaceProposalInput,
+    LeaseAcquireInput, LeaseReleaseInput, LeaseRenewInput, OperatorCloseInput, PickupHandoffInput,
+    QmConfig, ReleaseFileClaimInput, ReviewAskInput, ReviewVerdictInput,
+    SelectCandidateWinnerInput, SendTellInput, SetHoldInput, Store, StoreError, SubmitTaskInput,
+    TaskCleanupReport, TaskListFilter, UnclaimTaskInput, WeakCriteriaCloseInput, WeakCriteriaInput,
+    WithdrawDecisionInput, WorkerIdentity, WriteStore, DEFAULT_PG_DB, DEFAULT_PRIME_BUDGET_CHARS,
+    DEFAULT_PRIME_NOTES_LIMIT, DEFAULT_REVIEWER_ROLE, MAX_CLOSE_INPUT_BYTES, QM_CONFIG_ENV,
+    QM_SESSION_TOKEN_ENV, QM_WORKER_TASK_ENV,
 };
 use reconcile::{execute_reconcile_once, execute_reconcile_watch, render_reconcile_pass_report};
 use render::{
@@ -334,6 +350,9 @@ enum Command {
         /// Actor recorded on the verdict/evaluation (default: $QUARTERMASTER_ACTOR or OS user)
         #[arg(long)]
         actor: Option<String>,
+        /// Require every `passed` criterion's `source` to cite a verified passing `art-...` receipt in `qm.evidence_artifacts`
+        #[arg(long = "require-receipts")]
+        require_receipts: bool,
     },
     /// Show close verdicts, evaluation history, and pending attestation state for a task (read-only)
     Verdicts {
@@ -388,6 +407,18 @@ enum Command {
         /// Maximum number of recent notes included in the dispatched prime brief
         #[arg(long, default_value_t = DEFAULT_PRIME_NOTES_LIMIT)]
         notes_limit: i64,
+        /// Speculative multi-candidate dispatch: fan out N (2..=8) isolated worktrees under this task
+        #[arg(long, value_name = "N", conflicts_with_all = ["attach", "verify", "from_handoff"])]
+        candidates: Option<usize>,
+        /// Optional per-candidate agent kinds (repeatable or comma-separated; cycles across --candidates N)
+        #[arg(long = "candidate-agent", requires = "candidates")]
+        candidate_agents: Vec<String>,
+        /// Optional per-candidate model overrides (repeatable or comma-separated; cycles across --candidates N)
+        #[arg(long = "candidate-model", requires = "candidates")]
+        candidate_models: Vec<String>,
+        /// Bootstrap continuation pane from a recorded handoff artifact (`msg-<12 hex>`)
+        #[arg(long = "from-handoff", value_name = "MSG_ID", conflicts_with_all = ["attach", "candidates"])]
+        from_handoff: Option<String>,
     },
     /// Resolve a task to its recorded Herdr dispatch and focus it (with --json, reports without focusing)
     Focus {
@@ -482,6 +513,140 @@ enum Command {
     Decision {
         #[command(subcommand)]
         action: DecisionCommand,
+    },
+    /// Execute a command directly and optionally record a cryptographic receipt in `qm.evidence_artifacts` (T3.1)
+    Exec {
+        /// Task identifier (defaults to $QUARTERMASTER_TASK when omitted)
+        #[arg(long)]
+        task: Option<String>,
+        /// Persist a cryptographic command receipt (`art-<12 hex>`) into `qm.evidence_artifacts`
+        #[arg(long)]
+        receipt: bool,
+        /// Optional 40-char git HEAD override (auto-resolved from cwd when omitted)
+        #[arg(long)]
+        head: Option<String>,
+        /// Optional logical label / gate name for the receipt
+        #[arg(long = "gate-name", default_value = "")]
+        gate_name: String,
+        /// Working directory to execute the command in (defaults to current directory)
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Command execution timeout duration (e.g. 5m, 30s; default: 10m)
+        #[arg(long)]
+        timeout: Option<String>,
+        /// Actor recorded on the evidence artifact (default: $QUARTERMASTER_ACTOR or OS user)
+        #[arg(long)]
+        actor: Option<String>,
+        /// Command and arguments to execute (passed after `--`)
+        #[arg(required = true, last = true, num_args = 1..)]
+        argv: Vec<String>,
+    },
+    /// Inspect recorded evidence artifacts for a task or verify one receipt by `art-<12 hex>` ID (read-only)
+    #[command(visible_alias = "evidence")]
+    Receipts {
+        /// Task identifier (`t-...`) or single evidence artifact ID (`art-<12 hex>`)
+        target: String,
+        /// Optional 40-char git HEAD filter when listing by task
+        #[arg(long)]
+        head: Option<String>,
+        /// Maximum number of artifacts to return when listing by task
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
+    },
+    /// Manage speculative multi-candidate runs: gate filtering, comparative review, winner selection & cleanup (T3.2)
+    Candidates {
+        #[command(subcommand)]
+        action: CandidatesCommand,
+    },
+    /// Emit a structured OpenTelemetry / JSONL task execution trace from `qm.events` + hook telemetry (T3.3)
+    Trace {
+        /// Task identifier
+        id: String,
+        /// Output format: `text`, `jsonl`, or `otel` (OTLP/JSON)
+        #[arg(long, default_value = "text")]
+        format: String,
+        /// Optional file path to write the trace output to
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+    },
+    /// Run the offline replay evaluation harness over historical tasks, reviews, verdicts, and hook telemetry (T3.3)
+    Eval {
+        /// Optional repository key filter
+        #[arg(long)]
+        repo: Option<String>,
+        /// Only include tasks updated since this RFC 3339 timestamp or lookback duration (e.g. 7d, 30d)
+        #[arg(long)]
+        since: Option<String>,
+        /// Maximum number of tasks to replay (default: 500)
+        #[arg(long, default_value_t = 500)]
+        limit: i64,
+        /// Output format: `text`, `json`, or `jsonl`
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CandidatesCommand {
+    /// Run deterministic conformance gates on candidates and dispatch a single comparative reviewer over passing candidates
+    #[command(visible_alias = "review")]
+    Evaluate {
+        /// Task identifier
+        id: String,
+        /// Reviewer role label (default: reviewer)
+        #[arg(long = "reviewer-role", default_value = DEFAULT_REVIEWER_ROLE)]
+        reviewer_role: String,
+        /// Agent kind override for comparative reviewer
+        #[arg(long = "agent", visible_alias = "kind")]
+        agent: Option<String>,
+        /// Model override for comparative reviewer
+        #[arg(long)]
+        model: Option<String>,
+        /// Filter candidates through gates without launching a comparative reviewer pane
+        #[arg(long)]
+        no_dispatch: bool,
+        /// Skip deterministic conformance gates
+        #[arg(long)]
+        skip_gates: bool,
+        /// Focus the comparative reviewer pane in Herdr
+        #[arg(long)]
+        focus: bool,
+        /// Maximum recent task notes included in comparative review brief
+        #[arg(long, default_value_t = DEFAULT_PRIME_NOTES_LIMIT)]
+        notes_limit: i64,
+        /// Actor performing gate evaluation
+        #[arg(long)]
+        actor: Option<String>,
+    },
+    /// Select one winning candidate and automatically clean up losing candidates' panes and worktrees
+    Select {
+        /// Task identifier
+        id: String,
+        /// Winning candidate ID (`cand-<12 hex>`)
+        candidate_id: String,
+        /// Reason this candidate was selected
+        #[arg(short = 'r', long, default_value = "", allow_hyphen_values = true)]
+        reason: String,
+        /// Allow selecting a candidate that failed deterministic conformance gates
+        #[arg(long)]
+        force: bool,
+        /// Skip automatic cleanup of losing candidates' panes and worktrees
+        #[arg(long)]
+        no_cleanup: bool,
+        /// Actor selecting the winner
+        #[arg(long)]
+        actor: Option<String>,
+    },
+    /// Inspect candidate run(s) (read-only)
+    Status {
+        /// Optional task identifier (omit to list recent candidate runs)
+        id: Option<String>,
+        /// Include completed/failed runs when listing
+        #[arg(long)]
+        all: bool,
+        /// Maximum runs to list
+        #[arg(long, default_value_t = 20)]
+        limit: i64,
     },
 }
 
@@ -873,6 +1038,15 @@ enum MsgCommand {
         /// Optional worktree path
         #[arg(long)]
         worktree: Option<String>,
+        /// Auto-capture WIP git snapshot (branch, HEAD, diffstat, untracked files, bounded WIP patch + SHA-256)
+        #[arg(long)]
+        capture: bool,
+        /// Failing test name(s) to record in the handoff checkpoint (repeatable)
+        #[arg(long = "failing-test", allow_hyphen_values = true)]
+        failing_tests: Vec<String>,
+        /// Evidence receipt ID(s) (`art-<12 hex>`) to attach to the handoff checkpoint (repeatable)
+        #[arg(long = "receipt")]
+        receipts: Vec<String>,
         /// Duration before handoff surfaces as overdue unclaimed (1m to 7d, default: 24h)
         #[arg(long)]
         within: Option<String>,
@@ -1856,6 +2030,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             suggest,
             reason,
             actor,
+            require_receipts,
         } => {
             let mode_count = usize::from(eval.is_some())
                 + usize::from(attest.is_some())
@@ -1943,14 +2118,17 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 }
                 let writer = connect_writer_for_cli().await?;
                 let res = writer
-                    .evaluate_close(&EvaluateCloseInput {
-                        task_id: id,
-                        actor: actor.clone(),
-                        reason,
-                        evaluation,
-                        session_token,
-                        now: None,
-                    })
+                    .evaluate_close_with_options(
+                        &EvaluateCloseInput {
+                            task_id: id,
+                            actor: actor.clone(),
+                            reason,
+                            evaluation,
+                            session_token,
+                            now: None,
+                        },
+                        require_receipts,
+                    )
                     .await?;
                 (writer, res)
             } else {
@@ -2120,6 +2298,10 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             actor,
             ttl,
             notes_limit,
+            candidates,
+            candidate_agents,
+            candidate_models,
+            from_handoff,
         } => {
             let ttl_seconds = match ttl {
                 Some(raw) => Some(
@@ -2132,6 +2314,56 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             let worktree_root = resolve_worktree_root(&cfg)?;
             let writer = connect_writer_for_cli().await?;
             let herdr = SocketHerdrBackend::from_env(cfg.herdr_socket.as_deref());
+
+            if let Some(count) = candidates {
+                let split_csv = |items: Vec<String>| -> Vec<String> {
+                    items
+                        .into_iter()
+                        .flat_map(|s| {
+                            s.split(',')
+                                .map(|p| p.trim().to_string())
+                                .filter(|p| !p.is_empty())
+                                .collect::<Vec<_>>()
+                        })
+                        .collect()
+                };
+                let worktrees = GitCandidateWorktreePreparer;
+                let report = execute_multi_candidate_dispatch(
+                    &writer,
+                    &cfg,
+                    &worktree_root,
+                    &herdr,
+                    &worktrees,
+                    &MultiCandidateDispatchRequest {
+                        task_id: id,
+                        count,
+                        agent_kind: agent,
+                        model,
+                        candidate_agents: split_csv(candidate_agents),
+                        candidate_models: split_csv(candidate_models),
+                        focus,
+                        actor,
+                        ttl_seconds,
+                        notes_limit,
+                        readiness: ReadinessPolicy::from_env(),
+                        agy_settings_path: None,
+                    },
+                    render_candidate_dispatch_brief,
+                )
+                .await
+                .map_err(CliError::from)?;
+                if as_json {
+                    print_json(&report)?;
+                } else {
+                    print!("{}", render_multi_candidate_report(&report));
+                }
+                return Ok(if report.launched > 0 {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                });
+            }
+
             let mode = if verify {
                 DispatchMode::Verify
             } else {
@@ -2152,6 +2384,31 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         focus,
                         actor,
                         ttl_seconds,
+                    },
+                )
+                .await?
+            } else if from_handoff.is_some() {
+                let worktrees = GitWorktreePreparer;
+                execute_dispatch_with_options(
+                    &writer,
+                    &cfg,
+                    &worktree_root,
+                    &herdr,
+                    &worktrees,
+                    &DispatchRequest {
+                        task_id: id,
+                        agent_kind: agent,
+                        model,
+                        mode,
+                        focus,
+                        actor,
+                        ttl_seconds,
+                        notes_limit,
+                    },
+                    DispatchOptions {
+                        readiness: ReadinessPolicy::from_env(),
+                        agy_settings_path: None,
+                        from_handoff,
                     },
                 )
                 .await?
@@ -2775,6 +3032,9 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 branch,
                 head,
                 worktree,
+                capture,
+                failing_tests,
+                receipts,
                 within,
                 from_task,
                 actor,
@@ -2791,12 +3051,43 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 let cfg = load_optional_config()?;
                 let writer = connect_writer_for_cli().await?;
                 let herdr = SocketHerdrBackend::from_env(cfg.herdr_socket.as_deref());
+                let resolved_from_task = resolve_optional_from_task(from_task.as_deref());
+
+                let mut checkpoint: Option<HandoffCheckpoint> = if capture {
+                    let probe_dir = worktree
+                        .as_deref()
+                        .map(PathBuf::from)
+                        .filter(|p| p.is_dir())
+                        .or_else(|| std::env::current_dir().ok());
+                    if let Some(dir) = probe_dir {
+                        Some(capture_handoff_git_snapshot_async(dir).await?)
+                    } else {
+                        Some(HandoffCheckpoint::default())
+                    }
+                } else {
+                    None
+                };
+
+                if !failing_tests.is_empty() || !receipts.is_empty() {
+                    let cp = checkpoint.get_or_insert_with(HandoffCheckpoint::default);
+                    cp.failing_tests = failing_tests
+                        .into_iter()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    cp.receipt_ids = receipts
+                        .into_iter()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
+
                 let out = execute_handoff(
                     &writer,
                     &herdr,
                     &HandoffInput {
                         to_task_id: to,
-                        from_task_id: resolve_optional_from_task(from_task.as_deref()),
+                        from_task_id: resolved_from_task,
                         from_actor: resolve_actor(actor.as_deref()),
                         summary: summary.join(" "),
                         proven,
@@ -2805,6 +3096,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         branch,
                         head_sha: head,
                         worktree_path: worktree,
+                        checkpoint,
                         within_seconds,
                         urgent,
                         now: None,
@@ -3179,6 +3471,319 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 Ok(ExitCode::SUCCESS)
             }
         },
+
+        Command::Exec {
+            task,
+            receipt,
+            head,
+            gate_name,
+            cwd,
+            timeout,
+            actor,
+            argv,
+        } => {
+            let task_id = task
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    std::env::var(QM_WORKER_TASK_ENV)
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                });
+            let resolved_cwd = match cwd {
+                Some(p) => p,
+                None => std::env::current_dir().map_err(|source| StoreError::Io {
+                    path: PathBuf::from("."),
+                    source,
+                })?,
+            };
+            let resolved_timeout = match timeout.as_deref() {
+                Some(raw) => Duration::from_secs(
+                    parse_duration_seconds(raw)
+                        .map_err(|e| DomainError::InvalidInput(format!("--timeout: {e}")))?
+                        .max(1) as u64,
+                ),
+                None => DEFAULT_EXEC_TIMEOUT,
+            };
+            let writer = if receipt {
+                Some(connect_writer_for_cli().await?)
+            } else {
+                None
+            };
+            let out = execute_command_with_receipt(
+                writer.as_ref(),
+                &ExecReceiptRequest {
+                    task_id,
+                    argv,
+                    cwd: resolved_cwd,
+                    head_sha: head,
+                    gate_name,
+                    actor: resolve_actor(actor.as_deref()),
+                    timeout: resolved_timeout,
+                    record_receipt: receipt,
+                },
+            )
+            .await
+            .map_err(CliError::from)?;
+
+            if as_json {
+                print_json(&out)?;
+            } else {
+                if !out.stdout.is_empty() {
+                    let _ = io::stdout().write_all(&out.stdout);
+                }
+                if !out.stderr.is_empty() {
+                    let _ = io::stderr().write_all(&out.stderr);
+                }
+                eprint!("{}", render_exec_receipt_output(&out));
+            }
+            if out.passed {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                let code = u8::try_from(out.exit_code).unwrap_or(1);
+                Ok(ExitCode::from(if code == 0 { 1 } else { code }))
+            }
+        }
+
+        Command::Receipts {
+            target,
+            head,
+            limit,
+        } => {
+            let store = Store::connect_env().await?;
+            if is_valid_artifact_id(target.trim()) {
+                let art = store.get_evidence_artifact(target.trim()).await?;
+                if as_json {
+                    print_json(&art)?;
+                } else {
+                    print!("{}", render_evidence_artifact_detail(&art));
+                }
+            } else {
+                let list = store
+                    .list_evidence_artifacts(&target, head.as_deref(), limit)
+                    .await?;
+                if as_json {
+                    print_json(&list)?;
+                } else {
+                    print!("{}", render_evidence_artifacts_list(&target, &list));
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Command::Candidates { action } => match action {
+            CandidatesCommand::Evaluate {
+                id,
+                reviewer_role,
+                agent,
+                model,
+                no_dispatch,
+                skip_gates,
+                focus,
+                notes_limit,
+                actor,
+            } => {
+                let cfg = load_optional_config()?;
+                let worktree_root = resolve_worktree_root(&cfg)?;
+                let state_dir = default_state_dir()?;
+                let writer = connect_writer_for_cli().await?;
+                let herdr = SocketHerdrBackend::from_env(cfg.herdr_socket.as_deref());
+                let gate_runner = CommandGateRunner;
+                let report = execute_candidate_evaluate_and_review(
+                    &writer,
+                    &cfg,
+                    &worktree_root,
+                    &herdr,
+                    &gate_runner,
+                    &CandidateEvaluateRequest {
+                        task_id: id,
+                        reviewer_role,
+                        reviewer_agent: agent,
+                        reviewer_model: model,
+                        actor: resolve_actor(actor.as_deref()),
+                        focus,
+                        no_dispatch,
+                        skip_gates,
+                        notes_limit,
+                        readiness: ReadinessPolicy::from_env(),
+                        state_dir,
+                    },
+                    render_comparative_review_brief,
+                )
+                .await
+                .map_err(CliError::from)?;
+                if as_json {
+                    print_json(&report)?;
+                } else {
+                    print!("{}", render_candidate_evaluate_report(&report));
+                }
+                Ok(if report.passing_count > 0 {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                })
+            }
+            CandidatesCommand::Select {
+                id,
+                candidate_id,
+                reason,
+                force,
+                no_cleanup,
+                actor,
+            } => {
+                let cfg = load_optional_config()?;
+                let writer = connect_writer_for_cli().await?;
+                let herdr = SocketHerdrBackend::from_env(cfg.herdr_socket.as_deref());
+                let worktrees = GitCandidateWorktreePreparer;
+                let report = execute_candidate_select_and_cleanup(
+                    &writer,
+                    &cfg,
+                    &herdr,
+                    &worktrees,
+                    &SelectCandidateWinnerInput {
+                        task_id: id,
+                        candidate_id,
+                        actor: resolve_actor(actor.as_deref()),
+                        reason,
+                        allow_unvalidated: force,
+                        now: None,
+                    },
+                    !no_cleanup,
+                )
+                .await
+                .map_err(CliError::from)?;
+                if as_json {
+                    print_json(&report)?;
+                } else {
+                    print!("{}", render_candidate_select_report(&report));
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            CandidatesCommand::Status { id, all, limit } => {
+                let store = Store::connect_env().await?;
+                if let Some(tid) = id {
+                    let run = store.latest_candidate_run(&tid).await?;
+                    match run {
+                        Some(r) => {
+                            if as_json {
+                                print_json(&r)?;
+                            } else {
+                                print!("{}", render_candidate_run_detail(&r));
+                            }
+                        }
+                        None => {
+                            if as_json {
+                                print_json(&serde_json::Value::Null)?;
+                            } else {
+                                println!("No candidate run found for {tid}.");
+                            }
+                        }
+                    }
+                } else {
+                    let runs = store.list_candidate_runs(None, !all, limit).await?;
+                    if as_json {
+                        print_json(&runs)?;
+                    } else {
+                        print!("{}", render_candidate_runs_list(&runs));
+                    }
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+
+        Command::Trace { id, format, output } => {
+            let store = Store::connect_env().await?;
+            let state_dir = default_state_dir()?;
+            let trace = load_enriched_task_trace(&store, &state_dir, &id).await?;
+            let fmt_lower = format.trim().to_ascii_lowercase();
+            let rendered = match fmt_lower.as_str() {
+                "jsonl" => render_trace_jsonl(&trace),
+                "otel" | "otlp" => {
+                    let v = render_trace_otel_json(&trace);
+                    format!(
+                        "{}\n",
+                        serde_json::to_string_pretty(&v).unwrap_or_else(|_| "{}".to_string())
+                    )
+                }
+                "json" => format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&trace).unwrap_or_else(|_| "{}".to_string())
+                ),
+                "text" if as_json => {
+                    let v = render_trace_otel_json(&trace);
+                    format!(
+                        "{}\n",
+                        serde_json::to_string_pretty(&v).unwrap_or_else(|_| "{}".to_string())
+                    )
+                }
+                "text" => render_task_trace_text(&trace),
+                other => {
+                    return Err(DomainError::InvalidInput(format!(
+                        "unsupported --format {other:?} (expected text, jsonl, otel, or json)"
+                    ))
+                    .into());
+                }
+            };
+            if let Some(path) = output {
+                fs::write(&path, rendered.as_bytes())
+                    .map_err(|source| StoreError::Io { path, source })?;
+            } else {
+                print!("{rendered}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Command::Eval {
+            repo,
+            since,
+            limit,
+            format,
+        } => {
+            let now = SystemTime::now();
+            let since_ts = match since.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => {
+                    if let Ok(ts) = parse_rfc3339_utc(raw) {
+                        Some(ts)
+                    } else {
+                        let secs = parse_duration_seconds(raw)
+                            .map_err(|e| DomainError::InvalidInput(format!("--since: {e}")))?;
+                        Some(
+                            now.checked_sub(Duration::from_secs(secs.max(0) as u64))
+                                .unwrap_or(SystemTime::UNIX_EPOCH),
+                        )
+                    }
+                }
+                None => None,
+            };
+            let store = Store::connect_env().await?;
+            let state_dir = default_state_dir()?;
+            let report =
+                run_offline_replay_eval(&store, &state_dir, repo.as_deref(), since_ts, limit, now)
+                    .await?;
+            let fmt_lower = format.trim().to_ascii_lowercase();
+            match fmt_lower.as_str() {
+                "json" => print_json(&report)?,
+                "jsonl" => {
+                    for row in &report.tasks {
+                        if let Ok(line) = serde_json::to_string(row) {
+                            println!("{line}");
+                        }
+                    }
+                }
+                "text" if as_json => print_json(&report)?,
+                "text" => print!("{}", render_replay_eval_report_text(&report)),
+                other => {
+                    return Err(DomainError::InvalidInput(format!(
+                        "unsupported --format {other:?} (expected text, json, or jsonl)"
+                    ))
+                    .into());
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 

@@ -3,16 +3,16 @@ use std::time::{Duration, SystemTime};
 
 use qm_core::{
     advisory_lock_id, authorize_review_action_with_session, enumerate_criteria,
-    evaluation_context_digest, extract_evidence_pointers, format_system_time_rfc3339,
-    mint_protocol_id, require_head_sha, require_task_id, review_round_key, truncate_to_micros,
-    validate_distinct_reviewer_actor, validate_message_text, validate_within_bounds,
-    AwaitingAttestationTask, CloseOutcome, CloseResult, DomainError, EscalationReason,
-    EvaluateCloseInput, EvaluationRecord, Message, PendingAttestation, RequestReviewInput,
-    RequestReviewOutcome, RequestReviewResult, ReviewAskInput, ReviewAskResult, ReviewFinding,
-    ReviewLoop, ReviewLoopStatus, ReviewLoopSummary, ReviewRound, ReviewVerdict,
-    ReviewVerdictInput, ReviewVerdictResult, TaskNote, TaskStatus, DEFAULT_REVIEWER_ROLE,
-    DEFAULT_REVIEW_MAX_ROUNDS, ESCALATION_AWAITING_ATTESTATION, EVENT_MESSAGE_SENT,
-    EVENT_REVIEW_ESCALATED, EVENT_REVIEW_REQUESTED, EVENT_REVIEW_VERDICT, MESSAGE_MAX_BODY_CHARS,
+    evaluation_context_digest, format_system_time_rfc3339, mint_protocol_id, require_head_sha,
+    require_task_id, review_round_key, truncate_to_micros, validate_distinct_reviewer_actor,
+    validate_message_text, validate_within_bounds, AwaitingAttestationTask, CloseOutcome,
+    CloseResult, DomainError, EscalationReason, EvaluateCloseInput, EvaluationRecord, Message,
+    PendingAttestation, RequestReviewInput, RequestReviewOutcome, RequestReviewResult,
+    ReviewAskInput, ReviewAskResult, ReviewFinding, ReviewLoop, ReviewLoopStatus,
+    ReviewLoopSummary, ReviewRound, ReviewVerdict, ReviewVerdictInput, ReviewVerdictResult,
+    TaskNote, TaskStatus, DEFAULT_REVIEWER_ROLE, DEFAULT_REVIEW_MAX_ROUNDS,
+    ESCALATION_AWAITING_ATTESTATION, EVENT_MESSAGE_SENT, EVENT_REVIEW_ESCALATED,
+    EVENT_REVIEW_REQUESTED, EVENT_REVIEW_VERDICT, MESSAGE_MAX_BODY_CHARS,
     MESSAGE_MAX_DEFAULT_CHARS, MSG_KIND_REVIEW_QUESTION, MSG_KIND_TELL, MSG_STATE_OPEN,
     QUESTION_MIN_WITHIN_SECS, REVIEW_QUESTION_DEFAULT_ACTION, REVIEW_QUESTION_DEFAULT_WITHIN_SECS,
     REVIEW_QUESTION_MAX_WITHIN_SECS, REVIEW_STATE_CAN_MERGE, REVIEW_STATE_CHANGES_REQUESTED,
@@ -33,7 +33,7 @@ use crate::messages::{
     InsertMessageParams,
 };
 use crate::store::Store;
-use crate::submit::resolve_required_session_tx;
+use crate::submit::{load_evidence_pointers_tx, resolve_required_session_tx};
 use crate::write::{append_event_tx, WriteStore};
 
 impl Store {
@@ -687,7 +687,7 @@ impl WriteStore {
             session_token: input.session_token.clone(),
             now: Some(now),
         };
-        let close_res = evaluate_close_in_tx(&tx, &eval_input).await?;
+        let close_res = evaluate_close_in_tx(&tx, &eval_input, false).await?;
 
         let sync = sync_pending_review_round_tx(
             &tx,
@@ -1520,7 +1520,7 @@ pub(crate) async fn load_awaiting_attestation_tasks_tx(
         // Re-verify context_digest matches current task state (same rule as Phase 3).
         let criteria = enumerate_criteria(&acceptance_criteria);
         let notes = notes_by_task.remove(&task_id).unwrap_or_default();
-        let pointers = extract_evidence_pointers(&notes);
+        let pointers = load_evidence_pointers_tx(tx, &task_id, &notes).await?;
         let current_ctx = evaluation_context_digest(&title, &description, &criteria, &pointers)?;
         if record.context_digest != current_ctx {
             continue;

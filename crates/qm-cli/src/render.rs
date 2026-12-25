@@ -2564,6 +2564,20 @@ pub fn render_dispatch_output(out_data: &DispatchOutput) -> String {
             );
         }
     }
+    if let Some(ho) = &out_data.handoff {
+        let patch_tag = if ho.wip_patch_applied {
+            "wip_patch=applied"
+        } else if !ho.wip_patch_note.is_empty() {
+            "wip_patch=skipped"
+        } else {
+            "wip_patch=none"
+        };
+        let _ = writeln!(
+            out,
+            "  handoff:   {} (picked_up={}, {patch_tag})",
+            ho.handoff_message_id, ho.picked_up
+        );
+    }
     out
 }
 
@@ -2591,7 +2605,8 @@ pub fn render_focus_output(out_data: &FocusOutput) -> String {
 
 fn render_evidence_and_verification_section(out: &mut String, data: &PrimeData) {
     let ptrs = &data.evidence_pointers;
-    let total_ptrs = ptrs.pr_urls.len() + ptrs.run_urls.len() + ptrs.ran_lines.len();
+    let total_ptrs =
+        ptrs.pr_urls.len() + ptrs.run_urls.len() + ptrs.ran_lines.len() + ptrs.artifact_ids.len();
     let _ = writeln!(out, "\n## Evidence pointers ({total_ptrs})");
     if total_ptrs == 0 {
         let _ = writeln!(out, "(none recorded yet)");
@@ -2604,6 +2619,24 @@ fn render_evidence_and_verification_section(out: &mut String, data: &PrimeData) 
         }
         for ran in &ptrs.ran_lines {
             let _ = writeln!(out, "- {ran}");
+        }
+        for art_id in &ptrs.artifact_ids {
+            if let Some(art) = data
+                .recent_gate_artifacts
+                .iter()
+                .find(|a| a.artifact_id == *art_id)
+            {
+                let _ = writeln!(
+                    out,
+                    "- RECEIPT: {} ({}, exit={}, cmd={})",
+                    art.artifact_id,
+                    if art.passed { "pass" } else { "fail" },
+                    art.exit_code,
+                    single_line(&art.command)
+                );
+            } else {
+                let _ = writeln!(out, "- RECEIPT: {art_id}");
+            }
         }
     }
 
@@ -3379,6 +3412,37 @@ pub fn render_message_detail(m: &Message) -> String {
         if let Some(s) = m.metadata.get("stopped_at").and_then(|v| v.as_str()) {
             let _ = writeln!(out, "Stopped:  {}", single_line(s));
         }
+        if let Some(cp) = qm_store::HandoffCheckpoint::from_message(m) {
+            if let Some(ref br) = cp.branch {
+                let _ = writeln!(out, "Branch:   {br}");
+            }
+            if let Some(ref sha) = cp.head_sha {
+                let _ = writeln!(out, "Head SHA: {sha}");
+            }
+            if let Some(ref wt) = cp.worktree_path {
+                let _ = writeln!(out, "Worktree: {wt}");
+            }
+            if !cp.failing_tests.is_empty() {
+                let _ = writeln!(out, "Failing:  {}", cp.failing_tests.join(", "));
+            }
+            if !cp.receipt_ids.is_empty() {
+                let _ = writeln!(out, "Receipts: {}", cp.receipt_ids.join(", "));
+            }
+            if !cp.untracked_files.is_empty() {
+                let _ = writeln!(out, "Untracked: {}", cp.untracked_files.join(", "));
+            }
+            if let Some(ref sha) = cp.wip_patch_sha256 {
+                let trunc = if cp.wip_patch_truncated {
+                    " (truncated)"
+                } else {
+                    ""
+                };
+                let _ = writeln!(out, "WIP Patch: sha256={sha}{trunc}");
+            }
+            if let Some(ref ds) = cp.diffstat {
+                let _ = writeln!(out, "Diffstat:\n{}", ds.trim_end());
+            }
+        }
         if let Some(ref by_t) = m.picked_up_by_task {
             let _ = writeln!(
                 out,
@@ -3762,6 +3826,8 @@ mod tests {
                 duration_ms: 120,
                 actor: "review-gate".to_string(),
                 review_round: Some(1),
+                cwd: String::new(),
+                receipt_sha256: String::new(),
                 event_id: "evt-111122223333".to_string(),
                 recorded_at: "2026-12-25T10:08:00Z".to_string(),
             }],
