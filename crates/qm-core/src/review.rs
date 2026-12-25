@@ -33,6 +33,7 @@ pub const ROUTE_RESULT_AWAITING_ATTESTATION: &str = "awaiting_operator_attestati
 pub const ROUTE_RESULT_STANDING_FAILURE: &str = "standing_failure_holds";
 pub const ROUTE_RESULT_WEAK_CRITERIA: &str = "weak_criteria";
 pub const ROUTE_RESULT_ESCALATED_MAX_ROUNDS: &str = "escalated_max_rounds";
+pub const ROUTE_RESULT_GATE_FAILED: &str = "gate_failed";
 
 /// Escalation reason recorded when a reviewer marks criteria unverifiable.
 pub const ESCALATION_AWAITING_ATTESTATION: &str = "awaiting operator attestation";
@@ -284,6 +285,7 @@ pub struct RequestReviewInput {
     pub requested_by: String,
     pub max_rounds: Option<i32>,
     pub reset: bool,
+    pub session_token: Option<String>,
     pub now: Option<SystemTime>,
 }
 
@@ -313,6 +315,7 @@ pub struct ReviewAskInput {
     pub flagging: String,
     pub default_action: Option<String>,
     pub within_seconds: Option<i64>,
+    pub session_token: Option<String>,
     pub now: Option<SystemTime>,
 }
 
@@ -321,7 +324,8 @@ pub struct ReviewAskResult {
     pub message: Message,
     pub round: i32,
     pub head_sha: String,
-    pub note_seq: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_seq: Option<i32>,
 }
 
 /// Input for submitting a reviewer's Phase 3 evaluation (`EvaluationInput`)
@@ -336,6 +340,7 @@ pub struct ReviewVerdictInput {
     pub reason: String,
     pub evaluation: EvaluationInput,
     pub weak_override: Option<WeakCriteriaInput>,
+    pub session_token: Option<String>,
     pub now: Option<SystemTime>,
 }
 

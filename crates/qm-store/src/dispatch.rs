@@ -2,19 +2,19 @@ use std::time::{Duration, SystemTime};
 
 use qm_core::{
     advisory_lock_id, criteria_digest, enumerate_criteria, evaluation_context_digest,
-    extract_evidence_pointers, format_dispatch_attach_note, format_dispatch_failed_note,
-    format_dispatch_note, format_system_time_rfc3339, require_task_id, sort_prime_dependencies,
-    transition_task, truncate_to_micros, validate_claim_ttl, ActiveDispatch, AttachDispatchResult,
-    ClaimTaskInput, DepType, DispatchFailureRecord, DispatchMode, DispatchRecord,
-    DispatchRetrySummary, DomainError, DomainEvent, PrimeData, PrimeDependency,
-    RecordDispatchAttachInput, RecordDispatchFailureInput, RecordDispatchInput, TaskClaim,
-    TaskCommand, TaskDetail, TaskHold, TaskKind, TaskNote, TaskRelationSummary, TaskStatus,
-    WorkerIdentity, DEFAULT_PRIME_CHILDREN_LIMIT, DEP_BLOCKS, EVENT_TASK_DISPATCHED,
-    EVENT_TASK_DISPATCH_ATTACHED, EVENT_TASK_DISPATCH_FAILED,
+    extract_evidence_pointers, format_system_time_rfc3339, require_task_id,
+    sort_prime_dependencies, transition_task, truncate_to_micros, validate_claim_ttl,
+    ActiveDispatch, AttachDispatchResult, ClaimTaskInput, DepType, DispatchFailureRecord,
+    DispatchFailureSummary, DispatchMode, DispatchRecord, DispatchRetrySummary, DomainError,
+    DomainEvent, PrimeData, PrimeDependency, RecordDispatchAttachInput, RecordDispatchFailureInput,
+    RecordDispatchInput, TaskClaim, TaskCommand, TaskDetail, TaskHold, TaskKind, TaskNote,
+    TaskRelationSummary, TaskStatus, WorkerIdentity, DEFAULT_PRIME_CHILDREN_LIMIT, DEP_BLOCKS,
+    EVENT_TASK_DISPATCHED, EVENT_TASK_DISPATCH_ATTACHED, EVENT_TASK_DISPATCH_FAILED,
 };
 use serde_json::{json, Value};
 use tokio_postgres::{IsolationLevel, Transaction};
 
+use crate::cleanup::load_latest_cleanup_event_tx;
 use crate::close::load_task_detail_verification_tx;
 use crate::error::{AlreadyClaimedInfo, StoreError};
 use crate::messages::{load_prime_sibling_inbox_tx, settle_overdue_messages_tx};
@@ -23,7 +23,9 @@ use crate::projections::{
     upsert_active_dispatch_tx, UpsertDispatchProjection,
 };
 use crate::review::load_review_loop_tx;
+use crate::schedules::load_active_schedule_alert_tx;
 use crate::store::{fetch_task_detail, Store};
+use crate::submit::{load_evidence_artifacts_tx, load_latest_submission_tx};
 use crate::write::{
     append_event_tx, append_event_with_seq_tx, load_task_aggregate_for_update_tx,
     persist_task_aggregate_tx, WriteStore,
@@ -47,22 +49,6 @@ pub struct DispatchClaimResult {
     pub acquired_new_claim: bool,
 }
 
-/// Summary extracted from a task's latest `task.dispatch_failed` event so
-/// `dispatch --attach` can correlate recovery with a prior failed dispatch.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DispatchFailureSummary {
-    pub event_id: String,
-    pub agent_name: String,
-    pub agent_kind: String,
-    pub model: Option<String>,
-    pub workspace_id: String,
-    pub pane_id: String,
-    pub tab_id: Option<String>,
-    pub worktree_path: String,
-    pub branch: String,
-    pub claim_fencing: i64,
-}
-
 impl Store {
     /// Loads the complete read-only priming snapshot for `id` in one
     /// `READ ONLY` `REPEATABLE READ` transaction, using the exact Phase 3
@@ -74,7 +60,7 @@ impl Store {
         worker_task_env: Option<&str>,
     ) -> Result<PrimeData, StoreError> {
         let mut client = self.get_conn().await?;
-        fetch_task_prime_data(&mut client, id, notes_limit, worker_task_env).await
+        fetch_task_prime_data(&mut client, id, notes_limit, worker_task_env, self.now()).await
     }
 
     /// Resolves the latest recorded `task.dispatched` event for `task_id`.
@@ -108,7 +94,7 @@ impl WriteStore {
         worker_task_env: Option<&str>,
     ) -> Result<PrimeData, StoreError> {
         let mut client = self.get_conn().await?;
-        fetch_task_prime_data(&mut client, id, notes_limit, worker_task_env).await
+        fetch_task_prime_data(&mut client, id, notes_limit, worker_task_env, self.now()).await
     }
 
     /// Resolves the latest recorded `task.dispatched` event for `task_id`.
@@ -372,6 +358,11 @@ impl WriteStore {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let token_hash = input
+            .session_token_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         upsert_active_dispatch_tx(
             &tx,
             UpsertDispatchProjection {
@@ -390,53 +381,16 @@ impl WriteStore {
                 branch,
                 claim_fencing: input.claim_fencing,
                 retries: &input.retries,
+                session_token_hash: token_hash,
+                session_role: input.session_role,
+                session_review_round: input.session_review_round,
                 dispatched_at: now,
             },
         )
         .await?;
 
-        let note_body = format_dispatch_note(input);
-        let next_seq: i32 = tx
-            .query_one(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM qm.task_notes WHERE task_id = $1",
-                &[&task_id],
-            )
-            .await
-            .map_err(|source| StoreError::Query {
-                context: "compute next note seq for dispatch",
-                source,
-            })?
-            .get(0);
-
-        let note_row = tx
-            .query_one(
-                "INSERT INTO qm.task_notes (task_id, seq, actor, body, created_at) \
-                 VALUES ($1, $2, $3, $4, $5) \
-                 RETURNING id, seq",
-                &[&task_id, &next_seq, &actor, &note_body, &now],
-            )
-            .await
-            .map_err(|source| StoreError::Query {
-                context: "insert dispatch task note",
-                source,
-            })?;
-        let note_id: i64 = note_row.get(0);
-        let note_seq: i32 = note_row.get(1);
-
-        append_event_tx(
-            &tx,
-            "task.note_added",
-            "task",
-            &task_id,
-            actor,
-            &json!({
-                "note_id": note_id,
-                "seq": note_seq,
-            }),
-            now,
-        )
-        .await?;
-
+        // Operational dispatch records live solely in qm.events +
+        // qm.task_dispatches (T2.3), keeping qm.task_notes free of machine chatter.
         let _ = settle_overdue_messages_tx(&tx, Some(&[task_id.as_str()]), now).await?;
 
         tx.execute(
@@ -501,41 +455,12 @@ impl WriteStore {
                 context: "begin latest_dispatch_failure transaction",
                 source,
             })?;
-        let row = tx
-            .query_opt(
-                "SELECT event_id, agent_name, agent_kind, model, workspace_id, \
-                        pane_id, tab_id, worktree_path, branch, claim_fencing \
-                 FROM qm.task_dispatches \
-                 WHERE task_id = $1 \
-                   AND state = 'failed' \
-                 ORDER BY event_seq DESC \
-                 LIMIT 1",
-                &[&task_id],
-            )
-            .await
-            .map_err(|source| StoreError::Query {
-                context: "read latest failed dispatch projection",
-                source,
-            })?;
+        let summary = load_latest_dispatch_failure_tx(&tx, &task_id).await?;
         tx.commit().await.map_err(|source| StoreError::Query {
             context: "commit latest_dispatch_failure transaction",
             source,
         })?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        Ok(Some(DispatchFailureSummary {
-            event_id: row.get(0),
-            agent_name: row.get(1),
-            agent_kind: row.get(2),
-            model: row.get::<_, Option<String>>(3).filter(|s| !s.is_empty()),
-            workspace_id: row.get(4),
-            pane_id: row.get(5),
-            tab_id: row.get::<_, Option<String>>(6).filter(|s| !s.is_empty()),
-            worktree_path: row.get(7),
-            branch: row.get(8),
-            claim_fencing: row.get(9),
-        }))
+        Ok(summary)
     }
 
     /// Checks whether any OTHER non-closed task's latest dispatch is already
@@ -763,6 +688,11 @@ impl WriteStore {
         )
         .await?;
 
+        let attach_token_hash = d
+            .session_token_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         upsert_active_dispatch_tx(
             &tx,
             UpsertDispatchProjection {
@@ -781,6 +711,9 @@ impl WriteStore {
                 branch,
                 claim_fencing,
                 retries: &d.retries,
+                session_token_hash: attach_token_hash,
+                session_role: d.session_role,
+                session_review_round: d.session_review_round,
                 dispatched_at: now,
             },
         )
@@ -817,64 +750,7 @@ impl WriteStore {
         )
         .await?;
 
-        let finalized_dispatch_input = RecordDispatchInput {
-            task_id: task_id.clone(),
-            actor: actor.to_string(),
-            agent_name: agent_name.to_string(),
-            agent_kind: agent_kind.to_string(),
-            model: model_clean.clone(),
-            mode: d.mode,
-            workspace_id: workspace_id.to_string(),
-            pane_id: pane_id.to_string(),
-            tab_id: tab_clean.clone(),
-            worktree_path: worktree_path.to_string(),
-            branch: branch.to_string(),
-            claim_fencing,
-            retries: d.retries.clone(),
-            now: Some(now),
-        };
-        let note_body = format_dispatch_attach_note(&finalized_dispatch_input, &input.fence);
-        let next_seq: i32 = tx
-            .query_one(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM qm.task_notes WHERE task_id = $1",
-                &[&task_id],
-            )
-            .await
-            .map_err(|source| StoreError::Query {
-                context: "compute next note seq for dispatch attach",
-                source,
-            })?
-            .get(0);
-
-        let note_row = tx
-            .query_one(
-                "INSERT INTO qm.task_notes (task_id, seq, actor, body, created_at) \
-                 VALUES ($1, $2, $3, $4, $5) \
-                 RETURNING id, seq",
-                &[&task_id, &next_seq, &actor, &note_body, &now],
-            )
-            .await
-            .map_err(|source| StoreError::Query {
-                context: "insert dispatch attach task note",
-                source,
-            })?;
-        let note_id: i64 = note_row.get(0);
-        let note_seq: i32 = note_row.get(1);
-
-        append_event_tx(
-            &tx,
-            "task.note_added",
-            "task",
-            &task_id,
-            actor,
-            &json!({
-                "note_id": note_id,
-                "seq": note_seq,
-            }),
-            now,
-        )
-        .await?;
-
+        // Operational attach records live solely in qm.events + qm.task_dispatches (T2.3).
         let _ = settle_overdue_messages_tx(&tx, Some(&[task_id.as_str()]), now).await?;
 
         tx.execute(
@@ -942,7 +818,7 @@ impl WriteStore {
             )
             .into());
         }
-        let now = truncate_to_micros(input.now.unwrap_or_else(SystemTime::now));
+        let now = truncate_to_micros(input.now.unwrap_or_else(|| self.now()));
         let failed_at = format_system_time_rfc3339(now);
 
         let mut client = self.get_conn().await?;
@@ -1072,53 +948,16 @@ impl WriteStore {
                 branch,
                 claim_fencing: input.claim_fencing,
                 retries: &input.retries,
+                session_token_hash: None,
+                session_role: None,
+                session_review_round: None,
                 dispatched_at: now,
             },
         )
         .await?;
 
-        let note_body = format_dispatch_failed_note(input);
-        let next_seq: i32 = tx
-            .query_one(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM qm.task_notes WHERE task_id = $1",
-                &[&task_id],
-            )
-            .await
-            .map_err(|source| StoreError::Query {
-                context: "compute next note seq for dispatch failure",
-                source,
-            })?
-            .get(0);
-
-        let note_row = tx
-            .query_one(
-                "INSERT INTO qm.task_notes (task_id, seq, actor, body, created_at) \
-                 VALUES ($1, $2, $3, $4, $5) \
-                 RETURNING id, seq",
-                &[&task_id, &next_seq, &actor, &note_body, &now],
-            )
-            .await
-            .map_err(|source| StoreError::Query {
-                context: "insert dispatch failure task note",
-                source,
-            })?;
-        let note_id: i64 = note_row.get(0);
-        let note_seq: i32 = note_row.get(1);
-
-        append_event_tx(
-            &tx,
-            "task.note_added",
-            "task",
-            &task_id,
-            actor,
-            &json!({
-                "note_id": note_id,
-                "seq": note_seq,
-            }),
-            now,
-        )
-        .await?;
-
+        // Operational dispatch failures live solely in qm.events +
+        // qm.task_dispatches (T2.3), never polluting qm.task_notes.
         tx.commit().await.map_err(|source| StoreError::Query {
             context: "commit record_dispatch_failure transaction",
             source,
@@ -1127,8 +966,8 @@ impl WriteStore {
         Ok(DispatchFailureRecord {
             task_id,
             event_id,
-            note_id,
-            note_seq,
+            note_id: None,
+            note_seq: None,
             status: TaskStatus::NeedsMe,
             failed_at,
         })
@@ -1264,7 +1103,9 @@ pub(crate) async fn fetch_task_prime_data(
     id: &str,
     notes_limit: i64,
     worker_task_env: Option<&str>,
+    now: SystemTime,
 ) -> Result<PrimeData, StoreError> {
+    let now = truncate_to_micros(now);
     let id = require_task_id(id, "task id")?;
     if notes_limit < 0 {
         return Err(
@@ -1287,14 +1128,14 @@ pub(crate) async fn fetch_task_prime_data(
         .query_opt(
             "SELECT id, title, status, priority, issue_type, task_kind, repo, parent_id, \
                     claimed_by, claim_fencing, claimed_at, claim_expires_at, \
-                    (claimed_by <> '' AND claim_expires_at IS NOT NULL AND claim_expires_at <= now()) AS claim_expired, \
+                    (claimed_by <> '' AND claim_expires_at IS NOT NULL AND claim_expires_at <= $2) AS claim_expired, \
                     hold_reason, hold_by, hold_until, held_at, \
-                    (held_at IS NOT NULL AND (hold_until IS NULL OR hold_until > now())) AS hold_active, \
+                    (held_at IS NOT NULL AND (hold_until IS NULL OR hold_until > $2)) AS hold_active, \
                     description, design, acceptance_criteria, close_verdict_id, \
                     created_at, updated_at \
              FROM qm.tasks \
              WHERE id = $1",
-            &[&id],
+            &[&id, &now],
         )
         .await
         .map_err(|source| StoreError::Query {
@@ -1514,7 +1355,11 @@ pub(crate) async fn fetch_task_prime_data(
     .await?;
 
     let latest_dispatch = load_latest_dispatch_tx(&tx, &task_id).await?;
-    let now = SystemTime::now();
+    let latest_dispatch_failure = load_latest_dispatch_failure_tx(&tx, &task_id).await?;
+    let latest_cleanup = load_latest_cleanup_event_tx(&tx, &task_id).await?;
+    let active_schedule_alert = load_active_schedule_alert_tx(&tx, &task_id).await?;
+    let latest_submission = load_latest_submission_tx(&tx, &task_id).await?;
+    let recent_gate_artifacts = load_evidence_artifacts_tx(&tx, &task_id, None, 10).await?;
     let review_loop = load_review_loop_tx(&tx, &task_id, now).await?;
     let siblings =
         load_prime_sibling_inbox_tx(&tx, &task_id, parent_id.as_deref(), repo.as_deref(), now)
@@ -1570,6 +1415,12 @@ pub(crate) async fn fetch_task_prime_data(
         notes_truncated,
         notes_omitted,
         latest_dispatch,
+        latest_dispatch_failure,
+        latest_cleanup,
+        active_schedule_alert,
+        latest_submission,
+        recent_gate_artifacts,
+        git_state: None,
         close_verdict,
         latest_evaluation,
         pending_attestation,
@@ -1579,6 +1430,78 @@ pub(crate) async fn fetch_task_prime_data(
         created_at: format_system_time_rfc3339(created_at),
         updated_at: format_system_time_rfc3339(updated_at),
     })
+}
+
+pub(crate) async fn load_latest_dispatch_failure_tx(
+    tx: &Transaction<'_>,
+    task_id: &str,
+) -> Result<Option<DispatchFailureSummary>, StoreError> {
+    let row = tx
+        .query_opt(
+            "SELECT d.event_id, d.dispatched_at, d.agent_name, d.agent_kind, d.model, \
+                    d.mode, d.workspace_id, d.pane_id, d.tab_id, d.worktree_path, \
+                    d.branch, d.claim_fencing, e.payload::text \
+             FROM qm.task_dispatches d \
+             LEFT JOIN qm.events e ON e.event_id = d.event_id \
+             WHERE d.task_id = $1 \
+               AND d.state = 'failed' \
+             ORDER BY d.event_seq DESC \
+             LIMIT 1",
+            &[&task_id],
+        )
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "read latest failed dispatch projection",
+            source,
+        })?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let failed_at: SystemTime = row.get(1);
+    let mode_raw: String = row.get(5);
+    let mode = if mode_raw == "verify" {
+        DispatchMode::Verify
+    } else {
+        DispatchMode::Work
+    };
+    let payload_opt: Option<String> = row.get(12);
+    let payload = payload_opt
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    let stage = payload
+        .as_ref()
+        .and_then(|p| p.get("stage"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let attempts = payload
+        .as_ref()
+        .and_then(|p| p.get("attempts"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
+    let error = payload
+        .as_ref()
+        .and_then(|p| p.get("error"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    Ok(Some(DispatchFailureSummary {
+        event_id: row.get(0),
+        failed_at: format_system_time_rfc3339(failed_at),
+        agent_name: row.get(2),
+        agent_kind: row.get(3),
+        model: row.get::<_, Option<String>>(4).filter(|s| !s.is_empty()),
+        mode,
+        workspace_id: row.get(6),
+        pane_id: row.get(7),
+        tab_id: row.get::<_, Option<String>>(8).filter(|s| !s.is_empty()),
+        worktree_path: row.get(9),
+        branch: row.get(10),
+        claim_fencing: row.get(11),
+        stage,
+        attempts,
+        error,
+    }))
 }
 
 async fn fetch_latest_dispatch(

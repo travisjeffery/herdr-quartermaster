@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use qm_core::{clean_posix_path, DispatchRetrySummary, PaneMetadata, QM_WORKER_TASK_ENV};
+use qm_core::{clean_posix_path, Clock, DispatchRetrySummary, PaneMetadata, QM_WORKER_TASK_ENV};
 
 use crate::client::{HerdrSocketClient, DEFAULT_AGENT_START_TIMEOUT_MS};
 use crate::error::HerdrError;
@@ -409,8 +411,93 @@ pub fn is_transient_readiness_error(err: &HerdrError) -> bool {
     transient_readiness_error_kind(err).is_some()
 }
 
+/// Injectable async clock seam for [`start_and_deliver_prompt_with_clock`] and
+/// [`RetryBudget`], enabling zero-wall-clock deterministic simulation testing
+/// (DST) with controllable time advancement and deterministic jitter.
+pub trait AsyncClock: Clock + Send + Sync {
+    /// Sleeps for `dur` (advancing virtual time instantly under `SimClock`).
+    fn sleep<'a>(&'a self, dur: Duration) -> BoxFuture<'a, ()>;
+
+    /// Returns a bounded jitter offset in `0..=max_ms` milliseconds to add to
+    /// exponential backoff delays (preventing synchronized retry thundering herds).
+    fn jitter_ms(&self, max_ms: u64) -> u64 {
+        let _ = max_ms;
+        0
+    }
+}
+
+/// Production [`AsyncClock`] backed by [`SystemTime::now`], [`tokio::time::sleep`],
+/// and lightweight xorshift64 jitter.
+#[derive(Debug)]
+pub struct TokioClock {
+    state: AtomicU64,
+    enable_jitter: bool,
+}
+
+impl Default for TokioClock {
+    fn default() -> Self {
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9e37_79b9_7f4a_7c15)
+            ^ 0xa076_1d64_78bd_642f;
+        Self {
+            state: AtomicU64::new(if seed == 0 { 1 } else { seed }),
+            enable_jitter: true,
+        }
+    }
+}
+
+impl TokioClock {
+    pub fn without_jitter() -> Self {
+        Self {
+            state: AtomicU64::new(1),
+            enable_jitter: false,
+        }
+    }
+
+    fn next_u64(&self) -> u64 {
+        let mut cur = self.state.load(Ordering::Relaxed);
+        loop {
+            let mut x = cur;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            match self
+                .state
+                .compare_exchange_weak(cur, x, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return x,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Clock for TokioClock {
+    fn now(&self) -> SystemTime {
+        SystemTime::now()
+    }
+}
+
+impl AsyncClock for TokioClock {
+    fn sleep<'a>(&'a self, dur: Duration) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            tokio::time::sleep(dur).await;
+        })
+    }
+
+    fn jitter_ms(&self, max_ms: u64) -> u64 {
+        if !self.enable_jitter || max_ms == 0 {
+            return 0;
+        }
+        self.next_u64() % (max_ms + 1)
+    }
+}
+
 struct RetryBudget {
-    deadline: Instant,
+    clock: Arc<dyn AsyncClock>,
+    deadline: SystemTime,
     initial_backoff: Duration,
     backoff: Duration,
     max_backoff: Duration,
@@ -419,11 +506,16 @@ struct RetryBudget {
 }
 
 impl RetryBudget {
-    fn new(policy: ReadinessPolicy) -> Self {
+    fn new(policy: ReadinessPolicy, clock: Arc<dyn AsyncClock>) -> Self {
         let initial_backoff = policy.initial_backoff.max(Duration::from_millis(1));
         let max_backoff = policy.max_backoff.max(initial_backoff);
+        let deadline = clock
+            .now()
+            .checked_add(policy.timeout)
+            .unwrap_or_else(|| clock.now());
         Self {
-            deadline: Instant::now() + policy.timeout,
+            clock,
+            deadline,
             initial_backoff,
             backoff: initial_backoff,
             max_backoff,
@@ -441,11 +533,10 @@ impl RetryBudget {
     }
 
     fn remaining(&self) -> Option<Duration> {
-        let now = Instant::now();
-        if now >= self.deadline {
-            None
-        } else {
-            Some(self.deadline.saturating_duration_since(now))
+        let now = self.clock.now();
+        match self.deadline.duration_since(now) {
+            Ok(rem) if !rem.is_zero() => Some(rem),
+            _ => None,
         }
     }
 
@@ -453,9 +544,11 @@ impl RetryBudget {
         let Some(rem) = self.remaining() else {
             return false;
         };
-        let sleep_for = self.backoff.min(rem);
+        let jitter_cap_ms = (self.backoff.as_millis() as u64) / 4;
+        let jitter = Duration::from_millis(self.clock.jitter_ms(jitter_cap_ms));
+        let sleep_for = self.backoff.saturating_add(jitter).min(rem);
         if !sleep_for.is_zero() {
-            tokio::time::sleep(sleep_for).await;
+            self.clock.sleep(sleep_for).await;
         }
         self.backoff = (self.backoff * 2).min(self.max_backoff);
         true
@@ -683,15 +776,35 @@ async fn deliver_prompt_with_readiness(
 }
 
 /// Starts the worker agent, waits for pane interactive readiness, and delivers
-/// the initial prompt using a single overall bounded timeout and exponential
-/// backoff across transient `agent_not_ready` and `agent_pane_busy` responses.
+/// the initial prompt using a single overall bounded timeout and jittered
+/// exponential backoff across transient `agent_not_ready` and `agent_pane_busy`
+/// responses.
 pub async fn start_and_deliver_prompt(
     herdr: &dyn HerdrBackend,
     start_req: &StartAgentRequest,
     prompt_text: &str,
     policy: ReadinessPolicy,
 ) -> Result<LaunchDeliveryOutcome, LaunchDeliveryError> {
-    let mut budget = RetryBudget::new(policy);
+    start_and_deliver_prompt_with_clock(
+        herdr,
+        start_req,
+        prompt_text,
+        policy,
+        Arc::new(TokioClock::default()),
+    )
+    .await
+}
+
+/// Deterministic variant of [`start_and_deliver_prompt`] backed by an injected
+/// [`AsyncClock`] for zero-wall-clock DST simulations.
+pub async fn start_and_deliver_prompt_with_clock(
+    herdr: &dyn HerdrBackend,
+    start_req: &StartAgentRequest,
+    prompt_text: &str,
+    policy: ReadinessPolicy,
+    clock: Arc<dyn AsyncClock>,
+) -> Result<LaunchDeliveryOutcome, LaunchDeliveryError> {
+    let mut budget = RetryBudget::new(policy, clock);
 
     let _ = start_agent_until_ready(herdr, start_req, &mut budget).await?;
 
@@ -881,7 +994,8 @@ impl HerdrBackend for SocketHerdrBackend {
         req: &'a StartAgentRequest,
     ) -> BoxFuture<'a, Result<StartedAgent, HerdrError>> {
         Box::pin(async move {
-            let mut budget = RetryBudget::new(self.readiness_policy);
+            let mut budget =
+                RetryBudget::new(self.readiness_policy, Arc::new(TokioClock::default()));
 
             match start_agent_until_ready(self, req, &mut budget).await {
                 Ok(Some(started)) => Ok(started),
@@ -913,7 +1027,8 @@ impl HerdrBackend for SocketHerdrBackend {
         text: &'a str,
     ) -> BoxFuture<'a, Result<(), HerdrError>> {
         Box::pin(async move {
-            let mut budget = RetryBudget::new(self.readiness_policy);
+            let mut budget =
+                RetryBudget::new(self.readiness_policy, Arc::new(TokioClock::default()));
 
             wait_until_agent_ready(self, target, "", &mut budget)
                 .await

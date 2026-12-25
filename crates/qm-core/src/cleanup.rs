@@ -873,8 +873,10 @@ pub struct RecordCleanupInput {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RecordedCleanup {
     pub event_id: String,
-    pub note_id: i64,
-    pub note_seq: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_seq: Option<i32>,
     pub recorded_at: String,
 }
 

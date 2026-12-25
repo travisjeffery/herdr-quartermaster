@@ -608,11 +608,15 @@ auto_dispatch = true
         "post-pane launch failure must record needs_me via unified DispatchService"
     );
     assert!(
-        lint_detail
+        !lint_detail
             .notes
             .iter()
             .any(|n| n.body.starts_with(qm_store::DISPATCH_FAILED_NOTE_PREFIX)),
-        "post-pane launch failure must append DISPATCH FAILED: note"
+        "post-pane launch failure must stay decoupled from qm.task_notes"
+    );
+    assert!(
+        lint_detail.latest_dispatch_failure.is_some(),
+        "post-pane launch failure must be visible on task_detail.latest_dispatch_failure"
     );
 
     let _ = fs::remove_dir_all(&tmp);

@@ -166,6 +166,7 @@ async fn prime_shares_phase3_criteria_pointers_digest_truncation_and_relations()
             task_id: closed_blocker.id.clone(),
             actor: "tj".to_string(),
             reason: "done".to_string(),
+            session_token: None,
             now: None,
         })
         .await
@@ -363,6 +364,7 @@ async fn verify_skeleton_round_trips_into_phase3_close_eval() {
             actor: "verifier".to_string(),
             reason: "verified from skeleton".to_string(),
             evaluation: eval_input,
+            session_token: None,
             now: None,
         })
         .await
@@ -398,6 +400,7 @@ async fn dispatch_store_refusals_claim_fencing_and_recording() {
             task_id: closed_task.id.clone(),
             actor: "tj".to_string(),
             reason: "done".to_string(),
+            session_token: None,
             now: None,
         })
         .await
@@ -470,6 +473,7 @@ async fn dispatch_store_refusals_claim_fencing_and_recording() {
             task_id: blocker.id.clone(),
             actor: "tj".to_string(),
             reason: "unblocked".to_string(),
+            session_token: None,
             now: None,
         })
         .await
@@ -542,6 +546,9 @@ async fn dispatch_store_refusals_claim_fencing_and_recording() {
             branch: "tj/t-demo".to_string(),
             claim_fencing: claimed.fencing,
             retries: Default::default(),
+            session_token_hash: None,
+            session_role: None,
+            session_review_round: None,
             now: None,
         })
         .await
@@ -563,9 +570,11 @@ async fn dispatch_store_refusals_claim_fencing_and_recording() {
 
     let detail = store.task_detail(&target.id, 10).await.unwrap();
     assert_eq!(detail.latest_dispatch.as_ref().unwrap().pane_id, "w42:p1");
-    assert!(detail.notes.iter().any(|n| n.body.starts_with("DISPATCH:")
-        && n.body.contains("workspace=w42")
-        && n.body.contains("pane=w42:p1")));
+    assert_eq!(detail.latest_dispatch.as_ref().unwrap().workspace_id, "w42");
+    assert!(
+        !detail.notes.iter().any(|n| n.body.starts_with("DISPATCH:")),
+        "operational dispatch records must stay decoupled from qm.task_notes"
+    );
 
     let catchup = store.catchup().await.unwrap();
     assert!(catchup
@@ -630,6 +639,9 @@ async fn attach_dispatch_matches_clean_shape_preserves_fencing_and_records_fence
             branch: "tj/clean".to_string(),
             claim_fencing: clean_claim.fencing,
             retries: Default::default(),
+            session_token_hash: None,
+            session_role: None,
+            session_review_round: None,
             now: None,
         })
         .await
@@ -714,6 +726,9 @@ async fn attach_dispatch_matches_clean_shape_preserves_fencing_and_records_fence
                 branch: "tj/recover".to_string(),
                 claim_fencing: 0,
                 retries: Default::default(),
+                session_token_hash: None,
+                session_role: None,
+                session_review_round: None,
                 now: None,
             },
             ttl_seconds: None,
@@ -851,6 +866,9 @@ async fn attach_dispatch_matches_clean_shape_preserves_fencing_and_records_fence
                 branch: "tj/manual".to_string(),
                 claim_fencing: 0,
                 retries: Default::default(),
+                session_token_hash: None,
+                session_role: None,
+                session_review_round: None,
                 now: None,
             },
             ttl_seconds: None,
@@ -869,11 +887,27 @@ async fn attach_dispatch_matches_clean_shape_preserves_fencing_and_records_fence
     let manual_detail = store.task_detail(&manual_task.id, 10).await.unwrap();
     assert_eq!(manual_detail.claim.fencing, 3);
     assert_eq!(manual_detail.claim.expires_at, orig_expires);
-    assert!(manual_detail
-        .notes
+    assert_eq!(
+        manual_detail.latest_dispatch.as_ref().unwrap().pane_id,
+        "w3:p1"
+    );
+    assert!(
+        manual_detail.notes.is_empty(),
+        "operational attach records must stay decoupled from qm.task_notes"
+    );
+    let manual_events = store
+        .list_events(0, Some("task"), Some(&manual_task.id), 20)
+        .await
+        .unwrap();
+    let manual_disp_ev = manual_events
         .iter()
-        .any(|n| n.body.contains("fence=unarmed")
-            && n.body.contains("QUARTERMASTER_TASK could not be armed")));
+        .find(|e| e.kind == EVENT_TASK_DISPATCH_ATTACHED)
+        .expect("manual attach event");
+    assert_eq!(manual_disp_ev.payload["fence_state"], "unarmed");
+    assert!(manual_disp_ev.payload["fence_detail"]
+        .as_str()
+        .unwrap_or("")
+        .contains("QUARTERMASTER_TASK could not be armed"));
 
     // 4. Conflicting pane or worktree owned by another active task refuses cleanly.
     let bystander = writer
@@ -900,6 +934,9 @@ async fn attach_dispatch_matches_clean_shape_preserves_fencing_and_records_fence
                 branch: "tj/bystander".to_string(),
                 claim_fencing: 0,
                 retries: Default::default(),
+                session_token_hash: None,
+                session_role: None,
+                session_review_round: None,
                 now: None,
             },
             ttl_seconds: None,
@@ -926,6 +963,9 @@ async fn attach_dispatch_matches_clean_shape_preserves_fencing_and_records_fence
                 branch: "tj/bystander".to_string(),
                 claim_fencing: 0,
                 retries: Default::default(),
+                session_token_hash: None,
+                session_role: None,
+                session_review_round: None,
                 now: None,
             },
             ttl_seconds: None,

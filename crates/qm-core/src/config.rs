@@ -45,6 +45,48 @@ pub struct QmConfig {
     pub roles: BTreeMap<String, RoleSection>,
     #[serde(default)]
     pub schedules: BTreeMap<String, ScheduleConfig>,
+    #[serde(default)]
+    pub review_gates: BTreeMap<String, ReviewGateSection>,
+}
+
+/// One deterministic pre-review command gate configured under
+/// `[[review_gates.<repo>.commands]]`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ReviewGateCommand {
+    /// Short human-readable gate name (e.g. `"cargo-test"`, `"clippy"`).
+    pub name: String,
+    /// Shell command executed inside the isolated checkout at `head_sha`.
+    pub cmd: String,
+    /// Optional per-command timeout in seconds (overrides section default).
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
+}
+
+/// `[review_gates.<repo_key>]` (or `[review_gates.default]`) section of `config.toml`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ReviewGateSection {
+    /// Require the worker's worktree (when present) to have no uncommitted changes.
+    #[serde(default)]
+    pub require_clean_worktree: bool,
+    /// Run `git diff --check` / `git show --check <head_sha>` to catch whitespace/conflict markers.
+    #[serde(default)]
+    pub git_diff_check: bool,
+    /// Default timeout in seconds for each command gate (default: 300s).
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
+    /// Ordered deterministic commands executed before dispatching an LLM reviewer.
+    #[serde(default)]
+    pub commands: Vec<ReviewGateCommand>,
+}
+
+impl ReviewGateSection {
+    pub fn is_empty(&self) -> bool {
+        !self.require_clean_worktree && !self.git_diff_check && self.commands.is_empty()
+    }
+
+    pub fn default_timeout_secs(&self) -> u64 {
+        self.timeout_seconds.unwrap_or(300).max(1)
+    }
 }
 
 /// `[roles.<name>]` section of `config.toml`.
@@ -283,6 +325,22 @@ impl QmConfig {
     /// Returns the configured branch prefix (empty string when unset).
     pub fn branch_prefix(&self) -> &str {
         self.branch_prefix.as_deref().map(str::trim).unwrap_or("")
+    }
+
+    /// Resolves deterministic pre-review conformance gates for `repo_key`,
+    /// falling back to `[review_gates.default]` when no repo-specific section
+    /// is configured. Returns `None` when no gates are configured.
+    pub fn review_gates_for_repo(&self, repo_key: Option<&str>) -> Option<&ReviewGateSection> {
+        if let Some(key) = repo_key.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(section) = self.review_gates.get(key) {
+                if !section.is_empty() {
+                    return Some(section);
+                }
+            }
+        }
+        self.review_gates
+            .get("default")
+            .filter(|section| !section.is_empty())
     }
 
     /// Builds agent launch arguments from `[agents.<kind>].args`, applying an

@@ -232,8 +232,8 @@ async fn migration_0003_backfills_all_five_projections_and_verifies_parity() {
     let writer = WriteStore::connect_unchecked(cfg.clone())
         .await
         .expect("connect writer");
-    let status = writer.migrate().await.expect("apply migration 0003");
-    assert_eq!(status.versions, vec![1, 2, 3, 4]);
+    let status = writer.migrate().await.expect("apply migrations");
+    assert_eq!(status.versions, vec![1, 2, 3, 4, 5]);
     assert_eq!(status.max_version, CURRENT_SCHEMA_VERSION);
 
     let reader = Store::connect(cfg).await.expect("connect reader");
@@ -248,7 +248,7 @@ async fn migration_0003_backfills_all_five_projections_and_verifies_parity() {
         "expected clean parity after migration 0003 backfill, got mismatches: {:?}",
         report.mismatches
     );
-    assert_eq!(report.tables.len(), 5);
+    assert_eq!(report.tables.len(), 6);
 
     // Check catchup reads from projections cleanly.
     let catchup = reader.catchup().await.expect("catchup");
@@ -414,6 +414,9 @@ async fn transactional_projections_maintain_parity_across_full_lifecycle() {
             branch: "tj/t1".to_string(),
             claim_fencing: cl.fencing,
             retries: Default::default(),
+            session_token_hash: None,
+            session_role: None,
+            session_review_round: None,
             now: None,
         })
         .await
@@ -554,6 +557,7 @@ async fn transactional_projections_maintain_parity_across_full_lifecycle() {
                 why: "too vague".to_string(),
                 suggest: vec!["Add unit test".to_string()],
             },
+            session_token: None,
             now: None,
         })
         .await
@@ -573,6 +577,7 @@ async fn transactional_projections_maintain_parity_across_full_lifecycle() {
                 }],
                 weak: None,
             },
+            session_token: None,
             now: None,
         })
         .await
@@ -598,6 +603,7 @@ async fn transactional_projections_maintain_parity_across_full_lifecycle() {
                 }],
                 weak: None,
             },
+            session_token: None,
             now: None,
         })
         .await
@@ -636,6 +642,7 @@ async fn transactional_projections_maintain_parity_across_full_lifecycle() {
                 }],
             },
             caller_worker_task: None,
+            session_token: None,
             now: None,
         })
         .await
@@ -770,6 +777,9 @@ async fn concurrent_dispatch_attach_cannot_double_bind_pane_or_worktree() {
             branch: "tj/r1".to_string(),
             claim_fencing: 0,
             retries: Default::default(),
+            session_token_hash: None,
+            session_role: None,
+            session_review_round: None,
             now: None,
         },
         ttl_seconds: None,
@@ -790,6 +800,9 @@ async fn concurrent_dispatch_attach_cannot_double_bind_pane_or_worktree() {
             branch: "tj/r2".to_string(),
             claim_fencing: 0,
             retries: Default::default(),
+            session_token_hash: None,
+            session_role: None,
+            session_review_round: None,
             now: None,
         },
         ttl_seconds: None,
@@ -840,6 +853,9 @@ async fn concurrent_dispatch_attach_cannot_double_bind_pane_or_worktree() {
             branch: "tj/r3".to_string(),
             claim_fencing: 0,
             retries: Default::default(),
+            session_token_hash: None,
+            session_role: None,
+            session_review_round: None,
             now: None,
         },
         ttl_seconds: None,
@@ -860,6 +876,9 @@ async fn concurrent_dispatch_attach_cannot_double_bind_pane_or_worktree() {
             branch: "tj/r4".to_string(),
             claim_fencing: 0,
             retries: Default::default(),
+            session_token_hash: None,
+            session_role: None,
+            session_review_round: None,
             now: None,
         },
         ttl_seconds: None,
@@ -883,6 +902,7 @@ async fn concurrent_dispatch_attach_cannot_double_bind_pane_or_worktree() {
             task_id: winner_id.clone(),
             actor: "tj".to_string(),
             reason: "done".to_string(),
+            session_token: None,
             now: None,
         })
         .await

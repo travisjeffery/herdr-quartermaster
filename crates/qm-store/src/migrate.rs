@@ -34,6 +34,11 @@ pub const MIGRATIONS: &[EmbeddedMigration] = &[
         name: "0004_state_integrity",
         sql: include_str!("../migrations/0004_state_integrity.sql"),
     },
+    EmbeddedMigration {
+        version: 5,
+        name: "0005_verification_harness",
+        sql: include_str!("../migrations/0005_verification_harness.sql"),
+    },
 ];
 
 /// Applies any unapplied Rust-owned migrations to the target database, verifying

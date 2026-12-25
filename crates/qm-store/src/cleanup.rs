@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::time::SystemTime;
 
 use qm_core::{
-    advisory_lock_id, format_cleanup_note, format_system_time_rfc3339, require_task_id,
+    advisory_lock_id, format_system_time_rfc3339, require_task_id,
     summarize_pending_cleanup_reason, truncate_to_micros, ActiveDispatch, BranchCleanupOutcome,
     CleanupEventSummary, CleanupOutcomeFingerprint, CleanupOverallOutcome, ClosedDispatchedTask,
     DispatchRecord, DomainError, HerdrCleanupOutcome, PendingCleanupTask, RecordCleanupInput,
@@ -17,7 +17,7 @@ use crate::projections::{
     scan_dispatch_projection_row, upsert_cleanup_state_tx, UpsertCleanupProjection,
 };
 use crate::store::Store;
-use crate::write::{append_event_tx, append_event_with_seq_tx, WriteStore};
+use crate::write::{append_event_with_seq_tx, WriteStore};
 
 /// Dedicated session-level PostgreSQL advisory lock held across a live
 /// `cleanup --sweep` run so overlapping hourly timer and manual sweeps cannot
@@ -191,7 +191,7 @@ impl WriteStore {
     ) -> Result<Option<RecordedCleanup>, StoreError> {
         let task_id = require_task_id(&input.task_id, "task id")?;
         let actor = input.actor.trim();
-        let now = truncate_to_micros(input.now.unwrap_or_else(SystemTime::now));
+        let now = truncate_to_micros(input.now.unwrap_or_else(|| self.now()));
         let recorded_at = format_system_time_rfc3339(now);
 
         let mut client = self.get_conn().await?;
@@ -290,48 +290,8 @@ impl WriteStore {
         )
         .await?;
 
-        let note_body = format_cleanup_note(&input.report);
-        let next_seq: i32 = tx
-            .query_one(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM qm.task_notes WHERE task_id = $1",
-                &[&task_id],
-            )
-            .await
-            .map_err(|source| StoreError::Query {
-                context: "compute next note seq for cleanup",
-                source,
-            })?
-            .get(0);
-
-        let note_row = tx
-            .query_one(
-                "INSERT INTO qm.task_notes (task_id, seq, actor, body, created_at) \
-                 VALUES ($1, $2, $3, $4, $5) \
-                 RETURNING id, seq",
-                &[&task_id, &next_seq, &actor, &note_body, &now],
-            )
-            .await
-            .map_err(|source| StoreError::Query {
-                context: "insert cleanup task note",
-                source,
-            })?;
-        let note_id: i64 = note_row.get(0);
-        let note_seq: i32 = note_row.get(1);
-
-        append_event_tx(
-            &tx,
-            "task.note_added",
-            "task",
-            &task_id,
-            actor,
-            &json!({
-                "note_id": note_id,
-                "seq": note_seq,
-            }),
-            now,
-        )
-        .await?;
-
+        // Operational cleanup records live solely in qm.events +
+        // qm.task_cleanup_state (T2.3), never polluting qm.task_notes.
         tx.commit().await.map_err(|source| StoreError::Query {
             context: "commit record_cleanup transaction",
             source,
@@ -339,8 +299,8 @@ impl WriteStore {
 
         Ok(Some(RecordedCleanup {
             event_id,
-            note_id,
-            note_seq,
+            note_id: None,
+            note_seq: None,
             recorded_at,
         }))
     }
@@ -591,7 +551,7 @@ async fn fetch_closed_dispatched_tasks(
     Ok(out)
 }
 
-async fn load_latest_cleanup_event_tx(
+pub(crate) async fn load_latest_cleanup_event_tx(
     tx: &Transaction<'_>,
     task_id: &str,
 ) -> Result<Option<CleanupEventSummary>, StoreError> {

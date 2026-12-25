@@ -22,11 +22,12 @@ pub use protocol::{
 };
 pub use runner::{
     is_transient_readiness_error, parse_env_var_from_proc_environ, start_and_deliver_prompt,
-    transient_readiness_error_kind, transient_readiness_error_kind_for_code, BoxFuture,
-    HerdrBackend, InspectedPane, LaunchDeliveryError, LaunchDeliveryOutcome, LaunchFailureStage,
-    OpenPaneRequest, OpenedPane, PaneFenceProbe, ReadinessPolicy, RunningAgent, SocketHerdrBackend,
-    StartAgentRequest, DEFAULT_READY_INITIAL_BACKOFF, DEFAULT_READY_MAX_BACKOFF,
-    DEFAULT_READY_TIMEOUT, QM_DISPATCH_READY_BACKOFF_MS_ENV, QM_DISPATCH_READY_TIMEOUT_MS_ENV,
+    start_and_deliver_prompt_with_clock, transient_readiness_error_kind,
+    transient_readiness_error_kind_for_code, AsyncClock, BoxFuture, HerdrBackend, InspectedPane,
+    LaunchDeliveryError, LaunchDeliveryOutcome, LaunchFailureStage, OpenPaneRequest, OpenedPane,
+    PaneFenceProbe, ReadinessPolicy, RunningAgent, SocketHerdrBackend, StartAgentRequest,
+    TokioClock, DEFAULT_READY_INITIAL_BACKOFF, DEFAULT_READY_MAX_BACKOFF, DEFAULT_READY_TIMEOUT,
+    QM_DISPATCH_READY_BACKOFF_MS_ENV, QM_DISPATCH_READY_TIMEOUT_MS_ENV,
     TRANSIENT_RPC_CODE_AGENT_NOT_READY, TRANSIENT_RPC_CODE_AGENT_PANE_BUSY,
 };
 pub use trust::{
@@ -37,11 +38,15 @@ pub use trust::{
 pub use worktree::{
     canonical_or_clean_path, delete_merged_branch, delete_merged_branch_async, git_common_dir,
     git_common_dir_async, inspect_branch_for_deletion, inspect_branch_for_deletion_async,
-    inspect_git_checkout, inspect_git_checkout_async, inspect_worktree_for_cleanup,
-    inspect_worktree_for_cleanup_async, list_git_worktrees, list_git_worktrees_async,
-    parse_worktree_porcelain, prepare_task_worktree, prepare_task_worktree_async, prune_worktrees,
-    prune_worktrees_async, remove_clean_merged_worktree, remove_clean_merged_worktree_async,
-    run_git_async, run_git_with_timeout, worktree_target_path, BranchDeleteOutcome,
-    BranchMergeStatus, GitCheckoutInfo, GitWorktree, WorktreeDirtySummary, WorktreeInspection,
-    WorktreePrep, DEFAULT_GIT_TIMEOUT,
+    inspect_git_checkout, inspect_git_checkout_async, inspect_git_worktree_state,
+    inspect_git_worktree_state_async, inspect_worktree_for_cleanup,
+    inspect_worktree_for_cleanup_async, is_review_worktree_path, list_git_worktrees,
+    list_git_worktrees_async, list_task_review_worktrees, parse_worktree_porcelain,
+    prepare_readonly_review_worktree, prepare_readonly_review_worktree_async,
+    prepare_task_worktree, prepare_task_worktree_async, prune_worktrees, prune_worktrees_async,
+    remove_clean_merged_worktree, remove_clean_merged_worktree_async,
+    remove_readonly_review_worktree, remove_readonly_review_worktree_async,
+    review_worktree_target_path, run_git_async, run_git_with_timeout, worktree_target_path,
+    BranchDeleteOutcome, BranchMergeStatus, GitCheckoutInfo, GitWorktree, WorktreeDirtySummary,
+    WorktreeInspection, WorktreePrep, DEFAULT_GIT_TIMEOUT, REVIEW_WORKTREE_DIR_PREFIX,
 };

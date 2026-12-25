@@ -5,12 +5,11 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use qm_core::{
-    advisory_lock_id, clean_labels, format_stuck_active_note, format_system_time_rfc3339,
-    generate_task_id, is_valid_schedule_name, is_valid_task_kind, truncate_to_micros,
-    ConfiguredSchedule, CreateTaskInput, DomainError, EscalationReason, ReviewLoopStatus,
-    ScheduleEntry, ScheduleRun, StuckScheduledTask, TaskDetail, TaskStatus,
-    DEFAULT_TASK_ISSUE_TYPE, DEFAULT_TASK_PRIORITY, EVENT_SCHEDULE_STUCK,
-    EVENT_SCHEDULE_STUCK_CLEARED, TASK_ID_ATTEMPTS, TASK_KIND_DEFAULT,
+    advisory_lock_id, clean_labels, format_system_time_rfc3339, generate_task_id,
+    is_valid_schedule_name, is_valid_task_kind, truncate_to_micros, ConfiguredSchedule,
+    CreateTaskInput, DomainError, EscalationReason, ReviewLoopStatus, ScheduleEntry, ScheduleRun,
+    StuckScheduledTask, TaskDetail, TaskStatus, DEFAULT_TASK_ISSUE_TYPE, DEFAULT_TASK_PRIORITY,
+    EVENT_SCHEDULE_STUCK, EVENT_SCHEDULE_STUCK_CLEARED, TASK_ID_ATTEMPTS, TASK_KIND_DEFAULT,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -617,48 +616,6 @@ impl WriteStore {
             }
         }
 
-        let note_body = format_stuck_active_note(schedule_name, reason_code, summary);
-        let next_seq: i32 = tx
-            .query_one(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM qm.task_notes WHERE task_id = $1",
-                &[&task_id],
-            )
-            .await
-            .map_err(|source| StoreError::Query {
-                context: "compute next note seq for stuck alert",
-                source,
-            })?
-            .get(0);
-
-        let note_row = tx
-            .query_one(
-                "INSERT INTO qm.task_notes (task_id, seq, actor, body, created_at) \
-                 VALUES ($1, $2, $3, $4, $5) \
-                 RETURNING id, seq",
-                &[&task_id, &next_seq, &actor, &note_body, &now],
-            )
-            .await
-            .map_err(|source| StoreError::Query {
-                context: "insert stuck alert task note",
-                source,
-            })?;
-        let note_id: i64 = note_row.get(0);
-        let note_seq: i32 = note_row.get(1);
-
-        append_event_tx(
-            &tx,
-            "task.note_added",
-            "task",
-            task_id,
-            actor,
-            &json!({
-                "note_id": note_id,
-                "seq": note_seq,
-            }),
-            now,
-        )
-        .await?;
-
         let normalized_summary = summary.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut payload = json!({
             "schedule_name": schedule_name,
@@ -718,7 +675,7 @@ impl WriteStore {
     ) -> Result<bool, StoreError> {
         let task_id = task_id.trim();
         let actor = actor.trim();
-        let now = truncate_to_micros(now.unwrap_or_else(SystemTime::now));
+        let now = truncate_to_micros(now.unwrap_or_else(|| self.now()));
 
         let mut client = self.get_conn().await?;
         let tx = client
@@ -931,6 +888,44 @@ pub fn discover_configured_schedules(dir: &Path) -> Result<Vec<ConfiguredSchedul
 
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
+}
+
+/// Loads the currently active schedule stuck alert for a single task from
+/// `qm.task_schedule_alerts` (if any). Used by `prime` and `task_detail`.
+pub(crate) async fn load_active_schedule_alert_tx(
+    tx: &Transaction<'_>,
+    task_id: &str,
+) -> Result<Option<StuckScheduledTask>, StoreError> {
+    let row = tx
+        .query_opt(
+            "SELECT sa.task_id, sa.schedule_name, t.title, t.status, \
+                    sa.reason_code, sa.summary, sa.detected_at, sa.event_id \
+             FROM qm.task_schedule_alerts sa \
+             JOIN qm.tasks t ON t.id = sa.task_id \
+             WHERE sa.task_id = $1 AND sa.active = TRUE",
+            &[&task_id],
+        )
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "load active schedule alert for task",
+            source,
+        })?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let status_raw: String = row.get(3);
+    let status = TaskStatus::parse(&status_raw)?;
+    let detected_at: SystemTime = row.get(6);
+    Ok(Some(StuckScheduledTask {
+        task_id: row.get(0),
+        schedule_name: row.get(1),
+        title: row.get(2),
+        status,
+        reason_code: row.get(4),
+        summary: row.get(5),
+        detected_at: format_system_time_rfc3339(detected_at),
+        event_id: row.get(7),
+    }))
 }
 
 /// Loads non-closed scheduled tasks that are currently stuck (either via an

@@ -230,6 +230,9 @@ async fn close_by_operator_enforces_all_cross_entity_cleanup_invariants() {
             branch: "tj/op-close".to_string(),
             claim_fencing: 2,
             retries: DispatchRetrySummary::default(),
+            session_token_hash: None,
+            session_role: None,
+            session_review_round: None,
             now: None,
         })
         .await
@@ -258,6 +261,7 @@ async fn close_by_operator_enforces_all_cross_entity_cleanup_invariants() {
             requested_by: "tj".to_string(),
             max_rounds: Some(3),
             reset: false,
+            session_token: None,
             now: None,
         })
         .await
@@ -325,6 +329,7 @@ async fn close_by_operator_enforces_all_cross_entity_cleanup_invariants() {
             task_id: task.id.clone(),
             actor: "tj".to_string(),
             reason: "superseded by sprint 2".to_string(),
+            session_token: None,
             now: None,
         })
         .await
@@ -424,6 +429,7 @@ async fn escalation_reason_replaces_magic_string_prose_coupling() {
             requested_by: "tj".to_string(),
             max_rounds: Some(3),
             reset: false,
+            session_token: None,
             now: None,
         })
         .await
@@ -449,6 +455,7 @@ async fn escalation_reason_replaces_magic_string_prose_coupling() {
                 weak: None,
             },
             weak_override: None,
+            session_token: None,
             now: None,
         })
         .await
@@ -514,6 +521,7 @@ async fn escalation_reason_replaces_magic_string_prose_coupling() {
                 }],
             },
             caller_worker_task: None,
+            session_token: None,
             now: None,
         })
         .await

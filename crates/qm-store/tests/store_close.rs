@@ -220,6 +220,7 @@ async fn verified_close_explicit_and_derived_criteria() {
                     criteria: vec![passed("Unit tests pass", "ok", "cargo test")],
                     weak: None,
                 },
+                session_token: None,
                 now: None,
             })
             .await
@@ -242,6 +243,7 @@ async fn verified_close_explicit_and_derived_criteria() {
                     ],
                     weak: None,
                 },
+                session_token: None,
                 now: None,
             })
             .await
@@ -265,6 +267,7 @@ async fn verified_close_explicit_and_derived_criteria() {
                     ],
                     weak: None,
                 },
+                session_token: None,
                 now: None,
             })
             .await
@@ -304,11 +307,11 @@ async fn verified_close_explicit_and_derived_criteria() {
             format!("inconsistent task detail after close: {detail:?}"),
         )?;
         check(
-            detail
-                .notes
-                .iter()
-                .any(|n| n.body.starts_with("VERIFY: pass [verifier]")),
-            format!("missing VERIFY: pass note: {:?}", detail.notes),
+            !detail.notes.iter().any(|n| n.body.starts_with("VERIFY:")),
+            format!(
+                "operational VERIFY records must stay decoupled from qm.task_notes: {:?}",
+                detail.notes
+            ),
         )?;
 
         let fetched = h
@@ -365,6 +368,7 @@ async fn verified_close_explicit_and_derived_criteria() {
                     )],
                     weak: None,
                 },
+                session_token: None,
                 now: None,
             })
             .await
@@ -409,6 +413,7 @@ async fn failed_evaluation_records_findings_and_never_overridden_by_attestation(
                         ],
                         weak: None,
                     },
+                    session_token: None,
                     now: None,
                 })
                 .await
@@ -435,12 +440,11 @@ async fn failed_evaluation_records_findings_and_never_overridden_by_attestation(
                 format!("failed close must leave task open: {detail:?}"),
             )?;
             check(
-                detail.notes.iter().any(|n| {
-                    n.body.starts_with("VERIFY: fail [verifier]")
-                        && n.body.contains("Metrics endpoint returns 200")
-                        && n.body.contains("returned HTTP 503")
-                }),
-                format!("missing failure note: {:?}", detail.notes),
+                !detail.notes.iter().any(|n| n.body.starts_with("VERIFY:")),
+                format!(
+                    "operational VERIFY records must stay decoupled from qm.task_notes: {:?}",
+                    detail.notes
+                ),
             )?;
             check(
                 h.reader
@@ -472,6 +476,7 @@ async fn failed_evaluation_records_findings_and_never_overridden_by_attestation(
                         criteria: vec![attested("Metrics endpoint returns 200", "200", "curl")],
                     },
                     caller_worker_task: None,
+                    session_token: None,
                     now: None,
                 })
                 .await
@@ -496,6 +501,7 @@ async fn failed_evaluation_records_findings_and_never_overridden_by_attestation(
                         ],
                         weak: None,
                     },
+                    session_token: None,
                     now: None,
                 })
                 .await
@@ -521,6 +527,7 @@ async fn failed_evaluation_records_findings_and_never_overridden_by_attestation(
                         criteria: vec![attested("Metrics endpoint returns 200", "200", "curl")],
                     },
                     caller_worker_task: None,
+                    session_token: None,
                     now: None,
                 })
                 .await
@@ -544,6 +551,7 @@ async fn failed_evaluation_records_findings_and_never_overridden_by_attestation(
                         ],
                         weak: None,
                     },
+                    session_token: None,
                     now: None,
                 })
                 .await
@@ -599,6 +607,7 @@ async fn unverifiable_credits_passed_and_attestation_rules_enforced() {
                         ],
                         weak: None,
                     },
+                    session_token: None,
                     now: None,
                 })
                 .await
@@ -655,6 +664,7 @@ async fn unverifiable_credits_passed_and_attestation_rules_enforced() {
                         ],
                     },
                     caller_worker_task: None,
+                    session_token: None,
                     now: None,
                 })
                 .await
@@ -679,6 +689,7 @@ async fn unverifiable_credits_passed_and_attestation_rules_enforced() {
                         )],
                     },
                     caller_worker_task: None,
+                    session_token: None,
                     now: None,
                 })
                 .await
@@ -706,6 +717,7 @@ async fn unverifiable_credits_passed_and_attestation_rules_enforced() {
                         ],
                     },
                     caller_worker_task: None,
+                    session_token: None,
                     now: None,
                 })
                 .await
@@ -730,6 +742,7 @@ async fn unverifiable_credits_passed_and_attestation_rules_enforced() {
                             ],
                         },
                         caller_worker_task: None,
+                        session_token: None,
                         now: None,
                     })
                     .await
@@ -755,6 +768,7 @@ async fn unverifiable_credits_passed_and_attestation_rules_enforced() {
                             ],
                         },
                         caller_worker_task: Some(worker_env),
+                        session_token: None,
                         now: None,
                     })
                     .await
@@ -783,6 +797,7 @@ async fn unverifiable_credits_passed_and_attestation_rules_enforced() {
                         ],
                     },
                     caller_worker_task: None,
+                    session_token: None,
                     now: None,
                 })
                 .await
@@ -814,27 +829,27 @@ async fn unverifiable_credits_passed_and_attestation_rules_enforced() {
                 format!("unexpected attested verdict evidence: {}", verdict.evidence),
             )?;
 
-            // Note records one line per attested criterion.
+            // Operational VERIFY records stay out of qm.task_notes; verdict evidence holds attested criteria.
             let detail = h
                 .reader
                 .task_detail(&task.id, 10)
                 .await
                 .map_err(|e| e.to_string())?;
-            let attest_note = detail
-                .notes
-                .iter()
-                .find(|n| n.body.starts_with("VERIFY: attested [coordinator]"))
-                .ok_or("missing VERIFY: attested note")?;
-            let attested_lines: Vec<&str> = attest_note
-                .body
-                .lines()
-                .filter(|l| l.starts_with("✓ (attested) "))
-                .collect();
             check(
-                attested_lines.len() == 2
-                    && attested_lines[0].contains("Staging pod is Ready")
-                    && attested_lines[1].contains("Alert rule is active"),
-                format!("unexpected attested note lines: {attested_lines:?}"),
+                !detail.notes.iter().any(|n| n.body.starts_with("VERIFY:")),
+                format!(
+                    "operational VERIFY records must stay decoupled from qm.task_notes: {:?}",
+                    detail.notes
+                ),
+            )?;
+            let attested_criteria = verdict.evidence["attested_criteria"]
+                .as_array()
+                .ok_or("missing attested_criteria array in verdict evidence")?;
+            check(
+                attested_criteria.len() == 2
+                    && attested_criteria[0]["criterion"] == "Staging pod is Ready"
+                    && attested_criteria[1]["criterion"] == "Alert rule is active",
+                format!("unexpected attested criteria in verdict evidence: {attested_criteria:?}"),
             )?;
 
             // Catchup reports close_verdict_kind = "attested".
@@ -880,6 +895,7 @@ async fn attestation_refused_without_prior_when_superseded_or_when_context_chang
                         criteria: vec![attested("Done", "saw it", "manual")],
                     },
                     caller_worker_task: None,
+                    session_token: None,
                     now: None,
                 })
                 .await
@@ -909,6 +925,7 @@ async fn attestation_refused_without_prior_when_superseded_or_when_context_chang
                         criteria: vec![blocked("Endpoint healthy", "no curl")],
                         weak: None,
                     },
+                    session_token: None,
                     now: None,
                 })
                 .await
@@ -925,6 +942,7 @@ async fn attestation_refused_without_prior_when_superseded_or_when_context_chang
                         criteria: vec![failed("Endpoint healthy", "500 error", "curl")],
                         weak: None,
                     },
+                    session_token: None,
                     now: None,
                 })
                 .await
@@ -941,6 +959,7 @@ async fn attestation_refused_without_prior_when_superseded_or_when_context_chang
                         criteria: vec![attested("Endpoint healthy", "200", "curl")],
                     },
                     caller_worker_task: None,
+                    session_token: None,
                     now: None,
                 })
                 .await
@@ -969,6 +988,7 @@ async fn attestation_refused_without_prior_when_superseded_or_when_context_chang
                         criteria: vec![blocked("Service running", "no ssh")],
                         weak: None,
                     },
+                    session_token: None,
                     now: None,
                 })
                 .await
@@ -997,6 +1017,7 @@ async fn attestation_refused_without_prior_when_superseded_or_when_context_chang
                         criteria: vec![attested("Service running", "active", "ssh")],
                     },
                     caller_worker_task: None,
+                    session_token: None,
                     now: None,
                 })
                 .await
@@ -1025,6 +1046,7 @@ async fn attestation_refused_without_prior_when_superseded_or_when_context_chang
                         criteria: vec![blocked("Old criterion", "no access")],
                         weak: None,
                     },
+                    session_token: None,
                     now: None,
                 })
                 .await
@@ -1047,6 +1069,7 @@ async fn attestation_refused_without_prior_when_superseded_or_when_context_chang
                         criteria: vec![attested("Old criterion", "saw it", "manual")],
                     },
                     caller_worker_task: None,
+                    session_token: None,
                     now: None,
                 })
                 .await
@@ -1075,6 +1098,7 @@ async fn attestation_refused_without_prior_when_superseded_or_when_context_chang
                         criteria: vec![blocked("Checked", "policy")],
                         weak: None,
                     },
+                    session_token: None,
                     now: None,
                 })
                 .await
@@ -1093,6 +1117,7 @@ async fn attestation_refused_without_prior_when_superseded_or_when_context_chang
                         criteria: vec![attested("Checked", "ok", "cmd")],
                     },
                     caller_worker_task: None,
+                    session_token: None,
                     now: None,
                 })
                 .await
@@ -1131,6 +1156,7 @@ async fn weak_criteria_spends_no_failure_and_allows_strengthened_close() {
                         why: "missing criteria".to_string(),
                         suggest: vec![],
                     },
+                    session_token: None,
                     now: None,
                 })
                 .await
@@ -1167,6 +1193,7 @@ async fn weak_criteria_spends_no_failure_and_allows_strengthened_close() {
                             "PR merged to main".to_string(),
                         ],
                     },
+                    session_token: None,
                     now: None,
                 })
                 .await
@@ -1195,11 +1222,22 @@ async fn weak_criteria_spends_no_failure_and_allows_strengthened_close() {
                 .await
                 .map_err(|e| e.to_string())?;
             check(
-                notes.iter().any(|n| {
-                    n.body.starts_with("VERIFY: weak criteria [verifier]")
-                        && n.body.contains("Cache hit integration test passes")
-                }),
-                format!("missing weak suggestion note: {notes:?}"),
+                !notes.iter().any(|n| n.body.starts_with("VERIFY:")),
+                format!(
+                    "operational VERIFY records must stay decoupled from qm.task_notes: {notes:?}"
+                ),
+            )?;
+            let weak_ev = events
+                .iter()
+                .find(|e| e.kind == EVENT_VERIFY_WEAK)
+                .ok_or("missing EVENT_VERIFY_WEAK")?;
+            check(
+                weak_ev.payload["weak"]["suggest"]
+                    .as_array()
+                    .is_some_and(|arr| {
+                        arr.iter().any(|s| s == "Cache hit integration test passes")
+                    }),
+                format!("missing weak suggestion in verify_weak event: {weak_ev:?}"),
             )?;
 
             // Weak beats pass in combined evaluation too.
@@ -1216,6 +1254,7 @@ async fn weak_criteria_spends_no_failure_and_allows_strengthened_close() {
                             suggest: vec!["Cache hit integration test passes".to_string()],
                         }),
                     },
+                    session_token: None,
                     now: None,
                 })
                 .await
@@ -1255,6 +1294,7 @@ async fn weak_criteria_spends_no_failure_and_allows_strengthened_close() {
                         ],
                         weak: None,
                     },
+                    session_token: None,
                     now: None,
                 })
                 .await
@@ -1305,6 +1345,7 @@ async fn operator_close_already_closed_refusal_and_status_guard() {
                     task_id: task.id.clone(),
                     actor: "tj".to_string(),
                     reason: "   ".to_string(),
+                    session_token: None,
                     now: None,
                 })
                 .await
@@ -1320,6 +1361,7 @@ async fn operator_close_already_closed_refusal_and_status_guard() {
                     task_id: task.id.clone(),
                     actor: "".to_string(),
                     reason: "superseded".to_string(),
+                    session_token: None,
                     now: None,
                 })
                 .await
@@ -1336,6 +1378,7 @@ async fn operator_close_already_closed_refusal_and_status_guard() {
                     task_id: task.id.clone(),
                     actor: "tj".to_string(),
                     reason: "obsolete after architecture change".to_string(),
+                    session_token: None,
                     now: None,
                 })
                 .await
@@ -1359,6 +1402,7 @@ async fn operator_close_already_closed_refusal_and_status_guard() {
                     task_id: task.id.clone(),
                     actor: "tj".to_string(),
                     reason: "again".to_string(),
+                    session_token: None,
                     now: None,
                 })
                 .await
@@ -1378,6 +1422,7 @@ async fn operator_close_already_closed_refusal_and_status_guard() {
                         criteria: vec![passed("Some unchecked criterion", "ok", "cmd")],
                         weak: None,
                     },
+                    session_token: None,
                     now: None,
                 })
                 .await
@@ -1397,6 +1442,7 @@ async fn operator_close_already_closed_refusal_and_status_guard() {
                         criteria: vec![attested("Some unchecked criterion", "ok", "cmd")],
                     },
                     caller_worker_task: None,
+                    session_token: None,
                     now: None,
                 })
                 .await
@@ -1416,6 +1462,7 @@ async fn operator_close_already_closed_refusal_and_status_guard() {
                         why: "weak".to_string(),
                         suggest: vec![],
                     },
+                    session_token: None,
                     now: None,
                 })
                 .await

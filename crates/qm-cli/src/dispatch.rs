@@ -1007,6 +1007,9 @@ pub async fn execute_dispatch_attach(
                 branch,
                 claim_fencing: 0, // Populated atomically by attach_dispatch.
                 retries: DispatchRetrySummary::default(),
+                session_token_hash: None,
+                session_role: None,
+                session_review_round: None,
                 now: None,
             },
             ttl_seconds: req.ttl_seconds,
@@ -1831,6 +1834,7 @@ mod tests {
                 task_id: closed_task.id.clone(),
                 actor: "tj".to_string(),
                 reason: "done".to_string(),
+                session_token: None,
                 now: None,
             })
             .await
@@ -2157,16 +2161,20 @@ mod tests {
         assert_eq!(detail.claim.fencing, 1);
         assert!(store.latest_dispatch(&task.id).await.unwrap().is_none());
         assert!(
-            detail
+            !detail
                 .notes
                 .iter()
-                .any(|n| n.body.starts_with(DISPATCH_FAILED_NOTE_PREFIX)
-                    && n.body.contains("prime was never delivered")),
-            "expected DISPATCH FAILED note stating prime was never delivered, got: {:?}",
+                .any(|n| n.body.starts_with(DISPATCH_FAILED_NOTE_PREFIX)),
+            "operational dispatch failures must stay decoupled from qm.task_notes, got: {:?}",
             detail.notes
         );
+        let latest_fail = detail
+            .latest_dispatch_failure
+            .as_ref()
+            .expect("latest_dispatch_failure projection must be populated");
+        assert_eq!(latest_fail.stage, "readiness");
 
-        // Events prove the durable failure record (status + dispatch_failed + note)
+        // Events prove the durable failure record (status + dispatch_failed)
         // existed BEFORE the claim was released.
         let events = store
             .list_events(0, Some("task"), Some(&task.id), 50)
@@ -2180,10 +2188,6 @@ mod tests {
             .iter()
             .find(|e| e.kind == EVENT_TASK_DISPATCH_FAILED)
             .expect("task.dispatch_failed event");
-        let note_ev = events
-            .iter()
-            .find(|e| e.kind == "task.note_added")
-            .expect("task.note_added event");
         let unclaim_ev = events
             .iter()
             .find(|e| e.kind == "task.unclaimed")
@@ -2194,13 +2198,10 @@ mod tests {
         assert_eq!(unclaim_ev.payload["fencing"], 1);
         assert_eq!(unclaim_ev.payload["status"], "needs_me");
         assert!(
-            status_ev.seq < unclaim_ev.seq
-                && fail_ev.seq < unclaim_ev.seq
-                && note_ev.seq < unclaim_ev.seq,
-            "failure record must be persisted strictly before claim release: status={} fail={} note={} unclaim={}",
+            status_ev.seq < unclaim_ev.seq && fail_ev.seq < unclaim_ev.seq,
+            "failure record must be persisted strictly before claim release: status={} fail={} unclaim={}",
             status_ev.seq,
             fail_ev.seq,
-            note_ev.seq,
             unclaim_ev.seq
         );
 
@@ -2424,11 +2425,13 @@ mod tests {
         assert_eq!(detail_a.status, "in_progress");
         assert_eq!(detail_a.claim.claimed_by, "claude");
         assert_eq!(detail_a.claim.fencing, 1);
-        assert!(detail_a
-            .notes
-            .iter()
-            .any(|n| n.body.starts_with("DISPATCH:")
-                && n.body.contains("retries=3 (agent_pane_busy=3)")));
+        assert!(
+            !detail_a
+                .notes
+                .iter()
+                .any(|n| n.body.starts_with("DISPATCH:")),
+            "operational dispatch records must stay decoupled from qm.task_notes"
+        );
         assert_eq!(
             store
                 .task_verification_state(&task_a.id)
@@ -2436,7 +2439,7 @@ mod tests {
                 .unwrap()
                 .context_digest,
             digest_before,
-            "DISPATCH note with retries must not perturb context_digest"
+            "dispatch recording must not perturb context_digest"
         );
 
         let latest_a = store
@@ -2647,14 +2650,19 @@ mod tests {
         assert_eq!(detail.claim.fencing, 1);
         assert!(store.latest_dispatch(&task.id).await.unwrap().is_none());
         assert!(
-            detail.notes.iter().any(|n| {
-                n.body.starts_with(DISPATCH_FAILED_NOTE_PREFIX)
-                    && n.body.contains("prime was never delivered")
-                    && n.body.contains("agent_pane_busy")
-            }),
-            "expected DISPATCH FAILED note with prime-never-delivered and agent_pane_busy: {:?}",
+            !detail
+                .notes
+                .iter()
+                .any(|n| n.body.starts_with(DISPATCH_FAILED_NOTE_PREFIX)),
+            "operational dispatch failure records must stay decoupled from qm.task_notes: {:?}",
             detail.notes
         );
+        let latest_fail = detail
+            .latest_dispatch_failure
+            .as_ref()
+            .expect("latest_dispatch_failure must be populated");
+        assert_eq!(latest_fail.stage, "agent_start");
+        assert!(latest_fail.error.contains("agent_pane_busy"));
 
         let events = store
             .list_events(0, Some("task"), Some(&task.id), 50)
@@ -2668,10 +2676,6 @@ mod tests {
             .iter()
             .find(|e| e.kind == EVENT_TASK_DISPATCH_FAILED)
             .expect("task.dispatch_failed event");
-        let note_ev = events
-            .iter()
-            .find(|e| e.kind == "task.note_added")
-            .expect("task.note_added event");
         let unclaim_ev = events
             .iter()
             .find(|e| e.kind == "task.unclaimed")
@@ -2690,13 +2694,10 @@ mod tests {
         assert_eq!(unclaim_ev.payload["fencing"], 1);
         assert_eq!(unclaim_ev.payload["status"], "needs_me");
         assert!(
-            status_ev.seq < unclaim_ev.seq
-                && fail_ev.seq < unclaim_ev.seq
-                && note_ev.seq < unclaim_ev.seq,
-            "failure record must be persisted strictly before claim release: status={} fail={} note={} unclaim={}",
+            status_ev.seq < unclaim_ev.seq && fail_ev.seq < unclaim_ev.seq,
+            "failure record must be persisted strictly before claim release: status={} fail={} unclaim={}",
             status_ev.seq,
             fail_ev.seq,
-            note_ev.seq,
             unclaim_ev.seq
         );
 
@@ -3394,11 +3395,27 @@ mod tests {
         assert!(rendered_manual.contains("QUARTERMASTER_TASK could not be armed"));
 
         let manual_detail = store.task_detail(&manual_task.id, 10).await.unwrap();
-        assert!(manual_detail.notes.iter().any(|n| {
-            n.body.contains("pane=w3:p1")
-                && n.body.contains("fence=unarmed")
-                && n.body.contains("QUARTERMASTER_TASK could not be armed")
-        }));
+        assert_eq!(
+            manual_detail.latest_dispatch.as_ref().unwrap().pane_id,
+            "w3:p1"
+        );
+        assert!(
+            manual_detail.notes.is_empty(),
+            "operational attach records must stay decoupled from qm.task_notes"
+        );
+        let manual_events = store
+            .list_events(0, Some("task"), Some(&manual_task.id), 20)
+            .await
+            .unwrap();
+        let manual_disp_ev = manual_events
+            .iter()
+            .find(|e| e.kind == EVENT_TASK_DISPATCH_ATTACHED)
+            .expect("manual attach dispatch event");
+        assert_eq!(manual_disp_ev.payload["fence_state"], "unarmed");
+        assert!(manual_disp_ev.payload["fence_detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("QUARTERMASTER_TASK could not be armed"));
         assert!(
             execute_focus(&store, &herdr, &manual_task.id, true)
                 .await

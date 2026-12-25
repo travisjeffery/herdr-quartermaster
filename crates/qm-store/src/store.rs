@@ -1,27 +1,33 @@
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
 use qm_core::{
     format_system_time_rfc3339, is_valid_lease_resource, is_valid_task_status, require_task_id,
-    CatchupData, DepType, DomainError, Event, Lease, LeaseState, NeedsYouTask, OpenDecision,
-    ScheduleEntry, ScheduleRun, SchemaStatus, TableCounts, TaskClaim, TaskDependency, TaskDetail,
-    TaskHold, TaskKind, TaskListFilter, TaskNote, TaskStatus, TaskSummary, VerdictKind,
+    truncate_to_micros, CatchupData, Clock, DepType, DomainError, Event, Lease, LeaseState,
+    NeedsYouTask, OpenDecision, ScheduleEntry, ScheduleRun, SchemaStatus, SystemClock, TableCounts,
+    TaskClaim, TaskDependency, TaskDetail, TaskHold, TaskKind, TaskListFilter, TaskNote,
+    TaskStatus, TaskSummary, VerdictKind,
 };
 use serde_json::Value;
 use tokio_postgres::{Config as PgConfig, IsolationLevel, NoTls, Row};
 
-use crate::cleanup::load_pending_cleanups_tx;
+use crate::cleanup::{load_latest_cleanup_event_tx, load_pending_cleanups_tx};
 use crate::close::load_task_detail_verification_tx;
-use crate::dispatch::{load_active_dispatches_tx, load_latest_dispatch_tx};
+use crate::dispatch::{
+    load_active_dispatches_tx, load_latest_dispatch_failure_tx, load_latest_dispatch_tx,
+};
 use crate::error::StoreError;
 use crate::messages::load_catchup_sibling_data_tx;
 use crate::migrate::{read_schema_status_from_client, validate_schema_status};
 use crate::review::{load_awaiting_attestation_tasks_tx, load_review_loop_summaries_tx};
 use crate::schedules::{
-    discover_configured_schedules, load_stuck_scheduled_tasks_tx, merge_schedules_with_stuck,
+    discover_configured_schedules, load_active_schedule_alert_tx, load_stuck_scheduled_tasks_tx,
+    merge_schedules_with_stuck,
 };
+use crate::submit::load_latest_submission_tx;
 use crate::write::WriteStore;
 
 pub const DEFAULT_PG_SOCKET: &str = "/run/user/1000/qm-pg";
@@ -95,6 +101,7 @@ fn env_or(key: &str, default: &str) -> String {
 pub struct Store {
     pool: Pool,
     config: ConnectConfig,
+    clock: Arc<dyn Clock>,
 }
 
 impl Store {
@@ -133,9 +140,24 @@ impl Store {
                 detail: err.to_string(),
             })?;
 
-        let store = Self { pool, config };
+        let store = Self {
+            pool,
+            config,
+            clock: Arc::new(SystemClock),
+        };
         let _ = store.get_conn_for_connect().await?;
         Ok(store)
+    }
+
+    /// Returns a clone of this read-only store handle backed by `clock` so
+    /// explicit `$now` SQL predicates use simulated time in tests and DST.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    pub fn now(&self) -> SystemTime {
+        truncate_to_micros(self.clock.now())
     }
 
     pub async fn connect_unchecked_env() -> Result<Self, StoreError> {
@@ -211,13 +233,14 @@ impl Store {
         filter: &TaskListFilter,
     ) -> Result<Vec<TaskSummary>, StoreError> {
         let mut client = self.get_conn().await?;
-        fetch_list_tasks(&mut client, filter).await
+        fetch_list_tasks(&mut client, filter, self.now()).await
     }
 
     pub async fn list_recent_tasks(&self, limit: i64) -> Result<Vec<TaskSummary>, StoreError> {
         if limit < 0 {
             return Err(DomainError::InvalidInput("limit must be non-negative".to_string()).into());
         }
+        let now = self.now();
         let mut client = self.get_conn().await?;
         let tx = client
             .build_transaction()
@@ -232,14 +255,14 @@ impl Store {
             .query(
                 "SELECT t.id, t.title, t.status, t.priority, t.repo, t.parent_id, \
                         t.claimed_by, t.claim_fencing, \
-                        (t.held_at IS NOT NULL AND (t.hold_until IS NULL OR t.hold_until > now())) AS held, \
+                        (t.held_at IS NOT NULL AND (t.hold_until IS NULL OR t.hold_until > $2)) AS held, \
                         t.hold_until, t.created_at, t.updated_at, t.closed_at, \
                         v.kind AS close_verdict_kind \
                  FROM qm.tasks t \
                  LEFT JOIN qm.close_verdicts v ON v.id = t.close_verdict_id \
                  ORDER BY t.created_at DESC, t.id DESC \
                  LIMIT $1",
-                &[&limit],
+                &[&limit, &now],
             )
             .await
             .map_err(|source| StoreError::Query {
@@ -262,9 +285,20 @@ impl Store {
         repo: Option<&str>,
         limit: i64,
     ) -> Result<Vec<TaskSummary>, StoreError> {
+        self.list_ready_tasks_at(repo, limit, self.now()).await
+    }
+
+    /// Evaluates task readiness strictly against explicit `now` (never SQL `now()`).
+    pub async fn list_ready_tasks_at(
+        &self,
+        repo: Option<&str>,
+        limit: i64,
+        now: SystemTime,
+    ) -> Result<Vec<TaskSummary>, StoreError> {
         if limit < 0 {
             return Err(DomainError::InvalidInput("limit must be non-negative".to_string()).into());
         }
+        let now = truncate_to_micros(now);
         let mut client = self.get_conn().await?;
         let tx = client
             .build_transaction()
@@ -278,25 +312,81 @@ impl Store {
         let repo_clean = repo.map(str::trim).filter(|s| !s.is_empty());
         let rows = if let Some(repo_key) = repo_clean {
             tx.query(
-                "SELECT id, title, status, priority, repo, parent_id, claimed_by, claim_fencing, \
-                        FALSE AS held, hold_until, created_at, updated_at, closed_at, \
+                "SELECT t.id, t.title, t.status, t.priority, t.repo, t.parent_id, \
+                        t.claimed_by, t.claim_fencing, \
+                        FALSE AS held, t.hold_until, t.created_at, t.updated_at, t.closed_at, \
                         NULL::text AS close_verdict_kind \
-                 FROM qm.ready_tasks \
-                 WHERE repo = $1 \
-                 ORDER BY priority ASC, created_at ASC, id ASC \
+                 FROM qm.tasks t \
+                 WHERE t.status = 'open' \
+                   AND t.task_kind = 'task' \
+                   AND t.repo = $1 \
+                   AND (t.claimed_by = '' OR (t.claim_expires_at IS NOT NULL AND t.claim_expires_at <= $3)) \
+                   AND (t.held_at IS NULL OR (t.hold_until IS NOT NULL AND t.hold_until <= $3)) \
+                   AND NOT EXISTS ( \
+                       SELECT 1 \
+                       FROM qm.task_dependencies d \
+                       LEFT JOIN qm.tasks blocker ON blocker.id = d.depends_on_task_id \
+                       WHERE d.task_id = t.id \
+                         AND d.dep_type = 'blocks' \
+                         AND (d.depends_on_external IS NOT NULL OR blocker.status IS DISTINCT FROM 'closed') \
+                   ) \
+                   AND NOT EXISTS ( \
+                       WITH RECURSIVE ancestors(id, parent_id, status, held_at, hold_until, depth, path) AS ( \
+                           SELECT p.id, p.parent_id, p.status, p.held_at, p.hold_until, 1, ARRAY[t.id, p.id] \
+                           FROM qm.tasks p \
+                           WHERE p.id = t.parent_id \
+                           UNION ALL \
+                           SELECT p.id, p.parent_id, p.status, p.held_at, p.hold_until, a.depth + 1, a.path || p.id \
+                           FROM ancestors a \
+                           JOIN qm.tasks p ON p.id = a.parent_id \
+                           WHERE a.depth < 32 AND NOT (p.id = ANY(a.path)) \
+                       ) \
+                       SELECT 1 FROM ancestors a \
+                       WHERE (a.held_at IS NOT NULL AND (a.hold_until IS NULL OR a.hold_until > $3)) \
+                          OR a.status = 'blocked' \
+                   ) \
+                 ORDER BY t.priority ASC, t.created_at ASC, t.id ASC \
                  LIMIT $2",
-                &[&repo_key, &limit],
+                &[&repo_key, &limit, &now],
             )
             .await
         } else {
             tx.query(
-                "SELECT id, title, status, priority, repo, parent_id, claimed_by, claim_fencing, \
-                        FALSE AS held, hold_until, created_at, updated_at, closed_at, \
+                "SELECT t.id, t.title, t.status, t.priority, t.repo, t.parent_id, \
+                        t.claimed_by, t.claim_fencing, \
+                        FALSE AS held, t.hold_until, t.created_at, t.updated_at, t.closed_at, \
                         NULL::text AS close_verdict_kind \
-                 FROM qm.ready_tasks \
-                 ORDER BY priority ASC, created_at ASC, id ASC \
+                 FROM qm.tasks t \
+                 WHERE t.status = 'open' \
+                   AND t.task_kind = 'task' \
+                   AND (t.claimed_by = '' OR (t.claim_expires_at IS NOT NULL AND t.claim_expires_at <= $2)) \
+                   AND (t.held_at IS NULL OR (t.hold_until IS NOT NULL AND t.hold_until <= $2)) \
+                   AND NOT EXISTS ( \
+                       SELECT 1 \
+                       FROM qm.task_dependencies d \
+                       LEFT JOIN qm.tasks blocker ON blocker.id = d.depends_on_task_id \
+                       WHERE d.task_id = t.id \
+                         AND d.dep_type = 'blocks' \
+                         AND (d.depends_on_external IS NOT NULL OR blocker.status IS DISTINCT FROM 'closed') \
+                   ) \
+                   AND NOT EXISTS ( \
+                       WITH RECURSIVE ancestors(id, parent_id, status, held_at, hold_until, depth, path) AS ( \
+                           SELECT p.id, p.parent_id, p.status, p.held_at, p.hold_until, 1, ARRAY[t.id, p.id] \
+                           FROM qm.tasks p \
+                           WHERE p.id = t.parent_id \
+                           UNION ALL \
+                           SELECT p.id, p.parent_id, p.status, p.held_at, p.hold_until, a.depth + 1, a.path || p.id \
+                           FROM ancestors a \
+                           JOIN qm.tasks p ON p.id = a.parent_id \
+                           WHERE a.depth < 32 AND NOT (p.id = ANY(a.path)) \
+                       ) \
+                       SELECT 1 FROM ancestors a \
+                       WHERE (a.held_at IS NOT NULL AND (a.hold_until IS NULL OR a.hold_until > $2)) \
+                          OR a.status = 'blocked' \
+                   ) \
+                 ORDER BY t.priority ASC, t.created_at ASC, t.id ASC \
                  LIMIT $1",
-                &[&limit],
+                &[&limit, &now],
             )
             .await
         }
@@ -319,6 +409,15 @@ impl Store {
     pub async fn list_notes(&self, task_id: &str) -> Result<Vec<TaskNote>, StoreError> {
         let mut client = self.get_conn().await?;
         fetch_notes(&mut client, task_id).await
+    }
+
+    pub async fn get_note_by_seq(
+        &self,
+        task_id: &str,
+        seq: i32,
+    ) -> Result<Option<TaskNote>, StoreError> {
+        let mut client = self.get_conn().await?;
+        fetch_note_by_seq(&mut client, task_id, seq).await
     }
 
     pub async fn get_hold(&self, task_id: &str) -> Result<Option<TaskHold>, StoreError> {
@@ -353,6 +452,7 @@ impl Store {
     }
 
     pub async fn catchup(&self) -> Result<CatchupData, StoreError> {
+        let now = self.now();
         let mut client = self.get_conn().await?;
         let tx = client
             .build_transaction()
@@ -393,8 +493,8 @@ impl Store {
                 "SELECT COUNT(*) FROM qm.tasks \
                  WHERE status <> 'closed' \
                    AND held_at IS NOT NULL \
-                   AND (hold_until IS NULL OR hold_until > now())",
-                &[],
+                   AND (hold_until IS NULL OR hold_until > $1)",
+                &[&now],
             )
             .await
             .map_err(|source| StoreError::Query {
@@ -487,7 +587,7 @@ impl Store {
             .query(
                 "SELECT t.id, t.title, t.status, t.priority, t.repo, t.parent_id, \
                         t.claimed_by, t.claim_fencing, \
-                        (t.held_at IS NOT NULL AND (t.hold_until IS NULL OR t.hold_until > now())) AS held, \
+                        (t.held_at IS NOT NULL AND (t.hold_until IS NULL OR t.hold_until > $1)) AS held, \
                         t.hold_until, t.created_at, t.updated_at, t.closed_at, \
                         v.kind AS close_verdict_kind \
                  FROM qm.tasks t \
@@ -495,7 +595,7 @@ impl Store {
                  WHERE t.status = 'closed' \
                  ORDER BY t.closed_at DESC NULLS LAST, t.id DESC \
                  LIMIT 10",
-                &[],
+                &[&now],
             )
             .await
             .map_err(|source| StoreError::Query {
@@ -509,7 +609,7 @@ impl Store {
         let awaiting_attestation = load_awaiting_attestation_tasks_tx(&tx).await?;
         let active_review_loops = load_review_loop_summaries_tx(&tx, false).await?;
         let (overdue_handoffs, recent_sibling_activity) =
-            load_catchup_sibling_data_tx(&tx, SystemTime::now()).await?;
+            load_catchup_sibling_data_tx(&tx, now).await?;
 
         tx.commit().await.map_err(|source| StoreError::Query {
             context: "commit read-only transaction",
@@ -703,7 +803,9 @@ impl Store {
 pub(crate) async fn fetch_list_tasks(
     client: &mut deadpool_postgres::Object,
     filter: &TaskListFilter,
+    now: SystemTime,
 ) -> Result<Vec<TaskSummary>, StoreError> {
+    let now = truncate_to_micros(now);
     if let Some(limit) = filter.limit {
         if limit < 0 {
             return Err(DomainError::InvalidInput("limit must be non-negative".to_string()).into());
@@ -728,14 +830,14 @@ pub(crate) async fn fetch_list_tasks(
     let mut sql = String::from(
         "SELECT t.id, t.title, t.status, t.priority, t.repo, t.parent_id, \
                 t.claimed_by, t.claim_fencing, \
-                (t.held_at IS NOT NULL AND (t.hold_until IS NULL OR t.hold_until > now())) AS held, \
+                (t.held_at IS NOT NULL AND (t.hold_until IS NULL OR t.hold_until > $1)) AS held, \
                 t.hold_until, t.created_at, t.updated_at, t.closed_at, \
                 v.kind AS close_verdict_kind \
          FROM qm.tasks t \
          LEFT JOIN qm.close_verdicts v ON v.id = t.close_verdict_id",
     );
     let mut conds: Vec<String> = Vec::new();
-    let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = Vec::new();
+    let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&now];
     let status_param;
     let repo_param;
     let limit_param;
@@ -952,6 +1054,10 @@ pub(crate) async fn fetch_task_detail(
     .await?;
 
     let latest_dispatch = load_latest_dispatch_tx(&tx, &task_id).await?;
+    let latest_dispatch_failure = load_latest_dispatch_failure_tx(&tx, &task_id).await?;
+    let latest_cleanup = load_latest_cleanup_event_tx(&tx, &task_id).await?;
+    let active_schedule_alert = load_active_schedule_alert_tx(&tx, &task_id).await?;
+    let latest_submission = load_latest_submission_tx(&tx, &task_id).await?;
 
     tx.commit().await.map_err(|source| StoreError::Query {
         context: "commit read-only transaction",
@@ -993,6 +1099,10 @@ pub(crate) async fn fetch_task_detail(
         latest_evaluation,
         pending_attestation,
         latest_dispatch,
+        latest_dispatch_failure,
+        latest_cleanup,
+        active_schedule_alert,
+        latest_submission,
         created_at: format_system_time_rfc3339(created_at),
         updated_at: format_system_time_rfc3339(updated_at),
         labels,
@@ -1046,6 +1156,49 @@ pub(crate) async fn fetch_notes(
             }
         })
         .collect())
+}
+
+pub(crate) async fn fetch_note_by_seq(
+    client: &mut deadpool_postgres::Object,
+    task_id: &str,
+    seq: i32,
+) -> Result<Option<TaskNote>, StoreError> {
+    let task_id = require_task_id(task_id, "task id")?;
+    let tx = client
+        .build_transaction()
+        .read_only(true)
+        .start()
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "begin read-only transaction",
+            source,
+        })?;
+    let row = tx
+        .query_opt(
+            "SELECT id, seq, actor, body, created_at \
+             FROM qm.task_notes \
+             WHERE task_id = $1 AND seq = $2",
+            &[&task_id, &seq],
+        )
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "read task note by seq",
+            source,
+        })?;
+    tx.commit().await.map_err(|source| StoreError::Query {
+        context: "commit read-only transaction",
+        source,
+    })?;
+    Ok(row.map(|r| {
+        let created_at: SystemTime = r.get(4);
+        TaskNote {
+            id: r.get(0),
+            seq: r.get(1),
+            actor: r.get(2),
+            body: r.get(3),
+            created_at: format_system_time_rfc3339(created_at),
+        }
+    }))
 }
 
 pub(crate) async fn fetch_hold(

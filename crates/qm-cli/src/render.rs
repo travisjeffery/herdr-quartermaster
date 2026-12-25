@@ -1,14 +1,16 @@
 use std::fmt::Write as _;
 
 use qm_store::{
-    build_evaluation_skeleton, format_round_progress, CatchupData, CleanupOverallOutcome,
-    CleanupSweepReport, CloseOutcome, CloseResult, ConfigCheck, CriterionStatus, DispatchMode,
-    DoorbellOutcome, EvaluationOutcome, Event, FileClaimResult, ImportReport, Lease, LeaseResult,
-    Message, PrimeData, PrimeSiblingInbox, ReviewLoop, ReviewLoopSummary, ScheduleEntry,
-    SchemaStatus, SettleMessagesReport, TableCounts, TaskCleanupReport, TaskDetail, TaskHold,
-    TaskNote, TaskSummary, TaskVerificationState, WorkerIdentity, LEASE_STATE_HELD,
+    build_evaluation_skeleton, format_round_progress, is_legacy_operational_note, CatchupData,
+    CleanupOverallOutcome, CleanupSweepReport, CloseOutcome, CloseResult, ConfigCheck,
+    CriterionStatus, DispatchMode, DoorbellOutcome, EvaluationOutcome, Event, FileClaimResult,
+    GitWorktreeState, ImportReport, Lease, LeaseResult, Message, PrimeData, PrimeSiblingInbox,
+    ReviewLoop, ReviewLoopSummary, ScheduleEntry, SchemaStatus, SettleMessagesReport, TableCounts,
+    TaskCleanupReport, TaskDetail, TaskHold, TaskNote, TaskSubmission, TaskSummary,
+    TaskVerificationState, WorkerIdentity, DEFAULT_PRIME_BUDGET_CHARS, LEASE_STATE_HELD,
     MSG_KIND_BROADCAST, MSG_KIND_FILE_CLAIM, MSG_KIND_HANDOFF, MSG_KIND_INTERFACE_PROPOSAL,
-    MSG_KIND_QUESTION, MSG_KIND_REVIEW_QUESTION, QM_WORKER_TASK_ENV, VERDICT_KIND_ATTESTED,
+    MSG_KIND_QUESTION, MSG_KIND_REVIEW_QUESTION, PRIME_NOTE_SOFT_CAP_CHARS, QM_WORKER_TASK_ENV,
+    VERDICT_KIND_ATTESTED,
 };
 use serde::Serialize;
 
@@ -1553,28 +1555,49 @@ pub fn render_workflow_prime(out_data: &WorkflowPrimeOutput) -> String {
     out
 }
 
+/// Renders a task priming brief using the default progressive token budget
+/// ([`DEFAULT_PRIME_BUDGET_CHARS`]).
 pub fn render_prime(data: &PrimeData) -> String {
-    let mut out = String::new();
+    render_prime_with_budget(data, DEFAULT_PRIME_BUDGET_CHARS)
+}
+
+/// Token-budgeted progressive-disclosure `prime` renderer (T2.3):
+/// - **L0 (always inline):** Task identity, status/claim/fence, compact
+///   `## Operational status` rendered from projections, live `## Git worktree state`
+///   snapshot, Goal/Description, enumerated Acceptance Criteria + digests,
+///   unresolved blockers, Evidence pointers, urgent sibling inbox, and workflow
+///   instructions (including `quartermaster-rs submit`).
+/// - **L1 (budget-filled, newest-first):** High-signal engineering notes from
+///   `qm.task_notes` (deprioritizing legacy operational chatter), each soft-capped
+///   at [`PRIME_NOTE_SOFT_CAP_CHARS`] with a `quartermaster-rs notes <id> --seq <N>`
+///   pointer, plus active review details, non-urgent sibling inbox, and children.
+/// - **L2 (pointers only):** Explicit pointers when notes/children/history are
+///   omitted to stay within `budget_chars`.
+pub fn render_prime_with_budget(data: &PrimeData, budget_chars: usize) -> String {
+    let budget = budget_chars.max(1024);
+
+    // 1. Build L0 core header & immutable operational/criteria sections.
+    let mut header = String::new();
     let _ = writeln!(
-        out,
+        header,
         "# Task prime: {} — {}",
         data.id,
         single_line(&data.title)
     );
     let _ = writeln!(
-        out,
+        header,
         "Status:    {}  (P{}, {}, {})",
         data.status, data.priority, data.issue_type, data.task_kind
     );
     if let Some(repo) = &data.repo {
-        let _ = writeln!(out, "Repo:      {repo}");
+        let _ = writeln!(header, "Repo:      {repo}");
     }
     if !data.labels.is_empty() {
-        let _ = writeln!(out, "Labels:    {}", data.labels.join(", "));
+        let _ = writeln!(header, "Labels:    {}", data.labels.join(", "));
     }
     if let Some(parent) = &data.parent {
         let _ = writeln!(
-            out,
+            header,
             "Parent:    {}  [{} P{}]  {}",
             parent.id,
             parent.status,
@@ -1599,9 +1622,13 @@ pub fn render_prime(data: &PrimeData) -> String {
             claim_line.push_str(", no TTL");
         }
         claim_line.push(')');
-        let _ = writeln!(out, "Claim:     {claim_line}");
+        let _ = writeln!(header, "Claim:     {claim_line}");
     } else {
-        let _ = writeln!(out, "Claim:     unclaimed (fencing {})", data.claim.fencing);
+        let _ = writeln!(
+            header,
+            "Claim:     unclaimed (fencing {})",
+            data.claim.fencing
+        );
     }
 
     // Hold state
@@ -1619,10 +1646,10 @@ pub fn render_prime(data: &PrimeData) -> String {
         if !hold.reason.trim().is_empty() {
             let _ = write!(hold_line, " — {}", single_line(&hold.reason));
         }
-        let _ = writeln!(out, "Hold:      {hold_line}");
+        let _ = writeln!(header, "Hold:      {hold_line}");
     }
 
-    // Recorded dispatch state
+    // Recorded dispatch state (kept inline for backward compatibility)
     if let Some(disp) = &data.latest_dispatch {
         let model_part = disp
             .model
@@ -1639,7 +1666,7 @@ pub fn render_prime(data: &PrimeData) -> String {
             )
         };
         let _ = writeln!(
-            out,
+            header,
             "Dispatch:  {} ({}){}  workspace={}  pane={}  worktree={}  branch={}{retries_part}",
             disp.agent_kind,
             disp.mode.as_str(),
@@ -1651,47 +1678,91 @@ pub fn render_prime(data: &PrimeData) -> String {
         );
     }
 
+    // Compact operational status header rendered from materialized projections (T2.3)
+    render_operational_status_section(&mut header, data);
+
+    // Live git worktree state snapshot (T2.3)
+    if let Some(ref gs) = data.git_state {
+        render_git_state_section(&mut header, gs);
+    }
+
     // Worker identity & Phase 3 attestation fence
-    let _ = writeln!(out, "\n## Worker identity & attestation fence");
-    let _ = writeln!(out, "- {}", data.worker.fence_notice);
+    let _ = writeln!(header, "\n## Worker identity & attestation fence");
+    let _ = writeln!(header, "- {}", data.worker.fence_notice);
 
-    // Goal / description / design
-    let _ = writeln!(out, "\n## Goal / Description");
-    if data.description.trim().is_empty() {
-        let _ = writeln!(out, "(no description)");
-    } else {
-        let _ = writeln!(out, "{}", data.description.trim_end());
-    }
-    if !data.design.trim().is_empty() {
-        let _ = writeln!(out, "\n## Design");
-        let _ = writeln!(out, "{}", data.design.trim_end());
-    }
+    // Footer (always included in L0)
+    let mut footer = String::new();
+    let _ = writeln!(footer, "\n## How to work this task");
+    let _ = writeln!(
+        footer,
+        "- When work is ready for independent review, submit via `quartermaster-rs submit {} --summary \"<summary>\"`.",
+        data.id
+    );
+    let _ = writeln!(
+        footer,
+        "- Every acceptance criterion above will be evaluated strictly on observed evidence via `quartermaster-rs close {} --eval <file|->`.",
+        data.id
+    );
+    let _ = writeln!(
+        footer,
+        "- Evidence pointers hashed into the verification context digest are extracted from engineering task notes:"
+    );
+    let _ = writeln!(
+        footer,
+        "  - GitHub PR URLs: `quartermaster-rs note {} \"PR: https://github.com/<owner>/<repo>/pull/<n>\"`",
+        data.id
+    );
+    let _ = writeln!(
+        footer,
+        "  - GitHub Actions run URLs: `quartermaster-rs note {} \"RUN: https://github.com/<owner>/<repo>/actions/runs/<n>\"`",
+        data.id
+    );
+    let _ = writeln!(
+        footer,
+        "  - Command/test receipts (`RAN:` lines): `quartermaster-rs note {} \"RAN: <command> -> <observed result>\"`",
+        data.id
+    );
+    let _ = writeln!(
+        footer,
+        "- Adding or changing criteria or evidence pointers changes `context_digest` and invalidates any pending attestation hand-off."
+    );
+    let _ = writeln!(
+        footer,
+        "- To prepare a verification evaluation, run `quartermaster-rs prime {} --verify` (or `--verify --skeleton`), fill every criterion's `status`/`evidence`/`source` (or `blocked_by`), and pass it to `quartermaster-rs close {} --eval <file|->`.",
+        data.id, data.id
+    );
+    let _ = writeln!(
+        footer,
+        "- Worker fence: a session with `{QM_WORKER_TASK_ENV}` set can NEVER attest a close (`close --attest` is refused); attestation is coordinator/operator-only."
+    );
 
-    // Enumerated acceptance criteria (exact Phase 3 enumeration)
+    // Acceptance criteria & digests (always L0)
+    let mut criteria_sec = String::new();
     let derived_tag = if data.criteria.derived {
         " [derived from goal/description]"
     } else {
         ""
     };
     let _ = writeln!(
-        out,
+        criteria_sec,
         "\n## Acceptance criteria ({}){derived_tag}",
         data.criteria.criteria.len()
     );
     for (idx, crit) in data.criteria.criteria.iter().enumerate() {
-        let _ = writeln!(out, "{}. {}", idx + 1, crit);
+        let _ = writeln!(criteria_sec, "{}. {}", idx + 1, crit);
     }
-    let _ = writeln!(out, "Criteria digest: {}", data.criteria_digest);
-    let _ = writeln!(out, "Context digest:  {}", data.context_digest);
+    let _ = writeln!(criteria_sec, "Criteria digest: {}", data.criteria_digest);
+    let _ = writeln!(criteria_sec, "Context digest:  {}", data.context_digest);
 
-    // Dependencies (blockers first)
+    // Dependencies (always L0 — blockers first)
+    let mut deps_sec = String::new();
     let _ = writeln!(
-        out,
+        deps_sec,
         "\n## Dependencies ({}, blockers first)",
         data.dependencies.len()
     );
     if data.dependencies.is_empty() {
-        let _ = writeln!(out, "(none)");
+        let _ = writeln!(deps_sec, "(none)");
     } else {
         for dep in &data.dependencies {
             let tag = if dep.unresolved_blocker {
@@ -1712,15 +1783,68 @@ pub fn render_prime(data: &PrimeData) -> String {
                 .map(|t| format!(" — {}", single_line(t)))
                 .unwrap_or_default();
             let _ = writeln!(
-                out,
+                deps_sec,
                 "- {tag}{} -> {}{}{}",
                 dep.dep_type, dep.depends_on, status, title
             );
         }
     }
 
-    // Children
+    // Evidence pointers & verification summary (always L0)
+    let mut evidence_sec = String::new();
+    render_evidence_and_verification_section(&mut evidence_sec, data);
+
+    // Compute remaining budget for Description/Design + L1 sections.
+    let fixed_len = header.chars().count()
+        + criteria_sec.chars().count()
+        + deps_sec.chars().count()
+        + evidence_sec.chars().count()
+        + footer.chars().count();
+    let mut remaining = budget.saturating_sub(fixed_len);
+
+    // Goal / Description / Design (soft-capped only if huge relative to remaining budget)
+    let mut desc_sec = String::new();
+    let _ = writeln!(desc_sec, "\n## Goal / Description");
+    let desc_cap = (remaining * 2 / 3).max(400);
+    if data.description.trim().is_empty() {
+        let _ = writeln!(desc_sec, "(no description)");
+    } else {
+        let trimmed = data.description.trim_end();
+        let d_chars = trimmed.chars().count();
+        if d_chars > desc_cap {
+            let prefix: String = trimmed.chars().take(desc_cap).collect();
+            let _ = writeln!(
+                desc_sec,
+                "{prefix}\n[description truncated to {desc_cap} of {d_chars} chars — run `quartermaster-rs task {}` for full text]",
+                data.id
+            );
+        } else {
+            let _ = writeln!(desc_sec, "{trimmed}");
+        }
+    }
+    if !data.design.trim().is_empty() {
+        let _ = writeln!(desc_sec, "\n## Design");
+        let trimmed = data.design.trim_end();
+        let design_cap = (remaining / 3).max(200);
+        let d_chars = trimmed.chars().count();
+        if d_chars > design_cap {
+            let prefix: String = trimmed.chars().take(design_cap).collect();
+            let _ = writeln!(
+                desc_sec,
+                "{prefix}\n[design truncated to {design_cap} of {d_chars} chars — run `quartermaster-rs task {}` for full text]",
+                data.id
+            );
+        } else {
+            let _ = writeln!(desc_sec, "{trimmed}");
+        }
+    }
+    remaining = remaining.saturating_sub(desc_sec.chars().count());
+
+    // L1 sections: Children, Review loop, Siblings, Engineering Notes — all
+    // progressively filled within `remaining`, falling back to L2 pointers.
+    let mut children_sec = String::new();
     if data.total_children > 0 {
+        let mut full_children = String::new();
         let trunc = if data.children_truncated {
             format!(
                 " (showing {} of {}; truncated)",
@@ -1730,10 +1854,10 @@ pub fn render_prime(data: &PrimeData) -> String {
         } else {
             format!(" ({})", data.total_children)
         };
-        let _ = writeln!(out, "\n## Children{trunc}");
+        let _ = writeln!(full_children, "\n## Children{trunc}");
         for child in &data.children {
             let _ = writeln!(
-                out,
+                full_children,
                 "- {}  [{} P{}]  {}",
                 child.id,
                 child.status,
@@ -1741,64 +1865,335 @@ pub fn render_prime(data: &PrimeData) -> String {
                 single_line(&child.title)
             );
         }
+        if full_children.chars().count() <= remaining {
+            remaining = remaining.saturating_sub(full_children.chars().count());
+            children_sec = full_children;
+        } else {
+            let open_cnt = data
+                .children
+                .iter()
+                .filter(|c| c.status != qm_store::TaskStatus::Closed)
+                .count();
+            let pointer = format!(
+                "\n## Children ({} total, {} open shown; omitted for token budget — run `quartermaster-rs task {}`)\n",
+                data.total_children, open_cnt, data.id
+            );
+            remaining = remaining.saturating_sub(pointer.chars().count());
+            children_sec = pointer;
+        }
     }
 
-    // Current evidence pointers & verification state
-    render_evidence_and_verification_section(&mut out, data);
-
-    // Review loop state (if active or recorded)
+    let mut review_sec = String::new();
     if let Some(ref lp) = data.review_loop {
-        render_prime_review_section(&mut out, lp);
+        let mut full_rev = String::new();
+        render_prime_review_section(&mut full_rev, lp);
+        if full_rev.chars().count() <= remaining {
+            remaining = remaining.saturating_sub(full_rev.chars().count());
+            review_sec = full_rev;
+        } else {
+            let pointer = format!(
+                "\n## Review loop ({}, round {}, omitted for token budget — run `quartermaster-rs review status {}`)\n",
+                lp.state,
+                format_round_progress(lp.current_round, lp.max_rounds),
+                data.id
+            );
+            remaining = remaining.saturating_sub(pointer.chars().count());
+            review_sec = pointer;
+        }
     }
 
-    // Sibling inbox: pending tells, questions, broadcasts, handoffs, file claims, folded activity
+    let mut siblings_sec = String::new();
     if !data.siblings.is_empty() {
-        render_prime_siblings_section(&mut out, &data.siblings);
+        let mut full_sib = String::new();
+        render_prime_siblings_section(&mut full_sib, &data.siblings);
+        let has_urgent = data
+            .siblings
+            .pending_tells
+            .iter()
+            .chain(data.siblings.open_questions.iter())
+            .chain(data.siblings.active_broadcasts.iter())
+            .any(|m| {
+                m.metadata
+                    .get("urgent")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            });
+        let pending_msg_count = data.siblings.pending_tells.len()
+            + data.siblings.open_questions.len()
+            + data.siblings.active_broadcasts.len()
+            + data.siblings.pending_handoffs.len();
+        if full_sib.chars().count() <= remaining || has_urgent {
+            remaining = remaining.saturating_sub(full_sib.chars().count());
+            siblings_sec = full_sib;
+        } else {
+            let pointer = format!(
+                "\n## Sibling inbox ({} pending message(s), {} file claim(s); omitted for token budget — run `quartermaster-rs msg list --task {}`)\n",
+                pending_msg_count,
+                data.siblings.active_file_claims.len(),
+                data.id
+            );
+            remaining = remaining.saturating_sub(pointer.chars().count());
+            siblings_sec = pointer;
+        }
     }
 
-    // Recent notes (bounded)
-    render_bounded_notes_section(&mut out, data);
+    // L1/L2 Engineering notes (budget-bounded, prioritizing non-legacy-operational notes)
+    let mut notes_sec = String::new();
+    render_budgeted_notes_section(&mut notes_sec, data, remaining);
 
-    // How to work this task
-    let _ = writeln!(out, "\n## How to work this task");
-    let _ = writeln!(
-        out,
-        "- Every acceptance criterion above will be evaluated strictly on observed evidence via `quartermaster-rs close {} --eval <file|->`.",
-        data.id
-    );
-    let _ = writeln!(
-        out,
-        "- Evidence pointers hashed into the verification context digest are extracted from non-`VERIFY:` task notes:"
-    );
-    let _ = writeln!(
-        out,
-        "  - GitHub PR URLs: `quartermaster-rs note {} \"PR: https://github.com/<owner>/<repo>/pull/<n>\"`",
-        data.id
-    );
-    let _ = writeln!(
-        out,
-        "  - GitHub Actions run URLs: `quartermaster-rs note {} \"RUN: https://github.com/<owner>/<repo>/actions/runs/<n>\"`",
-        data.id
-    );
-    let _ = writeln!(
-        out,
-        "  - Command/test receipts (`RAN:` lines): `quartermaster-rs note {} \"RAN: <command> -> <observed result>\"`",
-        data.id
-    );
-    let _ = writeln!(
-        out,
-        "- Adding or changing criteria or evidence pointers changes `context_digest` and invalidates any pending attestation hand-off."
-    );
-    let _ = writeln!(
-        out,
-        "- To prepare a verification evaluation, run `quartermaster-rs prime {} --verify` (or `--verify --skeleton`), fill every criterion's `status`/`evidence`/`source` (or `blocked_by`), and pass it to `quartermaster-rs close {} --eval <file|->`.",
-        data.id, data.id
-    );
-    let _ = writeln!(
-        out,
-        "- Worker fence: a session with `{QM_WORKER_TASK_ENV}` set can NEVER attest a close (`close --attest` is refused); attestation is coordinator/operator-only."
-    );
+    let mut out = String::with_capacity(budget.min(32_768));
+    out.push_str(&header);
+    out.push_str(&desc_sec);
+    out.push_str(&criteria_sec);
+    out.push_str(&deps_sec);
+    out.push_str(&children_sec);
+    out.push_str(&evidence_sec);
+    out.push_str(&review_sec);
+    out.push_str(&siblings_sec);
+    out.push_str(&notes_sec);
+    out.push_str(&footer);
+    out
+}
 
+fn render_operational_status_section(out: &mut String, data: &PrimeData) {
+    let has_any = data.latest_dispatch_failure.is_some()
+        || data.latest_submission.is_some()
+        || data.latest_cleanup.is_some()
+        || data.active_schedule_alert.is_some()
+        || !data.recent_gate_artifacts.is_empty();
+    if !has_any {
+        return;
+    }
+    let _ = writeln!(out, "\n## Operational status");
+    if let Some(ref sub) = data.latest_submission {
+        let short_sha: String = sub.head_sha.chars().take(10).collect();
+        let _ = writeln!(
+            out,
+            "- Submission: {} at head {} by {} ({}) — {}",
+            sub.submission_id,
+            short_sha,
+            non_empty_or(&sub.submitted_by, "unknown"),
+            sub.submitted_at,
+            truncate(&single_line(&sub.summary), 120)
+        );
+    }
+    if let Some(ref fail) = data.latest_dispatch_failure {
+        let _ = writeln!(
+            out,
+            "- Last dispatch failure: {} ({}, stage={}, attempts={}) — {}",
+            fail.event_id,
+            fail.failed_at,
+            non_empty_or(&fail.stage, "unknown"),
+            fail.attempts,
+            truncate(&single_line(&fail.error), 120)
+        );
+    }
+    if let Some(ref alert) = data.active_schedule_alert {
+        let _ = writeln!(
+            out,
+            "- Active schedule alert: [{}] {} — {}",
+            alert.schedule_name,
+            alert.reason_code,
+            truncate(&single_line(&alert.summary), 120)
+        );
+    }
+    if let Some(ref cl) = data.latest_cleanup {
+        let _ = writeln!(
+            out,
+            "- Cleanup: {} at {} (by {}, {})",
+            cl.outcome.as_str(),
+            cl.cleaned_at,
+            non_empty_or(&cl.actor, "unknown"),
+            cl.event_id
+        );
+    }
+    if !data.recent_gate_artifacts.is_empty() {
+        let passed = data
+            .recent_gate_artifacts
+            .iter()
+            .filter(|a| a.passed)
+            .count();
+        let total = data.recent_gate_artifacts.len();
+        let latest = &data.recent_gate_artifacts[0];
+        let _ = writeln!(
+            out,
+            "- Pre-review gates: {passed}/{total} passed (latest: {} exit={} {})",
+            non_empty_or(&latest.gate_name, &latest.command),
+            latest.exit_code,
+            latest.artifact_id
+        );
+    }
+}
+
+fn render_git_state_section(out: &mut String, gs: &GitWorktreeState) {
+    let _ = writeln!(out, "\n## Git worktree state");
+    let branch_label = gs
+        .branch
+        .as_deref()
+        .map(|b| format!("branch {b}"))
+        .unwrap_or_else(|| "detached HEAD".to_string());
+    let sync_part = if let Some(ref base) = gs.base_ref {
+        format!("  ({} ahead / {} behind {})", gs.ahead, gs.behind, base)
+    } else {
+        String::new()
+    };
+    let _ = writeln!(
+        out,
+        "- {branch_label} @ {}{sync_part}  ({})",
+        gs.head_short, gs.worktree_path
+    );
+    if gs.is_dirty() {
+        let _ = writeln!(
+            out,
+            "- Working tree: dirty ({} staged, {} modified, {} untracked)",
+            gs.staged, gs.unstaged, gs.untracked
+        );
+        for f in gs.dirty_files.iter().take(6) {
+            let _ = writeln!(out, "  {f}");
+        }
+        if gs.dirty_files.len() > 6 {
+            let _ = writeln!(out, "  ... (+{} more)", gs.dirty_files.len() - 6);
+        }
+    } else {
+        let _ = writeln!(out, "- Working tree: clean");
+    }
+    if !gs.recent_commits.is_empty() {
+        let _ = writeln!(out, "- Recent commits:");
+        for c in &gs.recent_commits {
+            let _ = writeln!(out, "  - {c}");
+        }
+    }
+}
+
+fn render_budgeted_notes_section(out: &mut String, data: &PrimeData, mut budget: usize) {
+    // Separate high-signal engineering notes from any legacy operational notes
+    // in pre-Sprint-3 databases so operational chatter never evicts real notes.
+    let (eng_notes, legacy_op_count): (Vec<&TaskNote>, usize) = {
+        let mut eng = Vec::new();
+        let mut legacy = 0usize;
+        for n in &data.notes {
+            if is_legacy_operational_note(&n.body) {
+                legacy += 1;
+            } else {
+                eng.push(n);
+            }
+        }
+        (eng, legacy)
+    };
+
+    let mut rendered_entries: Vec<String> = Vec::new();
+    let mut budget_omitted = 0usize;
+    let note_cap = PRIME_NOTE_SOFT_CAP_CHARS.min(MAX_PRIME_NOTE_CHARS);
+
+    for note in &eng_notes {
+        let actor = non_empty_or(&note.actor, "unknown");
+        let trimmed = note.body.trim_end();
+        let char_count = trimmed.chars().count();
+        let body_display = if char_count > note_cap {
+            let prefix: String = trimmed.chars().take(note_cap).collect();
+            format!(
+                "{prefix}\n[note truncated to {note_cap} of {char_count} chars — run `quartermaster-rs notes {} --seq {}`]",
+                data.id, note.seq
+            )
+        } else {
+            trimmed.to_string()
+        };
+        let mut entry = format!("- #{}  {}  {}\n", note.seq, note.created_at, actor);
+        for line in body_display.lines() {
+            let _ = writeln!(entry, "    {line}");
+        }
+        let entry_len = entry.chars().count();
+        if entry_len <= budget {
+            budget = budget.saturating_sub(entry_len);
+            rendered_entries.push(entry);
+        } else {
+            budget_omitted += 1;
+        }
+    }
+
+    let total_omitted = data.notes_omitted as usize + budget_omitted;
+    let legacy_suffix = if legacy_op_count > 0 {
+        format!("; {legacy_op_count} legacy operational note(s) hidden")
+    } else {
+        String::new()
+    };
+    if total_omitted > 0 || data.notes_truncated {
+        if budget_omitted > 0 {
+            let _ = writeln!(
+                out,
+                "\n## Recent notes (showing {} of {}; {} older/budget-omitted note(s){legacy_suffix}, newest first — run `quartermaster-rs notes {}`)",
+                rendered_entries.len(),
+                data.total_notes,
+                total_omitted,
+                data.id
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "\n## Recent notes (showing {} of {}; {} older note(s) omitted, limit={}{legacy_suffix}, newest first — run `quartermaster-rs notes {}`)",
+                rendered_entries.len(),
+                data.total_notes,
+                data.notes_omitted,
+                data.notes_limit,
+                data.id
+            );
+        }
+    } else {
+        let _ = writeln!(
+            out,
+            "\n## Recent notes ({} of {}{legacy_suffix}, newest first)",
+            rendered_entries.len(),
+            data.total_notes
+        );
+    }
+
+    if rendered_entries.is_empty() {
+        if total_omitted > 0 {
+            let _ = writeln!(
+                out,
+                "(notes omitted to fit token budget — run `quartermaster-rs notes {}`)",
+                data.id
+            );
+        } else {
+            let _ = writeln!(out, "(none)");
+        }
+    } else {
+        for entry in rendered_entries {
+            out.push_str(&entry);
+        }
+    }
+}
+
+pub fn render_submission(sub: &TaskSubmission) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Submitted {} for independent review ({})",
+        sub.task_id, sub.submission_id
+    );
+    let _ = writeln!(out, "  head:            {}", sub.head_sha);
+    let _ = writeln!(out, "  submitted_by:    {}", sub.submitted_by);
+    let _ = writeln!(out, "  submitted_at:    {}", sub.submitted_at);
+    let _ = writeln!(out, "  criteria_digest: {}", sub.criteria_digest);
+    let _ = writeln!(out, "  context_digest:  {}", sub.context_digest);
+    let _ = writeln!(out, "  summary:         {}", single_line(&sub.summary));
+    out
+}
+
+pub fn render_notes_list(task_id: &str, notes: &[TaskNote]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Notes for {task_id} ({}):", notes.len());
+    if notes.is_empty() {
+        let _ = writeln!(out, "(none)");
+        return out;
+    }
+    for note in notes {
+        let actor = non_empty_or(&note.actor, "unknown");
+        let _ = writeln!(out, "- #{}  {}  {}", note.seq, note.created_at, actor);
+        for line in note.body.trim_end().lines() {
+            let _ = writeln!(out, "    {line}");
+        }
+    }
     out
 }
 
@@ -2566,7 +2961,12 @@ pub fn render_review_start_output(out_data: &ReviewStartOutput) -> String {
                 let _ = writeln!(out, "  pane:      {pane}");
             }
             if let Some(ref wd) = out_data.workdir {
-                let _ = writeln!(out, "  workdir:   {wd}");
+                let ro = if out_data.readonly_worktree {
+                    " (detached read-only)"
+                } else {
+                    ""
+                };
+                let _ = writeln!(out, "  workdir:   {wd}{ro}");
             }
             if let Some(ref ev) = out_data.dispatch_event_id {
                 let _ = writeln!(out, "  event:     {ev}");
@@ -2589,6 +2989,22 @@ pub fn render_review_start_output(out_data: &ReviewStartOutput) -> String {
                 out_data.head_sha.as_deref().unwrap_or("-"),
                 out_data.reviewer_actor.as_deref().unwrap_or("-")
             );
+        }
+        ReviewStartOutcome::GateFailed => {
+            let _ = writeln!(
+                out,
+                "Pre-review deterministic conformance gate(s) FAILED for {} at head {} (LLM reviewer NOT dispatched):",
+                out_data.task_id,
+                out_data.head_sha.as_deref().unwrap_or("-")
+            );
+            if let Some(ref gates) = out_data.gate_results {
+                for g in &gates.failed_gates {
+                    let _ = writeln!(out, "  - {g}");
+                }
+            }
+            if let Some(ref msg) = out_data.gate_feedback_message {
+                let _ = writeln!(out, "  feedback:  {} (queued for worker)", msg.id);
+            }
         }
     }
     out
@@ -3102,5 +3518,170 @@ fn append_cleanup_details(out: &mut String, report: &TaskCleanupReport, indent: 
     }
     for warn in &report.warnings {
         let _ = writeln!(out, "{indent}warning:  {}", single_line(warn));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qm_store::{
+        CleanupEventSummary, CriteriaSet, EvidenceArtifact, EvidenceArtifactKind, EvidencePointers,
+        TaskClaim, TaskKind, TaskStatus,
+    };
+
+    fn sample_prime_data() -> PrimeData {
+        PrimeData {
+            id: "t-bud001".to_string(),
+            title: "Progressive prime test".to_string(),
+            status: TaskStatus::InProgress,
+            priority: 2,
+            issue_type: "task".to_string(),
+            task_kind: TaskKind::Task,
+            repo: Some("herdr-quartermaster".to_string()),
+            description: "Implement token-budgeted progressive prime.".to_string(),
+            design: String::new(),
+            labels: vec!["personal".to_string()],
+            hold: None,
+            hold_active: false,
+            claim: TaskClaim {
+                claimed_by: "claude".to_string(),
+                fencing: 1,
+                claimed_at: Some("2026-12-25T10:00:00Z".to_string()),
+                expires_at: None,
+            },
+            claim_expired: false,
+            parent: None,
+            children: Vec::new(),
+            total_children: 0,
+            children_truncated: false,
+            dependencies: Vec::new(),
+            criteria: CriteriaSet {
+                criteria: vec!["Token budget respected".to_string()],
+                derived: false,
+            },
+            criteria_digest: "a".repeat(64),
+            evidence_pointers: EvidencePointers::default(),
+            context_digest: "b".repeat(64),
+            notes: vec![
+                TaskNote {
+                    id: 3,
+                    seq: 3,
+                    actor: "claude".to_string(),
+                    body: "DISPATCH: legacy operational note should be hidden".to_string(),
+                    created_at: "2026-12-25T10:05:00Z".to_string(),
+                },
+                TaskNote {
+                    id: 2,
+                    seq: 2,
+                    actor: "claude".to_string(),
+                    body: format!("Engineering note #2: {}", "x".repeat(1500)),
+                    created_at: "2026-12-25T10:04:00Z".to_string(),
+                },
+                TaskNote {
+                    id: 1,
+                    seq: 1,
+                    actor: "claude".to_string(),
+                    body: format!("Older engineering note #1: {}", "y".repeat(1000)),
+                    created_at: "2026-12-25T10:03:00Z".to_string(),
+                },
+            ],
+            total_notes: 3,
+            notes_limit: 20,
+            notes_truncated: false,
+            notes_omitted: 0,
+            latest_dispatch: None,
+            latest_dispatch_failure: None,
+            latest_cleanup: Some(CleanupEventSummary {
+                event_id: "evt-0123456789ab".to_string(),
+                cleaned_at: "2026-12-25T10:06:00Z".to_string(),
+                actor: "cleanup".to_string(),
+                dispatch_event_id: None,
+                outcome: CleanupOverallOutcome::Preserved,
+                fingerprint: None,
+            }),
+            active_schedule_alert: None,
+            latest_submission: Some(TaskSubmission {
+                submission_id: "sub-0123456789ab".to_string(),
+                task_id: "t-bud001".to_string(),
+                submitted_by: "claude".to_string(),
+                head_sha: "c".repeat(40),
+                summary: "All tests pass".to_string(),
+                criteria_digest: "a".repeat(64),
+                context_digest: "b".repeat(64),
+                claim_fencing: 1,
+                event_id: "evt-abcdef012345".to_string(),
+                submitted_at: "2026-12-25T10:07:00Z".to_string(),
+            }),
+            recent_gate_artifacts: vec![EvidenceArtifact {
+                artifact_id: "art-0123456789ab".to_string(),
+                task_id: "t-bud001".to_string(),
+                kind: EvidenceArtifactKind::ReviewGate,
+                gate_name: "cargo-test".to_string(),
+                head_sha: "c".repeat(40),
+                command: "cargo test".to_string(),
+                argv: vec!["sh".to_string(), "-c".to_string(), "cargo test".to_string()],
+                exit_code: 0,
+                passed: true,
+                stdout_sha256: "d".repeat(64),
+                stderr_sha256: "e".repeat(64),
+                output_snippet: "ok".to_string(),
+                duration_ms: 120,
+                actor: "review-gate".to_string(),
+                review_round: Some(1),
+                event_id: "evt-111122223333".to_string(),
+                recorded_at: "2026-12-25T10:08:00Z".to_string(),
+            }],
+            git_state: Some(GitWorktreeState {
+                worktree_path: "/data/worktrees/demo/t-bud001".to_string(),
+                branch: Some("feat/progressive-prime".to_string()),
+                head_sha: "c".repeat(40),
+                head_short: "cccccccccc".to_string(),
+                base_ref: Some("origin/main".to_string()),
+                ahead: 2,
+                behind: 0,
+                staged: 0,
+                unstaged: 1,
+                untracked: 0,
+                dirty_files: vec![" M src/lib.rs".to_string()],
+                recent_commits: vec!["cccccccccc Add progressive prime".to_string()],
+            }),
+            close_verdict: None,
+            latest_evaluation: None,
+            pending_attestation: None,
+            review_loop: None,
+            siblings: PrimeSiblingInbox::default(),
+            worker: WorkerIdentity::from_env_value(Some("t-bud001"), Some("t-bud001")),
+            created_at: "2026-12-25T10:00:00Z".to_string(),
+            updated_at: "2026-12-25T10:08:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn progressive_prime_renders_git_header_operational_status_and_enforces_budget() {
+        let data = sample_prime_data();
+
+        // Standard budget: renders L0 git header + operational status + soft-capped note #2,
+        // hides legacy operational note #3.
+        let full = render_prime_with_budget(&data, 16_000);
+        assert!(full.contains("## Operational status"));
+        assert!(full.contains("Submission: sub-0123456789ab"));
+        assert!(full.contains("Pre-review gates: 1/1 passed"));
+        assert!(full.contains("## Git worktree state"));
+        assert!(full.contains("branch feat/progressive-prime @ cccccccccc"));
+        assert!(full.contains("2 ahead / 0 behind origin/main"));
+        assert!(full.contains(" M src/lib.rs"));
+        assert!(full.contains("cccccccccc Add progressive prime"));
+        assert!(!full.contains("DISPATCH: legacy operational note should be hidden"));
+        assert!(full.contains("1 legacy operational note(s) hidden"));
+        assert!(full.contains("quartermaster-rs notes t-bud001 --seq 2"));
+        assert!(full.contains("quartermaster-rs submit t-bud001"));
+
+        // Tight budget: keeps L0 headers & criteria, omits bulky L1 notes with L2 pointer.
+        let tight = render_prime_with_budget(&data, 2_400);
+        assert!(tight.contains("## Operational status"));
+        assert!(tight.contains("## Git worktree state"));
+        assert!(tight.contains("## Acceptance criteria"));
+        assert!(tight.contains("quartermaster-rs notes t-bud001"));
+        assert!(tight.len() < full.len());
     }
 }
