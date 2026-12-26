@@ -35,13 +35,17 @@ pub use connectors::{
 };
 pub use context::{AssembledContext, ContextAssembler, ContextInputs, SettledDecisionSummary};
 pub use draft_executor::{DraftExecutionResult, DraftExecutor, DraftReconcileResult};
-pub use policy::{redact_json_secrets, InterceptedToolCall, ToolPolicyInterceptor};
+pub use policy::{
+    detect_observed_external_write_tool, parse_draft_proposals, redact_json_secrets, DraftProposal,
+    InterceptedToolCall, MalformedDraftProposal, ObservedExternalWriteFlag, ParsedDraftProposals,
+    ToolPolicyInterceptor, DRAFT_PROPOSAL_FENCE_TAG,
+};
 pub use runner::{
     read_proc_start_time_ticks, redact_secrets, AssistantRunner, RunnerError, RunnerEvent,
     RunnerSessionInfo, RunnerStateSnapshot, RunnerToolRecord, RunnerTurnOutcome, RunnerTurnRequest,
 };
 pub use runner_agy::{AgyRunnerConfig, AgyStreamRunner};
-pub use runner_pi::{PiRpcRunner, PiRunnerConfig};
+pub use runner_pi::{PiRpcRunner, PiRunnerConfig, DEFAULT_PI_EXCLUDED_TOOLS};
 pub use turn_loop::{
     AdmitMessageRequest, AdmitMessageResult, AssistantError, DeskStatus, TurnCoordinator,
 };

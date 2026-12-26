@@ -1128,3 +1128,572 @@ async fn drafts_api_enforces_stale_digest_409_passkey_policy_receipts_and_reconc
     assert_eq!(persisted.state, DraftState::PendingReview);
     assert_eq!(persisted.revision, 3);
 }
+
+struct ScriptedTurn {
+    assistant_text: String,
+    tool_events: Vec<RunnerEvent>,
+}
+
+struct ScriptedMockRunner {
+    turns: StdMutex<std::collections::VecDeque<ScriptedTurn>>,
+}
+
+impl ScriptedMockRunner {
+    fn new(turns: Vec<ScriptedTurn>) -> Self {
+        Self {
+            turns: StdMutex::new(turns.into()),
+        }
+    }
+}
+
+#[async_trait]
+impl AssistantRunner for ScriptedMockRunner {
+    fn kind(&self) -> RunnerKind {
+        RunnerKind::Agy
+    }
+
+    async fn session_info(&self) -> RunnerSessionInfo {
+        RunnerSessionInfo {
+            runner_kind: RunnerKind::Agy,
+            model: "scripted-mock".into(),
+            session_id: Some("sess-scripted".into()),
+            fence: None,
+            supports_steering: false,
+            alive: true,
+        }
+    }
+
+    async fn run_turn(
+        &self,
+        _req: RunnerTurnRequest,
+        tx: mpsc::UnboundedSender<RunnerEvent>,
+    ) -> Result<RunnerTurnOutcome, RunnerError> {
+        let scripted = self
+            .turns
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(ScriptedTurn {
+                assistant_text: "default ok".into(),
+                tool_events: Vec::new(),
+            });
+        for ev in scripted.tool_events {
+            let _ = tx.send(ev);
+        }
+        let _ = tx.send(RunnerEvent::TextDelta(scripted.assistant_text.clone()));
+        Ok(RunnerTurnOutcome {
+            assistant_text: scripted.assistant_text,
+            tools: Vec::new(),
+            session_id: Some("sess-scripted".into()),
+            input_tokens: 12,
+            output_tokens: 24,
+        })
+    }
+
+    async fn abort(&self) -> Result<(), RunnerError> {
+        Ok(())
+    }
+
+    async fn rotate(&self) -> Result<Option<RunnerProcessFence>, RunnerError> {
+        Ok(None)
+    }
+
+    async fn spawn_ephemeral(&self) -> Result<Arc<dyn AssistantRunner>, RunnerError> {
+        Ok(Arc::new(NoopRunner))
+    }
+}
+
+async fn wait_for_input_completed(
+    reader: &Store,
+    thread_id: &str,
+    input_id: &str,
+) -> Vec<qm_core::DeskStreamEvent> {
+    for _ in 0..200 {
+        let snap = reader.desk_stream_snapshot(thread_id, 500).await.unwrap();
+        let completed = snap.events.iter().any(|ev| {
+            ev.kind == qm_core::StreamEventKind::InputState
+                && ev.input_id.as_deref() == Some(input_id)
+                && ev.payload.get("state").and_then(Value::as_str) == Some("completed")
+        });
+        if completed {
+            return snap.events;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for input {input_id} to complete");
+}
+
+#[tokio::test]
+async fn assistant_runtime_wires_policy_gate_for_drafts_denials_malformed_tools_and_fast_path() {
+    let Some(cluster) = EphemeralPg::start("runtime-policy", "runtime_policy_gate") else {
+        return;
+    };
+    let cfg = cluster.connect_config();
+    WriteStore::connect_unchecked(cfg.clone())
+        .await
+        .unwrap()
+        .migrate()
+        .await
+        .unwrap();
+
+    let writer = WriteStore::connect(cfg.clone()).await.unwrap();
+    let reader = Store::connect(cfg.clone()).await.unwrap();
+
+    let slack_proposal_reply = "\
+I drafted the Slack update for your review:
+
+```quartermaster-draft
+{
+  \"connector\": \"slack\",
+  \"tool_name\": \"conversations_add_message\",
+  \"arguments\": {
+    \"channel\": \"#eng\",
+    \"text\": \"Release green. Authorization: Bearer super_secret_token_xyz123\",
+    \"api_key\": \"sk-should-be-redacted\"
+  },
+  \"target_summary\": \"#eng\",
+  \"rationale\": \"Share release status\"
+}
+```
+";
+
+    let admitter_proposal_reply = "\
+Requesting admin access:
+
+```quartermaster-draft
+{
+  \"connector\": \"admitter\",
+  \"tool_name\": \"request_access\",
+  \"arguments\": { \"role\": \"administrator\" },
+  \"target_summary\": \"aws-admin\",
+  \"rationale\": \"break glass\"
+}
+```
+";
+
+    let malformed_proposal_reply = "\
+Here is a broken draft block:
+
+```quartermaster-draft
+{ not valid json Authorization: Bearer secret_leak_999
+```
+";
+
+    let normal_reply = "\
+Everything is green. Here is a normal code snippet:
+
+```rust
+fn main() { println!(\"hello\"); }
+```
+";
+
+    let observed_write_reply = "Checked the PR status.";
+
+    let runner = Arc::new(ScriptedMockRunner::new(vec![
+        ScriptedTurn {
+            assistant_text: slack_proposal_reply.into(),
+            tool_events: Vec::new(),
+        },
+        ScriptedTurn {
+            assistant_text: admitter_proposal_reply.into(),
+            tool_events: Vec::new(),
+        },
+        ScriptedTurn {
+            assistant_text: malformed_proposal_reply.into(),
+            tool_events: Vec::new(),
+        },
+        ScriptedTurn {
+            assistant_text: normal_reply.into(),
+            tool_events: Vec::new(),
+        },
+        ScriptedTurn {
+            assistant_text: observed_write_reply.into(),
+            tool_events: vec![RunnerEvent::ToolStart {
+                tool_name: "bash".into(),
+                summary: "gh pr merge 42 --squash".into(),
+            }],
+        },
+    ]));
+
+    let asst_cfg = AssistantConfig::default();
+    let policy_interceptor =
+        ToolPolicyInterceptor::new(writer.clone(), asst_cfg.passkey_policy_config());
+    let coord = TurnCoordinator::start_with_policy(
+        writer.clone(),
+        runner,
+        asst_cfg.clone(),
+        policy_interceptor,
+    )
+    .await
+    .unwrap();
+
+    let slack_conn = Arc::new(FakeExternalConnector::new(
+        DraftConnector::Slack,
+        ConnectorDeliveryOutcome::Delivered {
+            external_id: "should-never-send".into(),
+            external_url: None,
+            summary: "must not be called".into(),
+            raw_response: json!({}),
+        },
+    ));
+    let mut reg = ConnectorRegistry::new();
+    reg.register(slack_conn.clone());
+    let draft_executor = Arc::new(DraftExecutor::new(writer.clone(), Arc::new(reg)));
+    let passkeys = PasskeyManager::with_backend(
+        writer.clone(),
+        WebAuthnConfig {
+            passkey_policy: asst_cfg.passkey_policy_config(),
+            ..Default::default()
+        },
+        Arc::new(FakePasskeyBackend),
+    );
+    let allowed_ip = IpAddr::V4(Ipv4Addr::new(100, 78, 70, 17));
+    let auth = Arc::new(AuthConfig::tailscale(
+        Arc::new(MockWhois { allowed_ip }),
+        vec!["desktop".into()],
+    ));
+    let app = build_router(AppState {
+        coordinator: coord.clone(),
+        draft_executor,
+        passkeys,
+        reader: reader.clone(),
+        writer: writer.clone(),
+        auth,
+        herdr_socket_path: None,
+    });
+    let thread_id = coord.thread().thread_id.clone();
+
+    // 1. Turn proposing a Slack message -> exactly ONE pending_review draft, bound to source_turn_id,
+    //    secrets redacted, ZERO connector deliveries, surfaced in snapshot + daemon_notice stream event.
+    let (st1, _) = read_json(
+        app.clone()
+            .oneshot(attach_peer(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/desk/messages")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-desk-csrf", "1")
+                    .body(Body::from(
+                        json!({ "input_id": "inp-slack-draft-1", "text": "post update to #eng" })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+                allowed_ip,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::ACCEPTED);
+    let events1 = wait_for_input_completed(&reader, &thread_id, "inp-slack-draft-1").await;
+
+    let drafts_after_1 = reader
+        .list_drafts(&qm_store::DraftListFilter {
+            include_terminal: true,
+            limit: 50,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(drafts_after_1.len(), 1);
+    let created = &drafts_after_1[0];
+    assert_eq!(created.connector, DraftConnector::Slack);
+    assert_eq!(created.state, DraftState::PendingReview);
+    assert_eq!(created.target_summary, "#eng");
+    assert!(created.source_turn_id.is_some());
+    assert_eq!(created.payload_json["api_key"], json!("[REDACTED]"));
+    assert!(!created.payload_json["text"]
+        .as_str()
+        .unwrap()
+        .contains("super_secret_token_xyz123"));
+    assert_eq!(
+        slack_conn.calls(),
+        0,
+        "must perform zero connector deliveries"
+    );
+
+    let draft_notice = events1.iter().find(|ev| {
+        ev.kind == qm_core::StreamEventKind::DaemonNotice
+            && ev.payload.get("notice_kind").and_then(Value::as_str) == Some("draft_pending_review")
+    });
+    assert!(
+        draft_notice.is_some(),
+        "expected draft_pending_review stream notice"
+    );
+    assert_eq!(
+        draft_notice
+            .unwrap()
+            .payload
+            .get("draft_id")
+            .and_then(Value::as_str),
+        Some(created.draft_id.as_str())
+    );
+    assert_eq!(
+        draft_notice
+            .unwrap()
+            .payload
+            .get("refresh_drafts")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
+    // Desk snapshot surfaces the newly created draft in `pending_drafts`.
+    let (st_snap, snap_json) = read_json(
+        app.clone()
+            .oneshot(attach_peer(
+                Request::builder()
+                    .uri("/desk/snapshot")
+                    .body(Body::empty())
+                    .unwrap(),
+                allowed_ip,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_snap, StatusCode::OK);
+    let pending_in_snap = snap_json["pending_drafts"].as_array().unwrap();
+    assert_eq!(pending_in_snap.len(), 1);
+    assert_eq!(pending_in_snap[0]["draft_id"], json!(created.draft_id));
+
+    // 2. Turn proposing `admitter` -> denied (class 9), creates NO draft, zero deliveries.
+    let (st2, _) = read_json(
+        app.clone()
+            .oneshot(attach_peer(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/desk/messages")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-desk-csrf", "1")
+                    .body(Body::from(
+                        json!({ "input_id": "inp-admitter-2", "text": "get admin" }).to_string(),
+                    ))
+                    .unwrap(),
+                allowed_ip,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::ACCEPTED);
+    let events2 = wait_for_input_completed(&reader, &thread_id, "inp-admitter-2").await;
+    let denied_notice = events2.iter().find(|ev| {
+        ev.kind == qm_core::StreamEventKind::DaemonNotice
+            && ev.input_id.as_deref() == Some("inp-admitter-2")
+            && ev.payload.get("notice_kind").and_then(Value::as_str) == Some("policy_denied")
+    });
+    assert!(
+        denied_notice.is_some(),
+        "expected policy_denied notice for admitter"
+    );
+    assert_eq!(
+        denied_notice
+            .unwrap()
+            .payload
+            .get("risk_class")
+            .and_then(Value::as_u64),
+        Some(9)
+    );
+    let drafts_after_2 = reader
+        .list_drafts(&qm_store::DraftListFilter {
+            include_terminal: true,
+            limit: 50,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        drafts_after_2.len(),
+        1,
+        "admitter proposal must not create a draft"
+    );
+
+    // 3. Turn with malformed proposal block -> safely ignored, reported via daemon_notice, no draft.
+    let (st3, _) = read_json(
+        app.clone()
+            .oneshot(attach_peer(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/desk/messages")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-desk-csrf", "1")
+                    .body(Body::from(
+                        json!({ "input_id": "inp-malformed-3", "text": "broken draft" })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+                allowed_ip,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st3, StatusCode::ACCEPTED);
+    let events3 = wait_for_input_completed(&reader, &thread_id, "inp-malformed-3").await;
+    let malformed_notice = events3.iter().find(|ev| {
+        ev.kind == qm_core::StreamEventKind::DaemonNotice
+            && ev.input_id.as_deref() == Some("inp-malformed-3")
+            && ev.payload.get("notice_kind").and_then(Value::as_str)
+                == Some("malformed_draft_proposal")
+    });
+    assert!(
+        malformed_notice.is_some(),
+        "expected malformed_draft_proposal notice"
+    );
+    assert!(!malformed_notice
+        .unwrap()
+        .payload
+        .to_string()
+        .contains("secret_leak_999"));
+    assert_eq!(
+        reader
+            .list_drafts(&qm_store::DraftListFilter {
+                include_terminal: true,
+                limit: 50,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 4. Normal reply -> creates NO draft.
+    let (st4, _) = read_json(
+        app.clone()
+            .oneshot(attach_peer(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/desk/messages")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-desk-csrf", "1")
+                    .body(Body::from(
+                        json!({ "input_id": "inp-normal-4", "text": "status check" }).to_string(),
+                    ))
+                    .unwrap(),
+                allowed_ip,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st4, StatusCode::ACCEPTED);
+    let _ = wait_for_input_completed(&reader, &thread_id, "inp-normal-4").await;
+    assert_eq!(
+        reader
+            .list_drafts(&qm_store::DraftListFilter {
+                include_terminal: true,
+                limit: 50,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 5. Observed direct external-write runner tool -> flagged with daemon_notice.
+    let (st5, _) = read_json(
+        app.clone()
+            .oneshot(attach_peer(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/desk/messages")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-desk-csrf", "1")
+                    .body(Body::from(
+                        json!({ "input_id": "inp-observed-5", "text": "check pr" }).to_string(),
+                    ))
+                    .unwrap(),
+                allowed_ip,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st5, StatusCode::ACCEPTED);
+    let events5 = wait_for_input_completed(&reader, &thread_id, "inp-observed-5").await;
+    let observed_notice = events5.iter().find(|ev| {
+        ev.kind == qm_core::StreamEventKind::DaemonNotice
+            && ev.input_id.as_deref() == Some("inp-observed-5")
+            && ev.payload.get("notice_kind").and_then(Value::as_str)
+                == Some("observed_external_write_tool")
+    });
+    assert!(
+        observed_notice.is_some(),
+        "expected observed_external_write_tool notice for gh pr merge"
+    );
+
+    // 6. Fast-path `approve` remains refused; fast-path `reject` rejects the pending draft.
+    let (st6, fp_approve) = read_json(
+        app.clone()
+            .oneshot(attach_peer(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/desk/messages")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-desk-csrf", "1")
+                    .body(Body::from(
+                        json!({
+                            "input_id": "inp-fp-approve-6",
+                            "text": format!("approve {}", created.draft_id)
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+                allowed_ip,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st6, StatusCode::ACCEPTED);
+    assert_eq!(fp_approve["fast_path"], json!(true));
+    let _ = wait_for_input_completed(&reader, &thread_id, "inp-fp-approve-6").await;
+    assert_eq!(
+        reader.get_draft(&created.draft_id).await.unwrap().state,
+        DraftState::PendingReview
+    );
+    assert_eq!(slack_conn.calls(), 0);
+
+    let (st7, fp_reject) = read_json(
+        app.clone()
+            .oneshot(attach_peer(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/desk/messages")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-desk-csrf", "1")
+                    .body(Body::from(
+                        json!({
+                            "input_id": "inp-fp-reject-7",
+                            "text": format!("reject {} wrong channel", created.draft_id)
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+                allowed_ip,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st7, StatusCode::ACCEPTED);
+    assert_eq!(fp_reject["fast_path"], json!(true));
+    let events7 = wait_for_input_completed(&reader, &thread_id, "inp-fp-reject-7").await;
+    let rejected_draft = reader.get_draft(&created.draft_id).await.unwrap();
+    assert_eq!(rejected_draft.state, DraftState::Rejected);
+    assert!(rejected_draft.error_detail.contains("wrong channel"));
+    assert!(rejected_draft.error_detail.contains("desk_fast_path"));
+    let reject_msg = events7
+        .iter()
+        .find(|ev| {
+            ev.kind == qm_core::StreamEventKind::AssistantMessage
+                && ev.input_id.as_deref() == Some("inp-fp-reject-7")
+        })
+        .and_then(|ev| ev.payload.get("text").and_then(Value::as_str))
+        .unwrap_or("");
+    assert!(reject_msg.contains("Rejected draft"));
+    assert!(!reject_msg.contains("scheduled for Sprint 2"));
+    assert_eq!(slack_conn.calls(), 0);
+}

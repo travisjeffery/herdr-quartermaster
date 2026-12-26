@@ -14,7 +14,7 @@ use std::sync::Arc;
 use qm_core::{
     transition_turn_lane, AnswerDecisionInput, AssistantConfig, Clock, DeskInput, DeskStreamEvent,
     DeskThread, FastPathCommand, InputMode, InputSource, InputState, ReconcileAction, ReplyToRef,
-    RunnerKind, RunnerProcessFence, StreamEventKind, SystemClock, TurnLaneAggregate,
+    RunnerKind, RunnerProcessFence, StreamEventKind, SystemClock, ToolCallSpec, TurnLaneAggregate,
     TurnLaneCommand, TurnLaneState, TurnState, CURRENT_SCHEMA_VERSION,
 };
 use qm_store::{
@@ -22,11 +22,15 @@ use qm_store::{
     StoreError, WriteStore,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, Mutex, Notify, Semaphore};
 
 use crate::context::{ContextAssembler, ContextInputs, SettledDecisionSummary};
-use crate::runner::{AssistantRunner, RunnerError, RunnerEvent, RunnerTurnRequest};
+use crate::policy::{
+    detect_observed_external_write_tool, parse_draft_proposals, InterceptedToolCall,
+    ToolPolicyInterceptor,
+};
+use crate::runner::{redact_secrets, AssistantRunner, RunnerError, RunnerEvent, RunnerTurnRequest};
 
 const BROADCAST_CAPACITY: usize = 1024;
 
@@ -140,11 +144,13 @@ impl MainLaneState {
 }
 
 /// Non-blocking, idempotent coordinator driving the main lane, bounded parallel
-/// lanes, fast-path command router, disposable session rotation, and SSE fanout.
+/// lanes, fast-path command router, disposable session rotation, policy gate,
+/// and SSE fanout.
 pub struct TurnCoordinator {
     store: WriteStore,
     runner: Arc<dyn AssistantRunner>,
     config: AssistantConfig,
+    policy_interceptor: ToolPolicyInterceptor,
     assembler: ContextAssembler,
     thread: DeskThread,
     clock: Arc<dyn Clock>,
@@ -169,13 +175,50 @@ impl TurnCoordinator {
         runner: Arc<dyn AssistantRunner>,
         config: AssistantConfig,
     ) -> Result<Arc<Self>, AssistantError> {
-        Self::start_with_clock(store, runner, config, Arc::new(SystemClock)).await
+        let policy_interceptor =
+            ToolPolicyInterceptor::new(store.clone(), config.passkey_policy_config());
+        Self::start_with_policy_and_clock(
+            store,
+            runner,
+            config,
+            policy_interceptor,
+            Arc::new(SystemClock),
+        )
+        .await
+    }
+
+    pub async fn start_with_policy(
+        store: WriteStore,
+        runner: Arc<dyn AssistantRunner>,
+        config: AssistantConfig,
+        policy_interceptor: ToolPolicyInterceptor,
+    ) -> Result<Arc<Self>, AssistantError> {
+        Self::start_with_policy_and_clock(
+            store,
+            runner,
+            config,
+            policy_interceptor,
+            Arc::new(SystemClock),
+        )
+        .await
     }
 
     pub async fn start_with_clock(
         store: WriteStore,
         runner: Arc<dyn AssistantRunner>,
+        config: AssistantConfig,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Arc<Self>, AssistantError> {
+        let policy_interceptor =
+            ToolPolicyInterceptor::new(store.clone(), config.passkey_policy_config());
+        Self::start_with_policy_and_clock(store, runner, config, policy_interceptor, clock).await
+    }
+
+    pub async fn start_with_policy_and_clock(
+        store: WriteStore,
+        runner: Arc<dyn AssistantRunner>,
         mut config: AssistantConfig,
+        policy_interceptor: ToolPolicyInterceptor,
         clock: Arc<dyn Clock>,
     ) -> Result<Arc<Self>, AssistantError> {
         config.parallel_lanes = AssistantConfig::clamp_parallel_lanes(config.parallel_lanes);
@@ -190,6 +233,7 @@ impl TurnCoordinator {
             store,
             runner,
             config,
+            policy_interceptor,
             assembler,
             main: Mutex::new(MainLaneState::new(thread.lane_epoch)),
             thread,
@@ -226,6 +270,112 @@ impl TurnCoordinator {
 
     pub fn config(&self) -> &AssistantConfig {
         &self.config
+    }
+
+    pub fn policy_interceptor(&self) -> &ToolPolicyInterceptor {
+        &self.policy_interceptor
+    }
+
+    /// Routes a coordinator-proposed or host-executed tool call through
+    /// [`ToolPolicyInterceptor`], persisting any intercepted external mutation as
+    /// a `PendingReview` draft (with secrets redacted) and emitting a
+    /// `daemon_notice` stream event for drafts and policy denials.
+    ///
+    /// Never delivers anything externally.
+    pub async fn intercept_tool_call(
+        &self,
+        spec: &ToolCallSpec,
+        lane: &str,
+        source_turn_id: Option<&str>,
+        input_id: Option<&str>,
+        task_id: Option<&str>,
+        actor: &str,
+    ) -> Result<InterceptedToolCall, AssistantError> {
+        let outcome = self
+            .policy_interceptor
+            .intercept(spec, source_turn_id, task_id, actor)
+            .await?;
+
+        match &outcome {
+            InterceptedToolCall::DraftCreated {
+                draft,
+                requires_passkey,
+                destructive,
+            } => {
+                let message = format!(
+                    "Created pending draft {} ({}:{} -> {}) awaiting human approval{}",
+                    draft.draft_id,
+                    draft.connector,
+                    draft.action_kind,
+                    draft.target_summary,
+                    if *requires_passkey {
+                        " (passkey required)"
+                    } else {
+                        ""
+                    }
+                );
+                if let Ok(ev) = self
+                    .store
+                    .append_desk_stream_event(
+                        &self.thread.thread_id,
+                        StreamEventKind::DaemonNotice,
+                        lane,
+                        source_turn_id,
+                        input_id,
+                        &json!({
+                            "notice_kind": "draft_pending_review",
+                            "refresh_drafts": true,
+                            "draft_id": draft.draft_id,
+                            "connector": draft.connector.as_str(),
+                            "action_kind": draft.action_kind,
+                            "risk_class": draft.risk_class.as_u8(),
+                            "revision": draft.revision,
+                            "payload_sha256": draft.payload_sha256,
+                            "target_summary": draft.target_summary,
+                            "requires_passkey": requires_passkey,
+                            "destructive": destructive,
+                            "message": message,
+                        }),
+                    )
+                    .await
+                {
+                    let _ = self.stream_tx.send(ev);
+                }
+            }
+            InterceptedToolCall::Denied { risk_class, reason } => {
+                let safe_conn = redact_secrets(&spec.connector);
+                let safe_tool = redact_secrets(&spec.tool_name);
+                let safe_reason = redact_secrets(reason);
+                let message = format!(
+                    "Policy denied {safe_conn}:{safe_tool} (class {}): {safe_reason}",
+                    risk_class.as_u8()
+                );
+                if let Ok(ev) = self
+                    .store
+                    .append_desk_stream_event(
+                        &self.thread.thread_id,
+                        StreamEventKind::DaemonNotice,
+                        lane,
+                        source_turn_id,
+                        input_id,
+                        &json!({
+                            "notice_kind": "policy_denied",
+                            "connector": safe_conn,
+                            "tool_name": safe_tool,
+                            "risk_class": risk_class.as_u8(),
+                            "reason": safe_reason,
+                            "message": message,
+                        }),
+                    )
+                    .await
+                {
+                    let _ = self.stream_tx.send(ev);
+                }
+            }
+            InterceptedToolCall::Allowed { .. } => {}
+        }
+
+        Ok(outcome)
     }
 
     pub fn subscribe_stream(&self) -> broadcast::Receiver<DeskStreamEvent> {
@@ -468,6 +618,7 @@ impl TurnCoordinator {
             if main.lane.state == TurnLaneState::Idle
                 && main.queue.is_empty()
                 && input.mode == InputMode::Normal
+                && input.source == InputSource::Operator
             {
                 fast_path_cmd = FastPathCommand::parse(&input.text_body);
             } else if input.mode == InputMode::Normal
@@ -682,11 +833,53 @@ impl TurnCoordinator {
             }
             FastPathCommand::Approve { draft_id } => {
                 format!(
-                    "Refused fast-path approve for {draft_id}: elevated approval gate is required."
+                    "Refused fast-path approve for {draft_id}: elevated approval gate is required (approve in the Approvals view or via `quartermaster-rs draft approve`)."
                 )
             }
-            FastPathCommand::Reject { draft_id, .. } => {
-                format!("Draft engine is scheduled for Sprint 2 ({draft_id}).")
+            FastPathCommand::Reject { draft_id, reason } => {
+                let effective_reason = if reason.trim().is_empty() {
+                    "rejected via desk_fast_path".to_string()
+                } else {
+                    format!("{} (via desk_fast_path)", reason.trim())
+                };
+                match self
+                    .store
+                    .reject_draft(&draft_id, "operator", &effective_reason)
+                    .await
+                {
+                    Ok(draft) => {
+                        if let Ok(ev) = self
+                            .store
+                            .append_desk_stream_event(
+                                &self.thread.thread_id,
+                                StreamEventKind::DaemonNotice,
+                                "main",
+                                Some(&started.turn.turn_id),
+                                Some(&input.input_id),
+                                &json!({
+                                    "notice_kind": "draft_rejected",
+                                    "refresh_drafts": true,
+                                    "draft_id": draft.draft_id,
+                                    "connector": draft.connector.as_str(),
+                                    "action_kind": draft.action_kind,
+                                    "reason": draft.error_detail,
+                                    "message": format!(
+                                        "Rejected draft {} ({}:{}) via desk_fast_path.",
+                                        draft.draft_id, draft.connector, draft.action_kind
+                                    ),
+                                }),
+                            )
+                            .await
+                        {
+                            let _ = self.stream_tx.send(ev);
+                        }
+                        format!(
+                            "Rejected draft {} ({}:{}).",
+                            draft.draft_id, draft.connector, draft.action_kind
+                        )
+                    }
+                    Err(e) => format!("Failed to reject draft {draft_id}: {e}"),
+                }
             }
             FastPathCommand::Close { task_id, .. } => {
                 format!(
@@ -804,6 +997,7 @@ impl TurnCoordinator {
         let turn_id_for_stream = turn_id.clone();
         let input_id_for_stream = input.input_id.clone();
         let stream_pump = tokio::spawn(async move {
+            let mut flagged_tools: Vec<Value> = Vec::new();
             while let Some(ev) = ev_rx.recv().await {
                 match ev {
                     RunnerEvent::ThinkingDelta(delta) => {
@@ -837,6 +1031,8 @@ impl TurnCoordinator {
                         }
                     }
                     RunnerEvent::ToolStart { tool_name, summary } => {
+                        let safe_tool = redact_secrets(&tool_name);
+                        let safe_summary = redact_secrets(&summary);
                         if let Ok(se) = store_clone
                             .append_desk_stream_event(
                                 &thread_id,
@@ -844,11 +1040,40 @@ impl TurnCoordinator {
                                 "main",
                                 Some(&turn_id_for_stream),
                                 Some(&input_id_for_stream),
-                                &json!({ "tool_name": tool_name, "summary": summary }),
+                                &json!({ "tool_name": safe_tool, "summary": safe_summary }),
                             )
                             .await
                         {
                             let _ = stream_tx.send(se);
+                        }
+                        if let Some(flag) =
+                            detect_observed_external_write_tool(&tool_name, &summary)
+                        {
+                            let notice = json!({
+                                "notice_kind": "observed_external_write_tool",
+                                "severity": flag.severity,
+                                "connector": flag.connector,
+                                "tool_name": safe_tool,
+                                "reason": flag.reason,
+                                "message": format!(
+                                    "Policy warning: runner invoked restricted/external-write tool `{safe_tool}` ({}). Outgoing writes must use quartermaster-draft proposals.",
+                                    flag.reason
+                                ),
+                            });
+                            if let Ok(se) = store_clone
+                                .append_desk_stream_event(
+                                    &thread_id,
+                                    StreamEventKind::DaemonNotice,
+                                    "main",
+                                    Some(&turn_id_for_stream),
+                                    Some(&input_id_for_stream),
+                                    &notice,
+                                )
+                                .await
+                            {
+                                let _ = stream_tx.send(se);
+                            }
+                            flagged_tools.push(notice);
                         }
                     }
                     RunnerEvent::ToolEnd {
@@ -856,6 +1081,8 @@ impl TurnCoordinator {
                         ok,
                         summary,
                     } => {
+                        let safe_tool = redact_secrets(&tool_name);
+                        let safe_summary = redact_secrets(&summary);
                         if let Ok(se) = store_clone
                             .append_desk_stream_event(
                                 &thread_id,
@@ -863,7 +1090,7 @@ impl TurnCoordinator {
                                 "main",
                                 Some(&turn_id_for_stream),
                                 Some(&input_id_for_stream),
-                                &json!({ "tool_name": tool_name, "ok": ok, "summary": summary }),
+                                &json!({ "tool_name": safe_tool, "ok": ok, "summary": safe_summary }),
                             )
                             .await
                         {
@@ -875,6 +1102,7 @@ impl TurnCoordinator {
                     | RunnerEvent::Notice(_) => {}
                 }
             }
+            flagged_tools
         });
 
         let turn_res = self
@@ -893,7 +1121,7 @@ impl TurnCoordinator {
             .await;
 
         // Wait for all streamed delta events to flush before emitting TurnEnd/Uncertain!
-        let _ = stream_pump.await;
+        let mut observed_flags = stream_pump.await.unwrap_or_default();
 
         match turn_res {
             Ok(outcome) => {
@@ -934,8 +1162,29 @@ impl TurnCoordinator {
                     }
                 }
 
-                let tool_summary =
-                    serde_json::to_value(&outcome.tools).unwrap_or_else(|_| json!([]));
+                // Flag any external-write tool records returned in `outcome.tools` that were
+                // not already flagged via streaming ToolStart events.
+                self.flag_unseen_outcome_tools(
+                    &turn_id,
+                    &input.input_id,
+                    "main",
+                    &outcome.tools,
+                    &mut observed_flags,
+                )
+                .await;
+
+                // Intercept coordinator-proposed ```quartermaster-draft blocks through
+                // ToolPolicyInterceptor BEFORE emitting TurnEnd so newly created
+                // PendingReview drafts are immediately durable and visible in snapshot/API.
+                self.process_turn_draft_proposals(
+                    &turn_id,
+                    &input.input_id,
+                    "main",
+                    &outcome.assistant_text,
+                )
+                .await;
+
+                let tool_summary = build_tool_summary_json(&outcome.tools, &observed_flags);
                 if let Ok(done) = self
                     .store
                     .complete_desk_turn(&CompleteDeskTurnRequest {
@@ -1138,23 +1387,95 @@ impl TurnCoordinator {
             let turn_id = started.turn.turn_id.clone();
             let input_id = input.input_id.clone();
             let pump = tokio::spawn(async move {
+                let mut flagged_tools: Vec<Value> = Vec::new();
                 while let Some(ev) = ev_rx.recv().await {
-                    if let RunnerEvent::TextDelta(delta) = ev {
-                        if let Ok(se) = store_clone
-                            .append_desk_stream_event(
-                                &thread_id,
-                                StreamEventKind::AssistantTextDelta,
-                                &lane_clone,
-                                Some(&turn_id),
-                                Some(&input_id),
-                                &json!({ "delta": delta }),
-                            )
-                            .await
-                        {
-                            let _ = stream_tx.send(se);
+                    match ev {
+                        RunnerEvent::TextDelta(delta) => {
+                            if let Ok(se) = store_clone
+                                .append_desk_stream_event(
+                                    &thread_id,
+                                    StreamEventKind::AssistantTextDelta,
+                                    &lane_clone,
+                                    Some(&turn_id),
+                                    Some(&input_id),
+                                    &json!({ "delta": delta }),
+                                )
+                                .await
+                            {
+                                let _ = stream_tx.send(se);
+                            }
                         }
+                        RunnerEvent::ToolStart { tool_name, summary } => {
+                            let safe_tool = redact_secrets(&tool_name);
+                            let safe_summary = redact_secrets(&summary);
+                            if let Ok(se) = store_clone
+                                .append_desk_stream_event(
+                                    &thread_id,
+                                    StreamEventKind::ToolStart,
+                                    &lane_clone,
+                                    Some(&turn_id),
+                                    Some(&input_id),
+                                    &json!({ "tool_name": safe_tool, "summary": safe_summary }),
+                                )
+                                .await
+                            {
+                                let _ = stream_tx.send(se);
+                            }
+                            if let Some(flag) =
+                                detect_observed_external_write_tool(&tool_name, &summary)
+                            {
+                                let notice = json!({
+                                    "notice_kind": "observed_external_write_tool",
+                                    "severity": flag.severity,
+                                    "connector": flag.connector,
+                                    "tool_name": safe_tool,
+                                    "reason": flag.reason,
+                                    "message": format!(
+                                        "Policy warning: runner invoked restricted/external-write tool `{safe_tool}` ({}). Outgoing writes must use quartermaster-draft proposals.",
+                                        flag.reason
+                                    ),
+                                });
+                                if let Ok(se) = store_clone
+                                    .append_desk_stream_event(
+                                        &thread_id,
+                                        StreamEventKind::DaemonNotice,
+                                        &lane_clone,
+                                        Some(&turn_id),
+                                        Some(&input_id),
+                                        &notice,
+                                    )
+                                    .await
+                                {
+                                    let _ = stream_tx.send(se);
+                                }
+                                flagged_tools.push(notice);
+                            }
+                        }
+                        RunnerEvent::ToolEnd {
+                            tool_name,
+                            ok,
+                            summary,
+                        } => {
+                            let safe_tool = redact_secrets(&tool_name);
+                            let safe_summary = redact_secrets(&summary);
+                            if let Ok(se) = store_clone
+                                .append_desk_stream_event(
+                                    &thread_id,
+                                    StreamEventKind::ToolEnd,
+                                    &lane_clone,
+                                    Some(&turn_id),
+                                    Some(&input_id),
+                                    &json!({ "tool_name": safe_tool, "ok": ok, "summary": safe_summary }),
+                                )
+                                .await
+                            {
+                                let _ = stream_tx.send(se);
+                            }
+                        }
+                        _ => {}
                     }
                 }
+                flagged_tools
             });
 
             let turn_res = ephemeral
@@ -1170,12 +1491,28 @@ impl TurnCoordinator {
                     ev_tx,
                 )
                 .await;
-            let _ = pump.await;
+            let mut observed_flags = pump.await.unwrap_or_default();
 
             match turn_res {
                 Ok(outcome) => {
-                    let tool_summary =
-                        serde_json::to_value(&outcome.tools).unwrap_or_else(|_| json!([]));
+                    self.flag_unseen_outcome_tools(
+                        &started.turn.turn_id,
+                        &input.input_id,
+                        &lane_name,
+                        &outcome.tools,
+                        &mut observed_flags,
+                    )
+                    .await;
+
+                    self.process_turn_draft_proposals(
+                        &started.turn.turn_id,
+                        &input.input_id,
+                        &lane_name,
+                        &outcome.assistant_text,
+                    )
+                    .await;
+
+                    let tool_summary = build_tool_summary_json(&outcome.tools, &observed_flags);
                     let done = self
                         .store
                         .complete_desk_turn(&CompleteDeskTurnRequest {
@@ -1285,4 +1622,152 @@ impl TurnCoordinator {
             reply_to_excerpt: input.reply_to.as_ref().map(|r| r.excerpt.clone()),
         })
     }
+
+    async fn process_turn_draft_proposals(
+        &self,
+        turn_id: &str,
+        input_id: &str,
+        lane: &str,
+        assistant_text: &str,
+    ) {
+        let parsed = parse_draft_proposals(assistant_text);
+
+        for bad in parsed.malformed {
+            let message = format!(
+                "Ignored malformed quartermaster-draft block #{}: {}",
+                bad.block_index, bad.error
+            );
+            if let Ok(ev) = self
+                .store
+                .append_desk_stream_event(
+                    &self.thread.thread_id,
+                    StreamEventKind::DaemonNotice,
+                    lane,
+                    Some(turn_id),
+                    Some(input_id),
+                    &json!({
+                        "notice_kind": "malformed_draft_proposal",
+                        "block_index": bad.block_index,
+                        "error": bad.error,
+                        "snippet": bad.snippet,
+                        "message": message,
+                    }),
+                )
+                .await
+            {
+                let _ = self.stream_tx.send(ev);
+            }
+        }
+
+        for proposal in parsed.proposals {
+            let spec = proposal.to_tool_call_spec();
+            if let Err(err) = self
+                .intercept_tool_call(
+                    &spec,
+                    lane,
+                    Some(turn_id),
+                    Some(input_id),
+                    proposal.task_id.as_deref(),
+                    "assistant_coordinator",
+                )
+                .await
+            {
+                let safe_err = redact_secrets(&err.to_string());
+                if let Ok(ev) = self
+                    .store
+                    .append_desk_stream_event(
+                        &self.thread.thread_id,
+                        StreamEventKind::DaemonNotice,
+                        lane,
+                        Some(turn_id),
+                        Some(input_id),
+                        &json!({
+                            "notice_kind": "draft_proposal_error",
+                            "connector": redact_secrets(&spec.connector),
+                            "tool_name": redact_secrets(&spec.tool_name),
+                            "error": safe_err,
+                            "message": format!(
+                                "Failed to record draft proposal for {}:{}: {safe_err}",
+                                redact_secrets(&spec.connector),
+                                redact_secrets(&spec.tool_name)
+                            ),
+                        }),
+                    )
+                    .await
+                {
+                    let _ = self.stream_tx.send(ev);
+                }
+            }
+        }
+    }
+
+    async fn flag_unseen_outcome_tools(
+        &self,
+        turn_id: &str,
+        input_id: &str,
+        lane: &str,
+        tools: &[crate::runner::RunnerToolRecord],
+        observed_flags: &mut Vec<Value>,
+    ) {
+        for rec in tools {
+            let Some(flag) = detect_observed_external_write_tool(&rec.tool_name, &rec.summary)
+            else {
+                continue;
+            };
+            let safe_tool = redact_secrets(&rec.tool_name);
+            let already_flagged = observed_flags.iter().any(|existing| {
+                existing.get("tool_name").and_then(Value::as_str) == Some(safe_tool.as_str())
+                    && existing.get("reason").and_then(Value::as_str) == Some(flag.reason.as_str())
+            });
+            if already_flagged {
+                continue;
+            }
+            let notice = json!({
+                "notice_kind": "observed_external_write_tool",
+                "severity": flag.severity,
+                "connector": flag.connector,
+                "tool_name": safe_tool,
+                "reason": flag.reason,
+                "message": format!(
+                    "Policy warning: runner invoked restricted/external-write tool `{safe_tool}` ({}). Outgoing writes must use quartermaster-draft proposals.",
+                    flag.reason
+                ),
+            });
+            if let Ok(se) = self
+                .store
+                .append_desk_stream_event(
+                    &self.thread.thread_id,
+                    StreamEventKind::DaemonNotice,
+                    lane,
+                    Some(turn_id),
+                    Some(input_id),
+                    &notice,
+                )
+                .await
+            {
+                let _ = self.stream_tx.send(se);
+            }
+            observed_flags.push(notice);
+        }
+    }
+}
+
+fn build_tool_summary_json(
+    tools: &[crate::runner::RunnerToolRecord],
+    observed_flags: &[Value],
+) -> Value {
+    let mut entries: Vec<Value> = tools
+        .iter()
+        .filter_map(|t| serde_json::to_value(t).ok())
+        .collect();
+    for flag in observed_flags {
+        entries.push(json!({
+            "policy_flag": true,
+            "severity": flag.get("severity").cloned().unwrap_or(Value::Null),
+            "connector": flag.get("connector").cloned().unwrap_or(Value::Null),
+            "tool_name": flag.get("tool_name").cloned().unwrap_or(Value::Null),
+            "reason": flag.get("reason").cloned().unwrap_or(Value::Null),
+        }));
+    }
+    Value::Array(entries)
 }

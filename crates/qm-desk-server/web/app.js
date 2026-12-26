@@ -182,10 +182,10 @@
     };
   }
 
-  function renderQueue(snap) {
-    const drafts = snap.pending_drafts || [];
-    $("drafts-count").textContent = String(drafts.length);
-    $("drafts-list").innerHTML = drafts
+  function renderDraftsList(drafts) {
+    const items = drafts || [];
+    $("drafts-count").textContent = String(items.length);
+    $("drafts-list").innerHTML = items
       .map((d) => {
         const stateCls = d.state === "send_uncertain" ? " state-uncertain" : "";
         const riskCls = d.risk_class >= 7 ? " risk-high" : "";
@@ -206,6 +206,17 @@
     $("drafts-list").querySelectorAll("li").forEach((li) => {
       li.addEventListener("click", () => loadDraftDetail(li.getAttribute("data-draft")));
     });
+  }
+
+  async function refreshDrafts() {
+    try {
+      const drafts = await apiJson("/v1/drafts?limit=50");
+      renderDraftsList(drafts);
+    } catch (_) {}
+  }
+
+  function renderQueue(snap) {
+    renderDraftsList(snap.pending_drafts || []);
 
     const decs = snap.open_decisions || [];
     $("decisions-count").textContent = String(decs.length);
@@ -590,6 +601,9 @@
         if (M.applyEvent(state, ev)) {
           renderChat();
           loadStatus();
+          if (ev.kind === "daemon_notice" && ev.payload && ev.payload.refresh_drafts) {
+            refreshDrafts();
+          }
         }
       } catch (_) {}
     };

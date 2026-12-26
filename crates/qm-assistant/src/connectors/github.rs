@@ -292,19 +292,42 @@ impl ExternalConnector for GithubConnector {
             .await
         {
             Ok(out) if !out.timed_out && out.status_code == 0 => {
-                let parsed: Value = serde_json::from_str(&out.stdout).unwrap_or(Value::Null);
+                let parsed: Value = match serde_json::from_str::<Value>(out.stdout.trim()) {
+                    Ok(v) if v.is_object() => v,
+                    _ => {
+                        return ConnectorVerifyOutcome::StillUncertain {
+                            detail: format!(
+                                "gh pr view returned empty or unparseable JSON for {repo}#{pr_num}"
+                            ),
+                        };
+                    }
+                };
+                if parsed.get("error").is_some() || parsed.get("errors").is_some() {
+                    return ConnectorVerifyOutcome::StillUncertain {
+                        detail: format!(
+                            "gh pr view returned error payload inside exit-0 JSON for {repo}#{pr_num}"
+                        ),
+                    };
+                }
                 let url = parsed
                     .get("url")
                     .and_then(Value::as_str)
                     .map(ToString::to_string);
                 match draft.action_kind.as_str() {
                     "pr_merge" | "merge_pr" => {
-                        let merged = parsed
+                        let Some(state) = parsed
                             .get("state")
                             .and_then(Value::as_str)
-                            .map(|s| s.eq_ignore_ascii_case("MERGED"))
-                            .unwrap_or(false);
-                        if merged {
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            return ConnectorVerifyOutcome::StillUncertain {
+                                detail: format!(
+                                    "gh pr view response missing `state` for {repo}#{pr_num}"
+                                ),
+                            };
+                        };
+                        if state.eq_ignore_ascii_case("MERGED") {
                             let oid = parsed
                                 .get("mergeCommit")
                                 .and_then(|m| m.get("oid"))
@@ -317,30 +340,100 @@ impl ExternalConnector for GithubConnector {
                                 summary: format!("verified {repo}#{pr_num} is MERGED"),
                                 raw_response: parsed,
                             }
-                        } else {
+                        } else if (state.eq_ignore_ascii_case("OPEN")
+                            || state.eq_ignore_ascii_case("CLOSED"))
+                            && parsed.get("mergedAt").is_none_or(Value::is_null)
+                        {
                             ConnectorVerifyOutcome::ConfirmedNotSent {
-                                detail: format!("{repo}#{pr_num} is not merged"),
+                                detail: format!(
+                                    "verified {repo}#{pr_num} state is {state} with no mergedAt"
+                                ),
+                            }
+                        } else {
+                            ConnectorVerifyOutcome::StillUncertain {
+                                detail: format!(
+                                    "unexpected PR merge state {state:?} for {repo}#{pr_num}"
+                                ),
                             }
                         }
                     }
-                    _ => {
+                    kind => {
                         let body = draft
                             .payload_json
                             .get("body")
                             .and_then(Value::as_str)
+                            .map(str::trim)
                             .unwrap_or("");
-                        if !body.is_empty() && out.stdout.contains(body) {
-                            ConnectorVerifyOutcome::ConfirmedSent {
-                                external_id: format!("github:{repo}#{pr_num}:verified"),
-                                external_url: url,
+                        if body.is_empty() {
+                            return ConnectorVerifyOutcome::StillUncertain {
+                                detail: format!(
+                                    "draft payload lacks non-empty `body` to verify {kind} on {repo}#{pr_num}"
+                                ),
+                            };
+                        }
+                        let list_key = if kind == "pr_review" {
+                            "reviews"
+                        } else {
+                            "comments"
+                        };
+                        let Some(items) = parsed.get(list_key).and_then(Value::as_array) else {
+                            return ConnectorVerifyOutcome::StillUncertain {
+                                detail: format!(
+                                    "gh pr view response missing `{list_key}` array for {repo}#{pr_num}"
+                                ),
+                            };
+                        };
+                        if let Some(matched) = items.iter().find(|item| {
+                            item.get("body")
+                                .and_then(Value::as_str)
+                                .is_some_and(|b| b.contains(body))
+                        }) {
+                            let item_id = matched
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string)
+                                .unwrap_or_else(|| format!("github:{repo}#{pr_num}:verified"));
+                            let item_url = matched
+                                .get("url")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string)
+                                .or(url);
+                            return ConnectorVerifyOutcome::ConfirmedSent {
+                                external_id: item_id,
+                                external_url: item_url,
                                 summary: format!(
                                     "verified comment/review present on {repo}#{pr_num}"
                                 ),
                                 raw_response: parsed,
+                            };
+                        }
+
+                        // Conservative absence check: GitHub GraphQL connections cap at 100
+                        // items per page; if we hit 100 or see explicit truncation, do NOT
+                        // assume absence.
+                        let truncated = parsed
+                            .get("has_more")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                            || parsed
+                                .get("pageInfo")
+                                .and_then(|pi| pi.get("hasNextPage"))
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                            || items.len() >= 100;
+                        if truncated {
+                            ConnectorVerifyOutcome::StillUncertain {
+                                detail: format!(
+                                    "{list_key} list on {repo}#{pr_num} may be truncated (len={}); cannot prove absence",
+                                    items.len()
+                                ),
                             }
                         } else {
                             ConnectorVerifyOutcome::ConfirmedNotSent {
-                                detail: format!("expected body not found on {repo}#{pr_num}"),
+                                detail: format!(
+                                    "verified expected body absent across complete {list_key} list (len={}) on {repo}#{pr_num}",
+                                    items.len()
+                                ),
                             }
                         }
                     }
@@ -449,5 +542,148 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert!(calls[0].1.contains(&"--match-head-commit".to_string()));
         assert!(calls[0].1.contains(&sha));
+    }
+
+    #[tokio::test]
+    async fn github_verify_delivery_found_proven_absent_and_inconclusive() {
+        // 1. PR merge: MERGED -> ConfirmedSent.
+        let merge_draft = sample_github_draft(
+            "pr_merge",
+            json!({ "repo": "o/r", "pr": 42, "head_sha": "b".repeat(40) }),
+        );
+        let conn_merged = GithubConnector::with_runner(
+            GithubConnectorConfig::default(),
+            Arc::new(FakeRunner {
+                calls: Mutex::new(Vec::new()),
+                reply: CommandOutput {
+                    status_code: 0,
+                    stdout: r#"{"state":"MERGED","mergedAt":"2026-12-26T00:00:05Z","mergeCommit":{"oid":"abc123"},"url":"https://github.com/o/r/pull/42"}"#.into(),
+                    stderr: String::new(),
+                    timed_out: false,
+                },
+            }),
+        );
+        assert!(matches!(
+            conn_merged.verify_delivery(&merge_draft).await,
+            ConnectorVerifyOutcome::ConfirmedSent { ref external_id, .. } if external_id == "abc123"
+        ));
+
+        // 2. PR merge: OPEN with null mergedAt -> ConfirmedNotSent.
+        let conn_open = GithubConnector::with_runner(
+            GithubConnectorConfig::default(),
+            Arc::new(FakeRunner {
+                calls: Mutex::new(Vec::new()),
+                reply: CommandOutput {
+                    status_code: 0,
+                    stdout:
+                        r#"{"state":"OPEN","mergedAt":null,"url":"https://github.com/o/r/pull/42"}"#
+                            .into(),
+                    stderr: String::new(),
+                    timed_out: false,
+                },
+            }),
+        );
+        assert!(matches!(
+            conn_open.verify_delivery(&merge_draft).await,
+            ConnectorVerifyOutcome::ConfirmedNotSent { .. }
+        ));
+
+        // 3. PR merge: empty / unparseable / missing state -> StillUncertain.
+        for bad in ["", "not-json", "{}", r#"{"error":"rate limit"}"#] {
+            let conn_bad = GithubConnector::with_runner(
+                GithubConnectorConfig::default(),
+                Arc::new(FakeRunner {
+                    calls: Mutex::new(Vec::new()),
+                    reply: CommandOutput {
+                        status_code: 0,
+                        stdout: bad.into(),
+                        stderr: String::new(),
+                        timed_out: false,
+                    },
+                }),
+            );
+            assert!(matches!(
+                conn_bad.verify_delivery(&merge_draft).await,
+                ConnectorVerifyOutcome::StillUncertain { .. }
+            ));
+        }
+
+        // 4. PR comment: found -> ConfirmedSent; complete <100 -> ConfirmedNotSent;
+        //    truncated >=100 or missing array or unparseable -> StillUncertain.
+        let comment_draft = sample_github_draft(
+            "pr_comment",
+            json!({ "repo": "o/r", "pr": 42, "body": "LGTM ship it" }),
+        );
+        let conn_found = GithubConnector::with_runner(
+            GithubConnectorConfig::default(),
+            Arc::new(FakeRunner {
+                calls: Mutex::new(Vec::new()),
+                reply: CommandOutput {
+                    status_code: 0,
+                    stdout: r#"{"url":"https://github.com/o/r/pull/42","comments":[{"id":"IC_1","body":"LGTM ship it"}]}"#.into(),
+                    stderr: String::new(),
+                    timed_out: false,
+                },
+            }),
+        );
+        assert!(matches!(
+            conn_found.verify_delivery(&comment_draft).await,
+            ConnectorVerifyOutcome::ConfirmedSent { ref external_id, .. } if external_id == "IC_1"
+        ));
+
+        let conn_absent = GithubConnector::with_runner(
+            GithubConnectorConfig::default(),
+            Arc::new(FakeRunner {
+                calls: Mutex::new(Vec::new()),
+                reply: CommandOutput {
+                    status_code: 0,
+                    stdout: r#"{"url":"https://github.com/o/r/pull/42","comments":[{"id":"IC_0","body":"unrelated"}]}"#.into(),
+                    stderr: String::new(),
+                    timed_out: false,
+                },
+            }),
+        );
+        assert!(matches!(
+            conn_absent.verify_delivery(&comment_draft).await,
+            ConnectorVerifyOutcome::ConfirmedNotSent { .. }
+        ));
+
+        let hundred: Vec<Value> = (0..100)
+            .map(|i| json!({ "id": format!("IC_{i}"), "body": format!("other {i}") }))
+            .collect();
+        let conn_truncated = GithubConnector::with_runner(
+            GithubConnectorConfig::default(),
+            Arc::new(FakeRunner {
+                calls: Mutex::new(Vec::new()),
+                reply: CommandOutput {
+                    status_code: 0,
+                    stdout: json!({ "url": "https://github.com/o/r/pull/42", "comments": hundred })
+                        .to_string(),
+                    stderr: String::new(),
+                    timed_out: false,
+                },
+            }),
+        );
+        assert!(matches!(
+            conn_truncated.verify_delivery(&comment_draft).await,
+            ConnectorVerifyOutcome::StillUncertain { .. }
+        ));
+
+        let conn_missing_key = GithubConnector::with_runner(
+            GithubConnectorConfig::default(),
+            Arc::new(FakeRunner {
+                calls: Mutex::new(Vec::new()),
+                reply: CommandOutput {
+                    status_code: 0,
+                    stdout: r#"{"url":"https://github.com/o/r/pull/42"}"#.into(),
+                    stderr: String::new(),
+                    timed_out: false,
+                },
+            }),
+        );
+        assert!(matches!(
+            conn_missing_key.verify_delivery(&comment_draft).await,
+            ConnectorVerifyOutcome::StillUncertain { .. }
+        ));
     }
 }

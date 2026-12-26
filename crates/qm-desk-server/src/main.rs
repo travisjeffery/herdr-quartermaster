@@ -13,7 +13,7 @@ use qm_assistant::{
     AgyRunnerConfig, AgyStreamRunner, AssistantRunner, ConnectorRegistry, DraftExecutor,
     DryRunEmailAdapter, EmailAdapter, GithubConnector, GithubConnectorConfig, GmailConnector,
     GwsEmailAdapter, GwsEmailConfig, LinearConnector, McpMuxClient, McpMuxConfig, NotionConnector,
-    PiRpcRunner, PiRunnerConfig, SlackConnector, TurnCoordinator,
+    PiRpcRunner, PiRunnerConfig, SlackConnector, ToolPolicyInterceptor, TurnCoordinator,
 };
 use qm_core::{RunnerKind, DEFAULT_DESK_BIND};
 use qm_desk_server::{
@@ -145,7 +145,15 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         RunnerKind::FastPath => unreachable!("validated model runner"),
     };
 
-    let coordinator = TurnCoordinator::start(writer.clone(), runner, asst_cfg.clone()).await?;
+    let policy_interceptor =
+        ToolPolicyInterceptor::new(writer.clone(), asst_cfg.passkey_policy_config());
+    let coordinator = TurnCoordinator::start_with_policy(
+        writer.clone(),
+        runner,
+        asst_cfg.clone(),
+        policy_interceptor,
+    )
+    .await?;
 
     // Build strictly allowlisted connector registry (refusing `admitter` at construction and call time).
     let mut registry = ConnectorRegistry::new();

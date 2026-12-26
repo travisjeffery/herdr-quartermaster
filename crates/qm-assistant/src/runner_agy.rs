@@ -15,6 +15,14 @@ use crate::runner::{
     RunnerSessionInfo, RunnerToolRecord, RunnerTurnOutcome, RunnerTurnRequest,
 };
 
+/// Supervisor-held secret env vars scrubbed from runner child processes.
+const SCRUBBED_ENV_VARS: &[&str] = &[
+    "MCP_MUX_TOKEN",
+    "MCP_MUX_BEARER_TOKEN",
+    "QM_SESSION_TOKEN",
+    "VAPID_PRIVATE_KEY",
+];
+
 /// Configuration for [`AgyStreamRunner`].
 #[derive(Debug, Clone)]
 pub struct AgyRunnerConfig {
@@ -82,10 +90,17 @@ impl AgyStreamRunner {
             cmd.args(["--conversation", conv]);
         }
         for arg in &self.config.extra_args {
+            // Hard invariant: never pass --dangerously-skip-permissions to agy.
+            if arg.trim() == "--dangerously-skip-permissions" {
+                continue;
+            }
             cmd.arg(arg);
         }
         if let Some(dir) = &self.config.workdir {
             cmd.current_dir(dir);
+        }
+        for var in SCRUBBED_ENV_VARS {
+            cmd.env_remove(var);
         }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -570,5 +585,25 @@ mod tests {
                 output_tokens: 5
             })
         );
+    }
+
+    #[test]
+    fn agy_runner_never_passes_dangerously_skip_permissions() {
+        let runner = AgyStreamRunner::new(AgyRunnerConfig {
+            extra_args: vec![
+                "--dangerously-skip-permissions".into(),
+                "--effort".into(),
+                "high".into(),
+            ],
+            ..Default::default()
+        });
+        let cmd = runner.build_command("gemini-4-neon-high", None);
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args.iter().any(|a| a == "--dangerously-skip-permissions"));
+        assert!(args.iter().any(|a| a == "--effort"));
     }
 }

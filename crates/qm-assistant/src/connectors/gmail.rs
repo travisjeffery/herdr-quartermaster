@@ -267,7 +267,23 @@ impl EmailAdapter for GwsEmailAdapter {
             .await
         {
             Ok(out) if !out.timed_out && out.status_code == 0 => {
-                let parsed: Value = serde_json::from_str(&out.stdout).unwrap_or(Value::Null);
+                let parsed: Value = match serde_json::from_str::<Value>(out.stdout.trim()) {
+                    Ok(v) if v.is_object() => v,
+                    _ => {
+                        return ConnectorVerifyOutcome::StillUncertain {
+                            detail: format!(
+                                "gws gmail list returned empty or unparseable JSON for {primary_to}"
+                            ),
+                        };
+                    }
+                };
+                if parsed.get("error").is_some() {
+                    return ConnectorVerifyOutcome::StillUncertain {
+                        detail: format!(
+                            "gws gmail list returned error payload inside exit-0 JSON for {primary_to}"
+                        ),
+                    };
+                }
                 let msgs = parsed
                     .get("messages")
                     .and_then(Value::as_array)
@@ -286,8 +302,12 @@ impl EmailAdapter for GwsEmailAdapter {
                         raw_response: parsed,
                     }
                 } else {
-                    ConnectorVerifyOutcome::ConfirmedNotSent {
-                        detail: format!("no matching message found in Gmail Sent for {primary_to}"),
+                    // Gmail Sent search is bounded and eventually consistent; absence from a
+                    // search query does not positively prove non-delivery.
+                    ConnectorVerifyOutcome::StillUncertain {
+                        detail: format!(
+                            "no matching message returned by bounded Gmail Sent search for {primary_to}; verify Sent folder before retrying"
+                        ),
                     }
                 }
             }
@@ -522,5 +542,53 @@ mod tests {
         assert_eq!(calls[0].1[1], "+send");
         assert!(calls[0].1.contains(&"alice@example.com".to_string()));
         assert!(calls[0].1.contains(&"--cc".to_string()));
+    }
+
+    #[tokio::test]
+    async fn gws_verify_sent_is_conservative_on_empty_or_unparseable_responses() {
+        let msg = EmailMessage {
+            to: vec!["alice@example.com".into()],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "Status".into(),
+            body: "All green!".into(),
+            thread_id: None,
+        };
+
+        let found_adapter = GwsEmailAdapter::with_runner(
+            GwsEmailConfig::default(),
+            Arc::new(FakeGwsRunner {
+                calls: Mutex::new(Vec::new()),
+                reply: CommandOutput {
+                    status_code: 0,
+                    stdout: r#"{"messages":[{"id":"m-99"}]}"#.into(),
+                    stderr: String::new(),
+                    timed_out: false,
+                },
+            }),
+        );
+        assert!(matches!(
+            found_adapter.verify_sent(&msg, "drf-0123456789ab").await,
+            ConnectorVerifyOutcome::ConfirmedSent { ref external_id, .. } if external_id == "m-99"
+        ));
+
+        for raw in ["", "not-json", r#"{"messages":[]}"#, r#"{"error":"quota"}"#] {
+            let inc_adapter = GwsEmailAdapter::with_runner(
+                GwsEmailConfig::default(),
+                Arc::new(FakeGwsRunner {
+                    calls: Mutex::new(Vec::new()),
+                    reply: CommandOutput {
+                        status_code: 0,
+                        stdout: raw.into(),
+                        stderr: String::new(),
+                        timed_out: false,
+                    },
+                }),
+            );
+            assert!(matches!(
+                inc_adapter.verify_sent(&msg, "drf-0123456789ab").await,
+                ConnectorVerifyOutcome::StillUncertain { .. }
+            ));
+        }
     }
 }
