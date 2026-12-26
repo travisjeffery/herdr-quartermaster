@@ -7,6 +7,7 @@
 //! randomized interleavings with crash injection, clock jumps, and global
 //! invariant assertions after every step.
 
+pub mod assistant_world;
 pub mod clock;
 pub mod git;
 pub mod herdr;
@@ -15,6 +16,7 @@ pub mod rng;
 pub mod store;
 pub mod world;
 
+pub use assistant_world::{SimAssistantAction, SimAssistantWorld};
 pub use clock::{SimClock, DEFAULT_SIM_EPOCH_SECS};
 pub use git::{FaultInjectingGit, RemovedWorktreeRecord, SimWorktree};
 pub use herdr::{FaultInjectingHerdr, InjectedHerdrFault, SimPane};

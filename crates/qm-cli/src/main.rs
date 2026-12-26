@@ -5,6 +5,7 @@
 //! an explicit [`WriteStore`].
 
 mod cleanup;
+mod desk;
 mod dispatch;
 mod frontier;
 mod herdr_metadata;
@@ -583,6 +584,11 @@ enum Command {
         /// Output format: `text`, `json`, or `jsonl`
         #[arg(long, default_value = "text")]
         format: String,
+    },
+    /// Interact with the local Quartermaster Desk assistant server over Unix socket
+    Desk {
+        #[command(subcommand)]
+        action: desk::DeskCommand,
     },
 }
 
@@ -3782,6 +3788,13 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     .into());
                 }
             }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Command::Desk { action } => {
+            desk::execute_desk_command(action, as_json)
+                .await
+                .map_err(|e| DomainError::InvalidInput(e.to_string()))?;
             Ok(ExitCode::SUCCESS)
         }
     }

@@ -1,0 +1,24 @@
+# Quartermaster Desk resident HTTP/SSE/PWA + local Unix control daemon.
+# Committed to repo only during Sprint 1 (not installed/enabled automatically).
+# To install after cutover:
+#   cp systemd/quartermaster-desk.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now quartermaster-desk.service
+[Unit]
+Description=quartermaster: resident desktop assistant & tailnet desk server
+After=quartermaster-postgres.service herdr.service
+Wants=quartermaster-postgres.service herdr.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/qm-desk --bind 127.0.0.1:8642
+# Optional machine-local overrides (e.g. QM_CONFIG, QM_PG_SOCKET, QM_DESK_SOCKET). Absent is fine.
+EnvironmentFile=-%h/.config/quartermaster/desk.env
+Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=3s
+# Keep KillMode=process so detached Herdr worker panes outlive daemon restarts.
+KillMode=process
+
+[Install]
+WantedBy=default.target

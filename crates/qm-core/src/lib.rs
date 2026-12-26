@@ -5,6 +5,7 @@
 //! No Postgres, tokio, or filesystem I/O lives here; `qm-store` and
 //! `qm-herdr` are the I/O edges that depend on `qm-core`.
 
+pub mod assistant;
 pub mod candidates;
 pub mod cleanup;
 pub mod close;
@@ -29,6 +30,21 @@ pub mod telemetry;
 pub mod time;
 pub mod trace;
 
+pub use assistant::{
+    admit_input, compute_input_payload_sha256, is_valid_input_id, is_valid_stream_id,
+    is_valid_thread_id, is_valid_turn_id, transition_input, transition_thread,
+    transition_turn_lane, truncate_head_tail, AdmitInputCommand, AssistantConfig, CarryExchange,
+    CarryRing, DeskInput, DeskInputAggregate, DeskStreamEvent, DeskThread, DeskTurn,
+    FastPathCommand, InputCommand, InputMode, InputSource, InputState, InputTransition,
+    ParallelFoldback, ReconcileAction, ReplyToRef, RunnerKind, RunnerProcessFence, StreamCursor,
+    StreamEventKind, ThreadAggregate, ThreadCommand, ThreadTransition, TurnLaneAggregate,
+    TurnLaneCommand, TurnLaneState, TurnLaneTransition, TurnState,
+    DEFAULT_ASSISTANT_CONTEXT_BUDGET_CHARS, DEFAULT_ASSISTANT_MODEL, DEFAULT_DESK_BIND,
+    DEFAULT_PARALLEL_LANES, DEFAULT_ROTATE_THRESHOLD_TOKENS, DEFAULT_STREAM_CATCHUP_LIMIT,
+    DEFAULT_TAILSCALED_SOCKET, MAX_CARRY_EXCHANGE_BYTES, MAX_CARRY_FOLDBACKS,
+    MAX_CARRY_OPERATOR_EXCHANGES, MAX_CLIENT_ID_BYTES, MAX_INPUT_ATTACHMENTS, MAX_INPUT_ID_BYTES,
+    MAX_INPUT_TEXT_BYTES, MAX_PARALLEL_LANES,
+};
 pub use candidates::{
     candidate_agent_name, candidate_branch_name, comparative_reviewer_agent_name,
     is_valid_candidate_id, is_valid_candidate_run_id, resolve_candidate_slots,
@@ -73,10 +89,10 @@ pub use config::{
     agent_name_for_task, branch_for_task, detect_foreign_task_id, extract_model_from_argv,
     is_branch_for_task, is_verify_agent_name_for_task, parse_cleanup_idle_grace,
     reviewer_agent_name_for_task, sanitize_slug, sanitize_worktree_branch, set_model_arg,
-    short_title, split_schedule_acceptance, validate_agent_kind, AgentSection, CleanupSection,
-    ConfigCheck, LoopGuardSection, ProfileEntry, ProfileGroup, QmConfig, ReviewGateCommand,
-    ReviewGateSection, RoleSection, ScheduleConfig, StoreSection, WorktreesSection,
-    DEFAULT_BASE_BRANCH, DEFAULT_WORKER_AGENT,
+    short_title, split_schedule_acceptance, validate_agent_kind, AgentSection, AssistantSection,
+    CleanupSection, ConfigCheck, DeskSection, LoopGuardSection, ProfileEntry, ProfileGroup,
+    QmConfig, ReviewGateCommand, ReviewGateSection, RoleSection, ScheduleConfig, StoreSection,
+    WorktreesSection, DEFAULT_BASE_BRANCH, DEFAULT_WORKER_AGENT,
 };
 pub use dag::{DagAnomalies, DagBlockEdge, DagTaskNode, RankedReadyTask, TaskDag, UnblockCascade};
 pub use decisions::{

@@ -1,0 +1,1288 @@
+//! Non-blocking, idempotent [`TurnCoordinator`] implementing Loop 1 and FSM 1:
+//! - O(1) transactional admission (`admit_message`)
+//! - Main lane + bounded parallel lanes (`Arc<tokio::sync::Semaphore>`, default 8, max 32)
+//! - Steering (`pi --mode rpc`) vs FIFO queue (`agy` or `mode=queue`)
+//! - Model-free fast-path command router when main lane is idle
+//! - Disposable between-turn session rotation preserving `(stream_id, seq)` and `thread_id`
+//! - Crash recovery transitioning in-flight inputs to `Uncertain` with ZERO auto-resend
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use qm_core::{
+    transition_turn_lane, AnswerDecisionInput, AssistantConfig, Clock, DeskInput, DeskStreamEvent,
+    DeskThread, FastPathCommand, InputMode, InputSource, InputState, ReconcileAction, ReplyToRef,
+    RunnerKind, RunnerProcessFence, StreamEventKind, SystemClock, TurnLaneAggregate,
+    TurnLaneCommand, TurnLaneState, TurnState, CURRENT_SCHEMA_VERSION,
+};
+use qm_store::{
+    AdmitDeskInputRequest, CompleteDeskTurnRequest, ReconcileDeskInputResult, StartDeskTurnRequest,
+    StoreError, WriteStore,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::sync::{broadcast, mpsc, Mutex, Notify, Semaphore};
+
+use crate::context::{ContextAssembler, ContextInputs, SettledDecisionSummary};
+use crate::runner::{AssistantRunner, RunnerError, RunnerEvent, RunnerTurnRequest};
+
+const BROADCAST_CAPACITY: usize = 1024;
+
+/// Errors returned by [`TurnCoordinator`].
+#[derive(Debug)]
+pub enum AssistantError {
+    Store(StoreError),
+    Runner(RunnerError),
+    Conflict(String),
+    InvalidInput(String),
+    NotFound(String),
+}
+
+impl fmt::Display for AssistantError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Store(e) => write!(f, "{e}"),
+            Self::Runner(e) => write!(f, "{e}"),
+            Self::Conflict(msg) => write!(f, "conflict: {msg}"),
+            Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
+            Self::NotFound(msg) => write!(f, "not found: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for AssistantError {}
+
+impl From<StoreError> for AssistantError {
+    fn from(err: StoreError) -> Self {
+        match err {
+            StoreError::KeyConflict { family, key } => {
+                Self::Conflict(format!("idempotency conflict on {family}:{key}"))
+            }
+            StoreError::Conflict(msg) | StoreError::InvalidTransition(msg) => Self::Conflict(msg),
+            StoreError::NotFound(msg) | StoreError::TaskNotFound(msg) => Self::NotFound(msg),
+            StoreError::Domain(d) => Self::InvalidInput(d.to_string()),
+            other => Self::Store(other),
+        }
+    }
+}
+
+impl From<RunnerError> for AssistantError {
+    fn from(err: RunnerError) -> Self {
+        Self::Runner(err)
+    }
+}
+
+/// Request accepted by [`TurnCoordinator::admit_message`].
+#[derive(Debug, Clone)]
+pub struct AdmitMessageRequest {
+    pub input_id: String,
+    pub client_id: String,
+    pub source: InputSource,
+    pub mode: InputMode,
+    pub text: String,
+    pub reply_to: Option<ReplyToRef>,
+    pub attachment_ids: Vec<String>,
+    pub causation_event_id: Option<String>,
+    pub root_correlation_id: String,
+    pub causal_depth: i32,
+}
+
+/// Result returned by [`TurnCoordinator::admit_message`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdmitMessageResult {
+    pub input: DeskInput,
+    pub deduped: bool,
+    pub fast_path: bool,
+    pub steered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_seq: Option<i64>,
+}
+
+/// Live status snapshot returned by `GET /desk/status` and `quartermaster-rs desk status`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeskStatus {
+    pub thread_id: String,
+    pub stream_id: String,
+    pub runner_kind: RunnerKind,
+    pub model: String,
+    pub supports_steering: bool,
+    pub main_lane_state: TurnLaneState,
+    pub main_lane_epoch: i64,
+    pub main_queue_len: usize,
+    pub parallel_running: usize,
+    pub parallel_queued: usize,
+    pub parallel_max: usize,
+    pub uncertain_count: usize,
+    pub schema_version: i32,
+    pub herdr_connected: bool,
+}
+
+struct MainLaneState {
+    lane: TurnLaneAggregate,
+    queue: VecDeque<DeskInput>,
+    steered_inputs: Vec<DeskInput>,
+    session_tokens: u64,
+}
+
+impl MainLaneState {
+    fn new(initial_epoch: i64) -> Self {
+        let mut lane = TurnLaneAggregate::new("main");
+        lane.lane_epoch = initial_epoch;
+        Self {
+            lane,
+            queue: VecDeque::new(),
+            steered_inputs: Vec::new(),
+            session_tokens: 0,
+        }
+    }
+}
+
+/// Non-blocking, idempotent coordinator driving the main lane, bounded parallel
+/// lanes, fast-path command router, disposable session rotation, and SSE fanout.
+pub struct TurnCoordinator {
+    store: WriteStore,
+    runner: Arc<dyn AssistantRunner>,
+    config: AssistantConfig,
+    assembler: ContextAssembler,
+    thread: DeskThread,
+    clock: Arc<dyn Clock>,
+    main: Mutex<MainLaneState>,
+    main_notify: Notify,
+    parallel_sem: Arc<Semaphore>,
+    parallel_running: AtomicUsize,
+    parallel_queued: AtomicUsize,
+    parallel_seq: AtomicU64,
+    startup_recovered: AtomicBool,
+    stream_tx: broadcast::Sender<DeskStreamEvent>,
+}
+
+impl TurnCoordinator {
+    /// Initializes a [`TurnCoordinator`] against `store` and `runner`, ensuring
+    /// the default thread exists and immediately performing crash recovery
+    /// (marking any previously in-flight `running`/`steering` inputs `Uncertain`
+    /// without ever re-sending them, and resuming any stranded `admitted`/`queued`
+    /// inputs in admission order).
+    pub async fn start(
+        store: WriteStore,
+        runner: Arc<dyn AssistantRunner>,
+        config: AssistantConfig,
+    ) -> Result<Arc<Self>, AssistantError> {
+        Self::start_with_clock(store, runner, config, Arc::new(SystemClock)).await
+    }
+
+    pub async fn start_with_clock(
+        store: WriteStore,
+        runner: Arc<dyn AssistantRunner>,
+        mut config: AssistantConfig,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Arc<Self>, AssistantError> {
+        config.parallel_lanes = AssistantConfig::clamp_parallel_lanes(config.parallel_lanes);
+        let thread = store
+            .ensure_default_desk_thread(config.runner, &config.model)
+            .await?;
+        let (stream_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let assembler = ContextAssembler::new(config.context_budget_chars);
+        let parallel_sem = Arc::new(Semaphore::new(config.parallel_lanes));
+
+        let coord = Arc::new(Self {
+            store,
+            runner,
+            config,
+            assembler,
+            main: Mutex::new(MainLaneState::new(thread.lane_epoch)),
+            thread,
+            clock,
+            main_notify: Notify::new(),
+            parallel_sem,
+            parallel_running: AtomicUsize::new(0),
+            parallel_queued: AtomicUsize::new(0),
+            parallel_seq: AtomicU64::new(1),
+            startup_recovered: AtomicBool::new(false),
+            stream_tx,
+        });
+
+        // Hard crash-recovery invariant: mark any prior in-flight inputs Uncertain, NEVER resend;
+        // then re-enqueue any stranded admitted/queued inputs in admission order.
+        coord.recover_in_flight_on_startup().await?;
+
+        // Spawn background main-lane worker loop.
+        let worker = Arc::clone(&coord);
+        tokio::spawn(async move {
+            worker.main_lane_worker_loop().await;
+        });
+
+        Ok(coord)
+    }
+
+    pub fn thread(&self) -> &DeskThread {
+        &self.thread
+    }
+
+    pub fn store(&self) -> &WriteStore {
+        &self.store
+    }
+
+    pub fn config(&self) -> &AssistantConfig {
+        &self.config
+    }
+
+    pub fn subscribe_stream(&self) -> broadcast::Receiver<DeskStreamEvent> {
+        self.stream_tx.subscribe()
+    }
+
+    fn broadcast_events(&self, events: Vec<DeskStreamEvent>) {
+        for ev in events {
+            let _ = self.stream_tx.send(ev);
+        }
+    }
+
+    async fn recover_in_flight_on_startup(self: &Arc<Self>) -> Result<(), AssistantError> {
+        if self.startup_recovered.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+
+        // 1. Mark any previously in-flight (`running`/`steering`) inputs Uncertain.
+        //    NEVER auto-resend them.
+        let (_uncertain, events) = self
+            .store
+            .mark_in_flight_inputs_uncertain(
+                &self.thread.thread_id,
+                "coordinator restarted while input was in flight; fate unknown",
+            )
+            .await?;
+        self.broadcast_events(events);
+
+        // 2. Resume any stranded `admitted`/`queued` inputs in admission order so a restart
+        //    never drops queued user messages.
+        let pending = self
+            .store
+            .list_desk_inputs_in_states(
+                &self.thread.thread_id,
+                &[InputState::Admitted, InputState::Queued],
+            )
+            .await?;
+
+        let mut main_to_enqueue: Vec<DeskInput> = Vec::new();
+        let mut parallel_to_spawn: Vec<(DeskInput, String)> = Vec::new();
+
+        for input in pending {
+            let is_parallel =
+                input.mode == InputMode::Parallel || input.lane.starts_with("parallel-");
+            if is_parallel {
+                let lane_name = if let Some(suffix) = input
+                    .lane
+                    .strip_prefix("parallel-")
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Ok(n) = suffix.parse::<u64>() {
+                        self.parallel_seq
+                            .fetch_max(n.saturating_add(1), Ordering::Relaxed);
+                    }
+                    input.lane.clone()
+                } else {
+                    let lane_num = self.parallel_seq.fetch_add(1, Ordering::Relaxed);
+                    format!("parallel-{lane_num}")
+                };
+
+                let queued = if input.state == InputState::Admitted || input.lane != lane_name {
+                    let (q, ev) = self
+                        .store
+                        .set_desk_input_state(
+                            &input.input_id,
+                            InputState::Queued,
+                            Some(&lane_name),
+                            None,
+                            None,
+                        )
+                        .await?;
+                    let _ = self.stream_tx.send(ev);
+                    q
+                } else {
+                    input
+                };
+                parallel_to_spawn.push((queued, lane_name));
+            } else {
+                let queued = if input.state == InputState::Admitted || input.lane != "main" {
+                    let (q, ev) = self
+                        .store
+                        .set_desk_input_state(
+                            &input.input_id,
+                            InputState::Queued,
+                            Some("main"),
+                            None,
+                            None,
+                        )
+                        .await?;
+                    let _ = self.stream_tx.send(ev);
+                    q
+                } else {
+                    input
+                };
+                main_to_enqueue.push(queued);
+            }
+        }
+
+        if !main_to_enqueue.is_empty() {
+            let mut enqueued_any = false;
+            {
+                let mut main = self.main.lock().await;
+                for queued in main_to_enqueue {
+                    let already_queued = main
+                        .queue
+                        .iter()
+                        .any(|existing| existing.input_id == queued.input_id);
+                    let already_active =
+                        main.lane.active_input_id.as_deref() == Some(queued.input_id.as_str());
+                    if !already_queued && !already_active {
+                        main.queue.push_back(queued);
+                        enqueued_any = true;
+                    }
+                }
+            }
+            if enqueued_any {
+                self.main_notify.notify_one();
+            }
+        }
+
+        for (queued, lane_name) in parallel_to_spawn {
+            self.parallel_queued.fetch_add(1, Ordering::Relaxed);
+            let coord = Arc::clone(self);
+            tokio::spawn(async move {
+                coord.run_parallel_lane(queued, lane_name).await;
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Returns live status for `/desk/status` and `quartermaster-rs desk status`.
+    pub async fn status(&self, herdr_connected: bool) -> Result<DeskStatus, AssistantError> {
+        let uncertain = self
+            .store
+            .list_uncertain_desk_inputs(Some(&self.thread.thread_id))
+            .await?;
+        let main = self.main.lock().await;
+        Ok(DeskStatus {
+            thread_id: self.thread.thread_id.clone(),
+            stream_id: self.thread.stream_id.clone(),
+            runner_kind: self.runner.kind(),
+            model: self.config.model.clone(),
+            supports_steering: self.runner.supports_steering(),
+            main_lane_state: main.lane.state,
+            main_lane_epoch: main.lane.lane_epoch,
+            main_queue_len: main.queue.len(),
+            parallel_running: self.parallel_running.load(Ordering::Relaxed),
+            parallel_queued: self.parallel_queued.load(Ordering::Relaxed),
+            parallel_max: self.config.parallel_lanes,
+            uncertain_count: uncertain.len(),
+            schema_version: CURRENT_SCHEMA_VERSION,
+            herdr_connected,
+        })
+    }
+
+    /// O(1) transactional admission + non-blocking scheduling onto main lane,
+    /// fast-path router, steering, or bounded parallel lane.
+    pub async fn admit_message(
+        self: &Arc<Self>,
+        req: AdmitMessageRequest,
+    ) -> Result<AdmitMessageResult, AssistantError> {
+        let admitted = self
+            .store
+            .admit_desk_input(&AdmitDeskInputRequest {
+                input_id: req.input_id,
+                thread_id: self.thread.thread_id.clone(),
+                client_id: req.client_id,
+                source: req.source,
+                mode: req.mode,
+                text_body: req.text,
+                reply_to: req.reply_to,
+                attachment_ids: req.attachment_ids,
+                causation_event_id: req.causation_event_id,
+                root_correlation_id: req.root_correlation_id,
+                causal_depth: req.causal_depth,
+            })
+            .await?;
+
+        let stream_seq = admitted.stream_event.as_ref().map(|e| e.seq);
+        if let Some(ev) = admitted.stream_event {
+            let _ = self.stream_tx.send(ev);
+        }
+        if admitted.deduped {
+            return Ok(AdmitMessageResult {
+                input: admitted.input,
+                deduped: true,
+                fast_path: false,
+                steered: false,
+                stream_seq,
+            });
+        }
+
+        self.schedule_admitted_input(admitted.input, stream_seq)
+            .await
+    }
+
+    async fn schedule_admitted_input(
+        self: &Arc<Self>,
+        input: DeskInput,
+        stream_seq: Option<i64>,
+    ) -> Result<AdmitMessageResult, AssistantError> {
+        // 1. Parallel lane mode.
+        if input.mode == InputMode::Parallel {
+            let lane_num = self.parallel_seq.fetch_add(1, Ordering::Relaxed);
+            let lane_name = format!("parallel-{lane_num}");
+            let (queued, ev) = self
+                .store
+                .set_desk_input_state(
+                    &input.input_id,
+                    InputState::Queued,
+                    Some(&lane_name),
+                    None,
+                    None,
+                )
+                .await?;
+            let _ = self.stream_tx.send(ev);
+
+            self.parallel_queued.fetch_add(1, Ordering::Relaxed);
+            let coord = Arc::clone(self);
+            let queued_clone = queued.clone();
+            tokio::spawn(async move {
+                coord.run_parallel_lane(queued_clone, lane_name).await;
+            });
+
+            return Ok(AdmitMessageResult {
+                input: queued,
+                deduped: false,
+                fast_path: false,
+                steered: false,
+                stream_seq,
+            });
+        }
+
+        // 2. Check main lane state for fast-path or steering.
+        let mut fast_path_cmd: Option<FastPathCommand> = None;
+        let mut try_steer_turn_id: Option<String> = None;
+        {
+            let main = self.main.lock().await;
+            if main.lane.state == TurnLaneState::Idle
+                && main.queue.is_empty()
+                && input.mode == InputMode::Normal
+            {
+                fast_path_cmd = FastPathCommand::parse(&input.text_body);
+            } else if input.mode == InputMode::Normal
+                && input.source == InputSource::Operator
+                && main.lane.state.is_steerable()
+                && self.runner.supports_steering()
+            {
+                try_steer_turn_id = main.lane.active_turn_id.clone();
+            }
+        }
+
+        // 2a. Model-free fast-path execution (zero LLM tokens).
+        if let Some(cmd) = fast_path_cmd {
+            let coord = Arc::clone(self);
+            let inp = input.clone();
+            tokio::spawn(async move {
+                coord.execute_fast_path(inp, cmd).await;
+            });
+            return Ok(AdmitMessageResult {
+                input,
+                deduped: false,
+                fast_path: true,
+                steered: false,
+                stream_seq,
+            });
+        }
+
+        // 2b. Native mid-turn steering (pi --mode rpc only).
+        if let Some(active_turn_id) = try_steer_turn_id {
+            if let Ok(true) = self.runner.steer(&input.text_body).await {
+                let (steering, ev) = self
+                    .store
+                    .set_desk_input_state(
+                        &input.input_id,
+                        InputState::Steering,
+                        Some("main"),
+                        Some(&active_turn_id),
+                        None,
+                    )
+                    .await?;
+                let _ = self.stream_tx.send(ev);
+                self.main.lock().await.steered_inputs.push(steering.clone());
+                return Ok(AdmitMessageResult {
+                    input: steering,
+                    deduped: false,
+                    fast_path: false,
+                    steered: true,
+                    stream_seq,
+                });
+            }
+        }
+
+        // 2c. Enqueue onto main FIFO queue.
+        let (queued, ev) = self
+            .store
+            .set_desk_input_state(
+                &input.input_id,
+                InputState::Queued,
+                Some("main"),
+                None,
+                None,
+            )
+            .await?;
+        let _ = self.stream_tx.send(ev);
+        {
+            let mut main = self.main.lock().await;
+            main.queue.push_back(queued.clone());
+        }
+        self.main_notify.notify_one();
+
+        Ok(AdmitMessageResult {
+            input: queued,
+            deduped: false,
+            fast_path: false,
+            steered: false,
+            stream_seq,
+        })
+    }
+
+    /// Explicitly rotates the main runner session when settled (`Idle` + empty queue).
+    /// Returns `AssistantError::Conflict` (HTTP 409) if unsettled.
+    pub async fn rotate_now(&self) -> Result<DeskStreamEvent, AssistantError> {
+        let now = self.clock.now();
+        {
+            let main = self.main.lock().await;
+            if main.lane.state != TurnLaneState::Idle || !main.queue.is_empty() {
+                return Err(AssistantError::Conflict(format!(
+                    "cannot rotate while main lane is {} (queue_len={})",
+                    main.lane.state,
+                    main.queue.len()
+                )));
+            }
+        }
+
+        let _prev_fence = self.runner.rotate().await?;
+        {
+            let mut main = self.main.lock().await;
+            main.session_tokens = 0;
+        }
+        let ev = self
+            .store
+            .append_desk_stream_event(
+                &self.thread.thread_id,
+                StreamEventKind::SessionRotated,
+                "main",
+                None,
+                None,
+                &json!({
+                    "reason": "operator_requested",
+                    "thread_id": self.thread.thread_id,
+                    "stream_id": self.thread.stream_id,
+                    "rotated_at": qm_core::format_system_time_rfc3339(now),
+                }),
+            )
+            .await?;
+        let _ = self.stream_tx.send(ev.clone());
+        Ok(ev)
+    }
+
+    /// Explicitly reconciles an `Uncertain` input (`ack` or `retry_new_id`).
+    /// For `retry_new_id`, schedules the newly minted `retry_input` with its brand-new `input_id`.
+    pub async fn reconcile_input(
+        self: &Arc<Self>,
+        input_id: &str,
+        action: ReconcileAction,
+        note: &str,
+        new_input_id: Option<&str>,
+    ) -> Result<ReconcileDeskInputResult, AssistantError> {
+        let res = self
+            .store
+            .reconcile_uncertain_input(input_id, action, note, new_input_id)
+            .await?;
+        self.broadcast_events(res.stream_events.clone());
+
+        if let Some(retry) = &res.retry_input {
+            let _ = self.schedule_admitted_input(retry.clone(), None).await?;
+        }
+        Ok(res)
+    }
+
+    async fn execute_fast_path(self: Arc<Self>, input: DeskInput, cmd: FastPathCommand) {
+        let started = match self
+            .store
+            .start_desk_turn(&StartDeskTurnRequest {
+                thread_id: self.thread.thread_id.clone(),
+                input_id: input.input_id.clone(),
+                lane: "main".to_string(),
+                runner_kind: RunnerKind::FastPath,
+                model: "fast_path".to_string(),
+                runner_session_id: String::new(),
+                causation_event_id: input.causation_event_id.clone(),
+                root_correlation_id: input.root_correlation_id.clone(),
+                causal_depth: input.causal_depth,
+            })
+            .await
+        {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        self.broadcast_events(started.stream_events);
+
+        let reply = match cmd {
+            FastPathCommand::Status => match self.status(false).await {
+                Ok(st) => format!(
+                    "Desk status: runner={} model={} lane={} epoch={} queue={} parallel={}/{} uncertain={}",
+                    st.runner_kind,
+                    st.model,
+                    st.main_lane_state,
+                    st.main_lane_epoch,
+                    st.main_queue_len,
+                    st.parallel_running,
+                    st.parallel_max,
+                    st.uncertain_count
+                ),
+                Err(e) => format!("Failed to read status: {e}"),
+            },
+            FastPathCommand::Ack { ids } => {
+                let mut results = Vec::new();
+                for id in ids {
+                    match self
+                        .store
+                        .reconcile_uncertain_input(&id, ReconcileAction::Ack, "fast_path_ack", None)
+                        .await
+                    {
+                        Ok(r) => {
+                            self.broadcast_events(r.stream_events);
+                            results.push(format!("{id}: reconciled"));
+                        }
+                        Err(e) => results.push(format!("{id}: {e}")),
+                    }
+                }
+                results.join("\n")
+            }
+            FastPathCommand::Answer { target_id, answer } => {
+                match self
+                    .store
+                    .answer_decision(&AnswerDecisionInput {
+                        decision_id: target_id.clone(),
+                        answer: answer.clone(),
+                        actor: "operator".to_string(),
+                        via: "desk_fast_path".to_string(),
+                        now: Some(self.clock.now()),
+                    })
+                    .await
+                {
+                    Ok(dec) => format!("Answered decision {}: {}", dec.id, dec.answer),
+                    Err(e) => format!("Failed to answer {target_id}: {e}"),
+                }
+            }
+            FastPathCommand::WatchList => {
+                "No active watches (watch engine is scheduled for Sprint 3).".to_string()
+            }
+            FastPathCommand::Approve { draft_id } => {
+                format!(
+                    "Refused fast-path approve for {draft_id}: elevated approval gate is required."
+                )
+            }
+            FastPathCommand::Reject { draft_id, .. } => {
+                format!("Draft engine is scheduled for Sprint 2 ({draft_id}).")
+            }
+            FastPathCommand::Close { task_id, .. } => {
+                format!(
+                    "Refused fast-path close for {task_id}: operator close/attest requires explicit confirmation."
+                )
+            }
+        };
+
+        if let Ok(done) = self
+            .store
+            .complete_desk_turn(&CompleteDeskTurnRequest {
+                turn_id: started.turn.turn_id,
+                input_id: input.input_id,
+                assistant_text: reply,
+                tool_summary: json!([]),
+                input_tokens: 0,
+                output_tokens: 0,
+                runner_session_id: None,
+                is_parallel: false,
+            })
+            .await
+        {
+            self.broadcast_events(done.stream_events);
+        }
+    }
+
+    async fn main_lane_worker_loop(self: Arc<Self>) {
+        loop {
+            let next_input = {
+                let mut main = self.main.lock().await;
+                if main.lane.state == TurnLaneState::Idle {
+                    main.queue.pop_front()
+                } else {
+                    None
+                }
+            };
+
+            let Some(input) = next_input else {
+                self.main_notify.notified().await;
+                continue;
+            };
+
+            self.execute_main_turn(input).await;
+        }
+    }
+
+    async fn execute_main_turn(&self, input: DeskInput) {
+        let now = self.clock.now();
+
+        // 1. Persist turn binding and `started_at` BEFORE dispatching prompt to runner!
+        let session_info = self.runner.session_info().await;
+        let started = match self
+            .store
+            .start_desk_turn(&StartDeskTurnRequest {
+                thread_id: self.thread.thread_id.clone(),
+                input_id: input.input_id.clone(),
+                lane: "main".to_string(),
+                runner_kind: self.runner.kind(),
+                model: self.config.model.clone(),
+                runner_session_id: session_info.session_id.unwrap_or_default(),
+                causation_event_id: input.causation_event_id.clone(),
+                root_correlation_id: input.root_correlation_id.clone(),
+                causal_depth: input.causal_depth,
+            })
+            .await
+        {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let turn_id = started.turn.turn_id.clone();
+        self.broadcast_events(started.stream_events);
+
+        // Advance pure lane FSM: Idle -> AssemblingContext.
+        {
+            let mut main = self.main.lock().await;
+            if let Ok(tr) = transition_turn_lane(
+                &main.lane,
+                TurnLaneCommand::BeginAssemble {
+                    turn_id: turn_id.clone(),
+                    input_id: input.input_id.clone(),
+                },
+                now,
+            ) {
+                main.lane = tr.lane;
+            }
+        }
+
+        // 2. Assemble context (including draining pending parallel fold-backs into `[quartermaster.desk-lanes]`).
+        let ctx = self.build_context(&input, true).await;
+
+        // Advance lane FSM: AssemblingContext -> Streaming.
+        let pre_fence = self.runner.session_info().await.fence;
+        let _ = self
+            .store
+            .update_desk_turn_state(&turn_id, TurnState::Streaming, None)
+            .await;
+        {
+            let mut main = self.main.lock().await;
+            if let Ok(tr) = transition_turn_lane(
+                &main.lane,
+                TurnLaneCommand::BeginStreaming {
+                    runner_fence: pre_fence,
+                },
+                self.clock.now(),
+            ) {
+                main.lane = tr.lane;
+            }
+        }
+
+        // 3. Dispatch turn to runner and stream deltas live into Postgres + broadcast channel.
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<RunnerEvent>();
+        let store_clone = self.store.clone();
+        let stream_tx = self.stream_tx.clone();
+        let thread_id = self.thread.thread_id.clone();
+        let turn_id_for_stream = turn_id.clone();
+        let input_id_for_stream = input.input_id.clone();
+        let stream_pump = tokio::spawn(async move {
+            while let Some(ev) = ev_rx.recv().await {
+                match ev {
+                    RunnerEvent::ThinkingDelta(delta) => {
+                        if let Ok(se) = store_clone
+                            .append_desk_stream_event(
+                                &thread_id,
+                                StreamEventKind::AssistantThinkingDelta,
+                                "main",
+                                Some(&turn_id_for_stream),
+                                Some(&input_id_for_stream),
+                                &json!({ "delta": delta }),
+                            )
+                            .await
+                        {
+                            let _ = stream_tx.send(se);
+                        }
+                    }
+                    RunnerEvent::TextDelta(delta) => {
+                        if let Ok(se) = store_clone
+                            .append_desk_stream_event(
+                                &thread_id,
+                                StreamEventKind::AssistantTextDelta,
+                                "main",
+                                Some(&turn_id_for_stream),
+                                Some(&input_id_for_stream),
+                                &json!({ "delta": delta }),
+                            )
+                            .await
+                        {
+                            let _ = stream_tx.send(se);
+                        }
+                    }
+                    RunnerEvent::ToolStart { tool_name, summary } => {
+                        if let Ok(se) = store_clone
+                            .append_desk_stream_event(
+                                &thread_id,
+                                StreamEventKind::ToolStart,
+                                "main",
+                                Some(&turn_id_for_stream),
+                                Some(&input_id_for_stream),
+                                &json!({ "tool_name": tool_name, "summary": summary }),
+                            )
+                            .await
+                        {
+                            let _ = stream_tx.send(se);
+                        }
+                    }
+                    RunnerEvent::ToolEnd {
+                        tool_name,
+                        ok,
+                        summary,
+                    } => {
+                        if let Ok(se) = store_clone
+                            .append_desk_stream_event(
+                                &thread_id,
+                                StreamEventKind::ToolEnd,
+                                "main",
+                                Some(&turn_id_for_stream),
+                                Some(&input_id_for_stream),
+                                &json!({ "tool_name": tool_name, "ok": ok, "summary": summary }),
+                            )
+                            .await
+                        {
+                            let _ = stream_tx.send(se);
+                        }
+                    }
+                    RunnerEvent::SessionStarted { .. }
+                    | RunnerEvent::TurnFinished { .. }
+                    | RunnerEvent::Notice(_) => {}
+                }
+            }
+        });
+
+        let turn_res = self
+            .runner
+            .run_turn(
+                RunnerTurnRequest {
+                    turn_id: turn_id.clone(),
+                    input_id: input.input_id.clone(),
+                    lane: "main".to_string(),
+                    system_prompt: ctx.system_prompt,
+                    user_prompt: ctx.user_prompt,
+                    model: self.config.model.clone(),
+                },
+                ev_tx,
+            )
+            .await;
+
+        // Wait for all streamed delta events to flush before emitting TurnEnd/Uncertain!
+        let _ = stream_pump.await;
+
+        match turn_res {
+            Ok(outcome) => {
+                // Reclaim any undelivered steering inputs via clear_queue so none are dropped.
+                let reclaimed_texts = self.runner.clear_queue().await.unwrap_or_default();
+                let steered_pending: Vec<DeskInput> = {
+                    let mut main = self.main.lock().await;
+                    std::mem::take(&mut main.steered_inputs)
+                };
+                for steered in steered_pending {
+                    if reclaimed_texts.iter().any(|t| t == &steered.text_body) {
+                        if let Ok((requeued, ev)) = self
+                            .store
+                            .set_desk_input_state(
+                                &steered.input_id,
+                                InputState::Queued,
+                                Some("main"),
+                                None,
+                                None,
+                            )
+                            .await
+                        {
+                            let _ = self.stream_tx.send(ev);
+                            self.main.lock().await.queue.push_front(requeued);
+                        }
+                    } else if let Ok((_done, ev)) = self
+                        .store
+                        .set_desk_input_state(
+                            &steered.input_id,
+                            InputState::Completed,
+                            Some("main"),
+                            Some(&turn_id),
+                            None,
+                        )
+                        .await
+                    {
+                        let _ = self.stream_tx.send(ev);
+                    }
+                }
+
+                let tool_summary =
+                    serde_json::to_value(&outcome.tools).unwrap_or_else(|_| json!([]));
+                if let Ok(done) = self
+                    .store
+                    .complete_desk_turn(&CompleteDeskTurnRequest {
+                        turn_id: turn_id.clone(),
+                        input_id: input.input_id.clone(),
+                        assistant_text: outcome.assistant_text,
+                        tool_summary,
+                        input_tokens: outcome.input_tokens,
+                        output_tokens: outcome.output_tokens,
+                        runner_session_id: outcome.session_id,
+                        is_parallel: false,
+                    })
+                    .await
+                {
+                    self.broadcast_events(done.stream_events);
+                }
+
+                // Settling -> (optional Rotating) -> Idle.
+                let should_rotate = {
+                    let mut main = self.main.lock().await;
+                    main.session_tokens = main
+                        .session_tokens
+                        .saturating_add(outcome.input_tokens.max(0) as u64)
+                        .saturating_add(outcome.output_tokens.max(0) as u64);
+                    if let Ok(tr) = transition_turn_lane(
+                        &main.lane,
+                        TurnLaneCommand::BeginSettling,
+                        self.clock.now(),
+                    ) {
+                        main.lane = tr.lane;
+                    }
+                    let queue_empty = main.queue.is_empty();
+                    let want_rotate = queue_empty
+                        && (self.config.disposable_sessions
+                            || main.session_tokens >= self.config.rotate_threshold_tokens);
+                    if want_rotate {
+                        if let Ok(tr) = transition_turn_lane(
+                            &main.lane,
+                            TurnLaneCommand::BeginRotating { queue_empty: true },
+                            self.clock.now(),
+                        ) {
+                            main.lane = tr.lane;
+                        }
+                    } else if let Ok(tr) = transition_turn_lane(
+                        &main.lane,
+                        TurnLaneCommand::FinishSettling,
+                        self.clock.now(),
+                    ) {
+                        main.lane = tr.lane;
+                    }
+                    want_rotate
+                };
+
+                if should_rotate {
+                    let _ = self.runner.rotate().await;
+                    {
+                        let mut main = self.main.lock().await;
+                        main.session_tokens = 0;
+                        if let Ok(tr) = transition_turn_lane(
+                            &main.lane,
+                            TurnLaneCommand::FinishRotating,
+                            self.clock.now(),
+                        ) {
+                            main.lane = tr.lane;
+                        }
+                    }
+                    if let Ok(ev) = self
+                        .store
+                        .append_desk_stream_event(
+                            &self.thread.thread_id,
+                            StreamEventKind::SessionRotated,
+                            "main",
+                            Some(&turn_id),
+                            None,
+                            &json!({
+                                "reason": "disposable_between_turn",
+                                "thread_id": self.thread.thread_id,
+                                "stream_id": self.thread.stream_id,
+                            }),
+                        )
+                        .await
+                    {
+                        let _ = self.stream_tx.send(ev);
+                    }
+                }
+            }
+            Err(err) => {
+                // Runner crash / disconnect / error -> mark input & turn Uncertain, NEVER resend!
+                let (reason, exited_fence): (String, Option<RunnerProcessFence>) = match &err {
+                    RunnerError::Crashed {
+                        reason,
+                        exited_fence,
+                    } => (reason.clone(), *exited_fence),
+                    other => (other.to_string(), None),
+                };
+
+                let _ = self
+                    .store
+                    .update_desk_turn_state(&turn_id, TurnState::Uncertain, None)
+                    .await;
+                if let Ok((_unc, ev)) = self
+                    .store
+                    .set_desk_input_state(
+                        &input.input_id,
+                        InputState::Uncertain,
+                        Some("main"),
+                        Some(&turn_id),
+                        Some(&reason),
+                    )
+                    .await
+                {
+                    let _ = self.stream_tx.send(ev);
+                }
+
+                // Also mark any in-flight steered inputs Uncertain (never resend).
+                let steered_pending: Vec<DeskInput> = {
+                    let mut main = self.main.lock().await;
+                    std::mem::take(&mut main.steered_inputs)
+                };
+                for steered in steered_pending {
+                    if let Ok((_unc, ev)) = self
+                        .store
+                        .set_desk_input_state(
+                            &steered.input_id,
+                            InputState::Uncertain,
+                            Some("main"),
+                            Some(&turn_id),
+                            Some(&reason),
+                        )
+                        .await
+                    {
+                        let _ = self.stream_tx.send(ev);
+                    }
+                }
+
+                // Ensure runner child has exited before recovering lane back to Idle.
+                let confirmed_fence = match exited_fence {
+                    Some(f) => Some(f),
+                    None => self.runner.rotate().await.ok().flatten(),
+                };
+                let mut main = self.main.lock().await;
+                if let Ok(tr) = transition_turn_lane(
+                    &main.lane,
+                    TurnLaneCommand::MarkUncertain { reason },
+                    self.clock.now(),
+                ) {
+                    main.lane = tr.lane;
+                }
+                let fence_to_use = confirmed_fence.or(main.lane.runner_fence);
+                if let Ok(tr) = transition_turn_lane(
+                    &main.lane,
+                    TurnLaneCommand::RecoverToIdle {
+                        exited_fence: fence_to_use,
+                    },
+                    self.clock.now(),
+                ) {
+                    main.lane = tr.lane;
+                }
+            }
+        }
+
+        // Wake worker loop if another item is waiting in the FIFO queue.
+        if !self.main.lock().await.queue.is_empty() {
+            self.main_notify.notify_one();
+        }
+    }
+
+    async fn run_parallel_lane(self: Arc<Self>, input: DeskInput, lane_name: String) {
+        let Ok(_permit) = self.parallel_sem.acquire().await else {
+            self.parallel_queued.fetch_sub(1, Ordering::Relaxed);
+            return;
+        };
+        self.parallel_queued.fetch_sub(1, Ordering::Relaxed);
+        self.parallel_running.fetch_add(1, Ordering::Relaxed);
+
+        let result = async {
+            let ephemeral = self.runner.spawn_ephemeral().await?;
+            let started = self
+                .store
+                .start_desk_turn(&StartDeskTurnRequest {
+                    thread_id: self.thread.thread_id.clone(),
+                    input_id: input.input_id.clone(),
+                    lane: lane_name.clone(),
+                    runner_kind: ephemeral.kind(),
+                    model: self.config.model.clone(),
+                    runner_session_id: String::new(),
+                    causation_event_id: input.causation_event_id.clone(),
+                    root_correlation_id: input.root_correlation_id.clone(),
+                    causal_depth: input.causal_depth,
+                })
+                .await?;
+            self.broadcast_events(started.stream_events);
+
+            let ctx = self.build_context(&input, false).await;
+            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<RunnerEvent>();
+            let store_clone = self.store.clone();
+            let stream_tx = self.stream_tx.clone();
+            let thread_id = self.thread.thread_id.clone();
+            let lane_clone = lane_name.clone();
+            let turn_id = started.turn.turn_id.clone();
+            let input_id = input.input_id.clone();
+            let pump = tokio::spawn(async move {
+                while let Some(ev) = ev_rx.recv().await {
+                    if let RunnerEvent::TextDelta(delta) = ev {
+                        if let Ok(se) = store_clone
+                            .append_desk_stream_event(
+                                &thread_id,
+                                StreamEventKind::AssistantTextDelta,
+                                &lane_clone,
+                                Some(&turn_id),
+                                Some(&input_id),
+                                &json!({ "delta": delta }),
+                            )
+                            .await
+                        {
+                            let _ = stream_tx.send(se);
+                        }
+                    }
+                }
+            });
+
+            let turn_res = ephemeral
+                .run_turn(
+                    RunnerTurnRequest {
+                        turn_id: started.turn.turn_id.clone(),
+                        input_id: input.input_id.clone(),
+                        lane: lane_name.clone(),
+                        system_prompt: ctx.system_prompt,
+                        user_prompt: ctx.user_prompt,
+                        model: self.config.model.clone(),
+                    },
+                    ev_tx,
+                )
+                .await;
+            let _ = pump.await;
+
+            match turn_res {
+                Ok(outcome) => {
+                    let tool_summary =
+                        serde_json::to_value(&outcome.tools).unwrap_or_else(|_| json!([]));
+                    let done = self
+                        .store
+                        .complete_desk_turn(&CompleteDeskTurnRequest {
+                            turn_id: started.turn.turn_id,
+                            input_id: input.input_id.clone(),
+                            assistant_text: outcome.assistant_text,
+                            tool_summary,
+                            input_tokens: outcome.input_tokens,
+                            output_tokens: outcome.output_tokens,
+                            runner_session_id: outcome.session_id,
+                            is_parallel: true,
+                        })
+                        .await?;
+                    self.broadcast_events(done.stream_events);
+                }
+                Err(err) => {
+                    let reason = err.to_string();
+                    let _ = self
+                        .store
+                        .update_desk_turn_state(&started.turn.turn_id, TurnState::Uncertain, None)
+                        .await;
+                    if let Ok((_unc, ev)) = self
+                        .store
+                        .set_desk_input_state(
+                            &input.input_id,
+                            InputState::Uncertain,
+                            Some(&lane_name),
+                            Some(&started.turn.turn_id),
+                            Some(&reason),
+                        )
+                        .await
+                    {
+                        let _ = self.stream_tx.send(ev);
+                    }
+                }
+            }
+            Ok::<(), AssistantError>(())
+        }
+        .await;
+
+        let _ = result;
+        self.parallel_running.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    async fn build_context(
+        &self,
+        input: &DeskInput,
+        drain_foldbacks: bool,
+    ) -> crate::context::AssembledContext {
+        let carry = self
+            .store
+            .get_desk_carry(&self.thread.thread_id)
+            .await
+            .unwrap_or_default();
+        let foldbacks = if drain_foldbacks {
+            self.store
+                .drain_desk_foldbacks(&self.thread.thread_id)
+                .await
+                .unwrap_or_default()
+        } else {
+            carry.pending_foldbacks.clone()
+        };
+
+        let ready_tasks = self
+            .store
+            .load_task_dag_at(self.clock.now())
+            .await
+            .map(|dag| dag.ready_ranked(None))
+            .unwrap_or_default();
+
+        let all_decisions = self
+            .store
+            .list_decisions(true, None, 32)
+            .await
+            .unwrap_or_default();
+        let mut open_decisions = Vec::new();
+        let mut settled_decisions = Vec::new();
+        for d in all_decisions {
+            if d.state.as_str() == "open" {
+                open_decisions.push(qm_core::OpenDecision {
+                    id: d.id,
+                    kind: d.kind,
+                    task_id: d.task_id,
+                    task_status: d.task_status,
+                    subject: d.subject,
+                    class: d.class,
+                    question: d.question,
+                    opened_at: d.opened_at,
+                });
+            } else if let Some(resolved_at) = d.resolved_at {
+                settled_decisions.push(SettledDecisionSummary {
+                    id: d.id,
+                    subject: d.subject,
+                    answer: d.answer,
+                    resolved_at,
+                });
+            }
+        }
+
+        self.assembler.assemble(&ContextInputs {
+            carry,
+            foldbacks,
+            settled_decisions,
+            ready_tasks,
+            open_decisions,
+            user_message: input.text_body.clone(),
+            reply_to_excerpt: input.reply_to.as_ref().map(|r| r.excerpt.clone()),
+        })
+    }
+}
