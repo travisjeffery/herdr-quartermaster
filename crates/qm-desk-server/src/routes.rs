@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware;
 use axum::response::sse::{Event, Sse};
@@ -13,12 +13,12 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::Stream;
-use qm_assistant::{AdmitMessageRequest, AssistantError, TurnCoordinator};
+use qm_assistant::{AdmitMessageRequest, AssistantError, DraftExecutor, TurnCoordinator};
 use qm_core::{
-    AnswerDecisionInput, InputMode, InputSource, ReconcileAction, ReplyToRef, StreamCursor,
-    DEFAULT_STREAM_CATCHUP_LIMIT,
+    AnswerDecisionInput, DraftConnector, DraftReconcileOutcome, DraftState, InputMode, InputSource,
+    ReconcileAction, ReplyToRef, SessionRole, StreamCursor, DEFAULT_STREAM_CATCHUP_LIMIT,
 };
-use qm_store::{Store, StoreError, WriteStore};
+use qm_store::{ApproveDraftInput, DraftListFilter, EditDraftInput, Store, StoreError, WriteStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
@@ -28,7 +28,8 @@ use crate::assets::{
     build_csp_header, generate_csp_nonce, render_index_html, APP_CSS, APP_JS, ICON_SVG,
     MANIFEST_JSON, MODEL_JS,
 };
-use crate::auth::{tailscale_auth_middleware, AuthConfig};
+use crate::auth::{tailscale_auth_middleware, AuthConfig, TailscalePeer};
+use crate::webauthn::{PasskeyError, PasskeyManager};
 
 const SSE_PING_INTERVAL: Duration = Duration::from_secs(25);
 const SSE_MAX_LIFETIME: Duration = Duration::from_secs(10 * 60);
@@ -51,6 +52,8 @@ pub fn default_desk_socket_path() -> PathBuf {
 #[derive(Clone)]
 pub struct AppState {
     pub coordinator: Arc<TurnCoordinator>,
+    pub draft_executor: Arc<DraftExecutor>,
+    pub passkeys: Arc<PasskeyManager>,
     pub reader: Store,
     pub writer: WriteStore,
     pub auth: Arc<AuthConfig>,
@@ -73,10 +76,26 @@ pub fn build_router(state: AppState) -> Router {
         .route("/desk/messages", post(post_message))
         .route("/desk/rotate", post(post_rotate))
         .route("/desk/reconcile", post(post_reconcile))
+        .route("/desk/auth/status", get(get_auth_status))
+        .route("/desk/auth/enroll/options", post(post_enroll_options))
+        .route("/desk/auth/enroll/finish", post(post_enroll_finish))
+        .route("/desk/auth/login/options", post(post_login_options))
+        .route("/desk/auth/login/finish", post(post_login_finish))
+        .route("/desk/auth/logout", post(post_logout))
         .route("/v1/tasks/ready", get(get_tasks_ready))
         .route("/v1/tasks/{id}", get(get_task_detail))
         .route("/v1/decisions", get(get_decisions))
         .route("/v1/decisions/{id}/answer", post(post_decision_answer))
+        .route("/v1/drafts", get(get_drafts))
+        .route("/v1/drafts/{id}", get(get_draft).patch(patch_draft))
+        .route(
+            "/v1/drafts/{id}/assertion/options",
+            post(post_draft_assertion_options),
+        )
+        .route("/v1/drafts/{id}/approve", post(post_draft_approve))
+        .route("/v1/drafts/{id}/reject", post(post_draft_reject))
+        .route("/v1/drafts/{id}/reconcile", post(post_draft_reconcile))
+        .route("/v1/artifacts/{id}", get(get_artifact))
         .layer(RequestBodyLimitLayer::new(MAX_REQUEST_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             auth_cfg,
@@ -95,6 +114,22 @@ fn map_assistant_err(err: AssistantError) -> Response {
         AssistantError::InvalidInput(msg) => error_response(StatusCode::BAD_REQUEST, msg),
         AssistantError::NotFound(msg) => error_response(StatusCode::NOT_FOUND, msg),
         other => error_response(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+    }
+}
+
+fn map_passkey_err(err: PasskeyError) -> Response {
+    match err {
+        PasskeyError::NoPasskeyEnrolled => {
+            error_response(StatusCode::PRECONDITION_REQUIRED, err.to_string())
+        }
+        PasskeyError::PasskeyRequired(msg) | PasskeyError::VerificationFailed(msg) => {
+            error_response(StatusCode::FORBIDDEN, msg)
+        }
+        PasskeyError::TargetBindingMismatch(msg) => error_response(StatusCode::CONFLICT, msg),
+        PasskeyError::InvalidChallenge(msg) | PasskeyError::InvalidInput(msg) => {
+            error_response(StatusCode::BAD_REQUEST, msg)
+        }
+        PasskeyError::Store(e) => map_store_err(e),
     }
 }
 
@@ -214,6 +249,28 @@ async fn get_snapshot(State(state): State<AppState>, Query(q): Query<SnapshotQue
         .await
         .map(|c| c.active_dispatches)
         .unwrap_or_default();
+    let pending_drafts = state
+        .reader
+        .list_drafts(&DraftListFilter {
+            include_terminal: false,
+            limit: 50,
+            ..Default::default()
+        })
+        .await
+        .unwrap_or_default();
+    let pending_drafts_view: Vec<Value> = pending_drafts
+        .iter()
+        .map(|d| {
+            let mut v = serde_json::to_value(d).unwrap_or(Value::Null);
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert(
+                    "requires_passkey".to_string(),
+                    json!(state.passkeys.requires_passkey_for_draft(d)),
+                );
+            }
+            v
+        })
+        .collect();
 
     (
         StatusCode::OK,
@@ -225,6 +282,7 @@ async fn get_snapshot(State(state): State<AppState>, Query(q): Query<SnapshotQue
             "cursor": snap.cursor,
             "events": snap.events,
             "uncertain_inputs": snap.uncertain_inputs,
+            "pending_drafts": pending_drafts_view,
             "ready_tasks": ready_tasks,
             "active_workers": active_workers,
             "open_decisions": open_decisions,
@@ -598,6 +656,553 @@ async fn post_decision_answer(
     }
 }
 
-// Re-export Value to keep unused warning clean if needed.
-#[allow(dead_code)]
-fn _keep_value(_: Value) {}
+// ---------------------------------------------------------------------------
+// Draft-Before-Send & Approval Endpoints (/v1/drafts/*, /v1/artifacts/*)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct ListDraftsQuery {
+    state: Option<String>,
+    connector: Option<String>,
+    #[serde(default)]
+    include_terminal: bool,
+    limit: Option<i64>,
+}
+
+async fn get_drafts(State(state): State<AppState>, Query(q): Query<ListDraftsQuery>) -> Response {
+    let parsed_state = match q.state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => match DraftState::parse(raw) {
+            Ok(s) => Some(s),
+            Err(e) => return error_response(StatusCode::BAD_REQUEST, e.to_string()),
+        },
+        None => None,
+    };
+    let parsed_connector = match q
+        .connector
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match DraftConnector::parse(raw) {
+            Ok(c) => Some(c),
+            Err(e) => return error_response(StatusCode::BAD_REQUEST, e.to_string()),
+        },
+        None => None,
+    };
+
+    let filter = DraftListFilter {
+        state: parsed_state,
+        connector: parsed_connector,
+        include_terminal: q.include_terminal,
+        limit: q.limit.unwrap_or(100),
+    };
+    match state.reader.list_drafts(&filter).await {
+        Ok(items) => {
+            let enriched: Vec<Value> = items
+                .iter()
+                .map(|d| {
+                    let mut v = serde_json::to_value(d).unwrap_or(Value::Null);
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert(
+                            "requires_passkey".to_string(),
+                            json!(state.passkeys.requires_passkey_for_draft(d)),
+                        );
+                    }
+                    v
+                })
+                .collect();
+            (StatusCode::OK, Json(enriched)).into_response()
+        }
+        Err(e) => map_store_err(e),
+    }
+}
+
+async fn get_draft(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let draft = match state.reader.get_draft(&id).await {
+        Ok(d) => d,
+        Err(e) => return map_store_err(e),
+    };
+    let delivery_artifact = match &draft.delivery_artifact_id {
+        Some(art_id) => state.reader.get_evidence_artifact(art_id).await.ok(),
+        None => None,
+    };
+    let requires_passkey = state.passkeys.requires_passkey_for_draft(&draft);
+    let enrolled_count = state.passkeys.enrolled_count().await.unwrap_or(0);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "draft": draft,
+            "requires_passkey": requires_passkey,
+            "passkey_policy": state.passkeys.passkey_policy().policy.as_str(),
+            "passkey_enrolled_count": enrolled_count,
+            "delivery_artifact": delivery_artifact,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct PatchDraftBody {
+    expected_revision: i32,
+    #[serde(default)]
+    target_summary: Option<String>,
+    #[serde(default)]
+    payload_json: Option<Value>,
+    #[serde(default)]
+    rationale: Option<String>,
+    #[serde(default)]
+    actor: String,
+}
+
+async fn patch_draft(
+    State(state): State<AppState>,
+    peer: Option<Extension<TailscalePeer>>,
+    Path(id): Path<String>,
+    Json(body): Json<PatchDraftBody>,
+) -> Response {
+    let actor = resolve_operator_actor(&body.actor, peer.as_ref().map(|e| &e.0));
+    let updated = match state
+        .writer
+        .edit_draft(&EditDraftInput {
+            draft_id: id.clone(),
+            expected_revision: body.expected_revision,
+            target_summary: body.target_summary,
+            payload_json: body.payload_json,
+            rationale: body.rationale,
+            actor,
+            now: None,
+        })
+        .await
+    {
+        Ok(d) => d,
+        Err(e) => return map_store_err(e),
+    };
+
+    // Editing bumps revision & payload_sha256 -> invalidate all prior WebAuthn challenges!
+    state
+        .passkeys
+        .invalidate_draft_challenges(&updated.draft_id)
+        .await;
+
+    let requires_passkey = state.passkeys.requires_passkey_for_draft(&updated);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "draft": updated,
+            "requires_passkey": requires_passkey,
+        })),
+    )
+        .into_response()
+}
+
+async fn post_draft_assertion_options(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let draft = match state.reader.get_draft(&id).await {
+        Ok(d) => d,
+        Err(e) => return map_store_err(e),
+    };
+    if draft.state != DraftState::PendingReview {
+        return error_response(
+            StatusCode::CONFLICT,
+            format!(
+                "draft {} is in state {}, not pending_review",
+                draft.draft_id, draft.state
+            ),
+        );
+    }
+    match state.passkeys.start_draft_assertion(&draft).await {
+        Ok(opts) => (StatusCode::OK, Json(opts)).into_response(),
+        Err(e) => map_passkey_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ApproveDraftBody {
+    expected_revision: i32,
+    expected_digest: String,
+    #[serde(default)]
+    challenge_id: Option<String>,
+    #[serde(default)]
+    credential: Option<Value>,
+    #[serde(default)]
+    actor: String,
+    #[serde(default)]
+    via: String,
+}
+
+async fn post_draft_approve(
+    State(state): State<AppState>,
+    peer: Option<Extension<TailscalePeer>>,
+    Path(id): Path<String>,
+    Json(body): Json<ApproveDraftBody>,
+) -> Response {
+    let draft = match state.reader.get_draft(&id).await {
+        Ok(d) => d,
+        Err(e) => return map_store_err(e),
+    };
+
+    // Fast 409 Conflict check on stale revision or stale payload_sha256 BEFORE passkey check.
+    if draft.state != DraftState::PendingReview {
+        return error_response(
+            StatusCode::CONFLICT,
+            format!(
+                "draft {} is in state {}, not pending_review",
+                draft.draft_id, draft.state
+            ),
+        );
+    }
+    if body.expected_revision != draft.revision {
+        return error_response(
+            StatusCode::CONFLICT,
+            format!(
+                "stale revision on approve: expected {}, current {}",
+                body.expected_revision, draft.revision
+            ),
+        );
+    }
+    let expected_digest = body.expected_digest.trim().to_ascii_lowercase();
+    if expected_digest != draft.payload_sha256 {
+        return error_response(
+            StatusCode::CONFLICT,
+            format!(
+                "stale payload_sha256 on approve: expected {}, current {}",
+                expected_digest, draft.payload_sha256
+            ),
+        );
+    }
+
+    let requires_passkey = state.passkeys.requires_passkey_for_draft(&draft);
+    let mut webauthn_verified = false;
+    let mut verified_challenge_id: Option<String> = None;
+
+    if requires_passkey {
+        // Fail closed when zero passkeys are enrolled rather than silently downgrading!
+        match state.passkeys.enrolled_count().await {
+            Ok(0) => return map_passkey_err(PasskeyError::NoPasskeyEnrolled),
+            Err(e) => return map_passkey_err(e),
+            Ok(_) => {}
+        }
+
+        let Some(challenge_id) = body
+            .challenge_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return map_passkey_err(PasskeyError::PasskeyRequired(format!(
+                "draft {} ({} / {}, class {}) requires a WebAuthn passkey assertion under passkey_policy={}",
+                draft.draft_id,
+                draft.connector,
+                draft.action_kind,
+                draft.risk_class.as_u8(),
+                state.passkeys.passkey_policy().policy
+            )));
+        };
+        let Some(cred_json) = body.credential.as_ref() else {
+            return map_passkey_err(PasskeyError::PasskeyRequired(
+                "missing WebAuthn `credential` assertion payload".into(),
+            ));
+        };
+
+        if let Err(e) = state
+            .passkeys
+            .verify_draft_assertion(
+                challenge_id,
+                &draft.draft_id,
+                draft.revision,
+                &draft.payload_sha256,
+                cred_json,
+            )
+            .await
+        {
+            return map_passkey_err(e);
+        }
+        webauthn_verified = true;
+        verified_challenge_id = Some(challenge_id.to_string());
+    }
+
+    let actor = resolve_operator_actor(&body.actor, peer.as_ref().map(|e| &e.0));
+    let via = if !body.via.trim().is_empty() {
+        body.via.trim().to_string()
+    } else if webauthn_verified {
+        "desk_webauthn".to_string()
+    } else {
+        "desk_session".to_string()
+    };
+
+    // 1. Transition PendingReview -> Approved (DB CHECK enforces approved_digest == payload_sha256).
+    let approved = match state
+        .writer
+        .approve_draft(&ApproveDraftInput {
+            draft_id: draft.draft_id.clone(),
+            expected_revision: body.expected_revision,
+            expected_digest,
+            actor: actor.clone(),
+            actor_role: SessionRole::Operator,
+            via,
+            webauthn_challenge_id: verified_challenge_id,
+            webauthn_verified,
+            passkey_policy: state.passkeys.passkey_policy(),
+            now: None,
+        })
+        .await
+    {
+        Ok(d) => d,
+        Err(e) => return map_store_err(e),
+    };
+
+    state
+        .passkeys
+        .invalidate_draft_challenges(&approved.draft_id)
+        .await;
+
+    // 2. Execute approved draft via DraftExecutor (exclusive lease + write-ahead idempotency + receipt).
+    match state
+        .draft_executor
+        .execute_approved_draft(&approved.draft_id, &actor)
+        .await
+    {
+        Ok(exec_res) => (StatusCode::OK, Json(exec_res)).into_response(),
+        Err(e) => map_assistant_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RejectDraftBody {
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    actor: String,
+}
+
+async fn post_draft_reject(
+    State(state): State<AppState>,
+    peer: Option<Extension<TailscalePeer>>,
+    Path(id): Path<String>,
+    Json(body): Json<RejectDraftBody>,
+) -> Response {
+    let actor = resolve_operator_actor(&body.actor, peer.as_ref().map(|e| &e.0));
+    match state.writer.reject_draft(&id, &actor, &body.reason).await {
+        Ok(d) => {
+            state
+                .passkeys
+                .invalidate_draft_challenges(&d.draft_id)
+                .await;
+            (StatusCode::OK, Json(d)).into_response()
+        }
+        Err(e) => map_store_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ReconcileDraftBody {
+    #[serde(default)]
+    outcome: Option<String>,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    external_id: Option<String>,
+    #[serde(default)]
+    external_url: Option<String>,
+    #[serde(default)]
+    actor: String,
+}
+
+async fn post_draft_reconcile(
+    State(state): State<AppState>,
+    peer: Option<Extension<TailscalePeer>>,
+    Path(id): Path<String>,
+    Json(body): Json<ReconcileDraftBody>,
+) -> Response {
+    let manual_override = match body
+        .outcome
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match DraftReconcileOutcome::parse(raw) {
+            Ok(o) => Some(o),
+            Err(e) => return error_response(StatusCode::BAD_REQUEST, e.to_string()),
+        },
+        None => None,
+    };
+    let actor = resolve_operator_actor(&body.actor, peer.as_ref().map(|e| &e.0));
+    match state
+        .draft_executor
+        .reconcile_uncertain_draft(
+            &id,
+            &actor,
+            manual_override,
+            &body.note,
+            body.external_id.as_deref(),
+            body.external_url.as_deref(),
+        )
+        .await
+    {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(e) => map_assistant_err(e),
+    }
+}
+
+async fn get_artifact(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.reader.get_evidence_artifact(&id).await {
+        Ok(art) => (StatusCode::OK, Json(art)).into_response(),
+        Err(e) => map_store_err(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WebAuthn Passkey Enrollment & Login Session Endpoints (/desk/auth/*)
+// ---------------------------------------------------------------------------
+
+async fn get_auth_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let session = match PasskeyManager::extract_session_token(&headers) {
+        Some(tok) => state.passkeys.lookup_session(&tok).await.ok().flatten(),
+        None => None,
+    };
+    match state.passkeys.status_json(session.as_ref()).await {
+        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+        Err(e) => map_passkey_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct EnrollOptionsBody {
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    username: String,
+}
+
+async fn post_enroll_options(
+    State(state): State<AppState>,
+    peer: Option<Extension<TailscalePeer>>,
+    Json(body): Json<EnrollOptionsBody>,
+) -> Response {
+    let label = if body.label.trim().is_empty() {
+        peer.as_ref()
+            .map(|p| format!("{} passkey", p.0.device_name))
+            .unwrap_or_else(|| "Operator Passkey".to_string())
+    } else {
+        body.label
+    };
+    let username = if body.username.trim().is_empty() {
+        peer.as_ref()
+            .map(|p| p.0.login_name.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "operator".to_string())
+    } else {
+        body.username
+    };
+    match state.passkeys.start_enrollment(&label, &username).await {
+        Ok(opts) => (StatusCode::OK, Json(opts)).into_response(),
+        Err(e) => map_passkey_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct EnrollFinishBody {
+    challenge_id: String,
+    credential: Value,
+}
+
+async fn post_enroll_finish(
+    State(state): State<AppState>,
+    Json(body): Json<EnrollFinishBody>,
+) -> Response {
+    match state
+        .passkeys
+        .finish_enrollment(&body.challenge_id, &body.credential)
+        .await
+    {
+        Ok(cred) => (
+            StatusCode::CREATED,
+            Json(json!({
+                "credential_id": cred.credential_id,
+                "label": cred.label,
+                "created_at": cred.created_at,
+            })),
+        )
+            .into_response(),
+        Err(e) => map_passkey_err(e),
+    }
+}
+
+async fn post_login_options(State(state): State<AppState>) -> Response {
+    match state.passkeys.start_login().await {
+        Ok(opts) => (StatusCode::OK, Json(opts)).into_response(),
+        Err(e) => map_passkey_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct LoginFinishBody {
+    challenge_id: String,
+    credential: Value,
+}
+
+async fn post_login_finish(
+    State(state): State<AppState>,
+    peer: Option<Extension<TailscalePeer>>,
+    Json(body): Json<LoginFinishBody>,
+) -> Response {
+    let device_name = peer
+        .as_ref()
+        .map(|p| p.0.device_name.as_str())
+        .unwrap_or("local-unix");
+    let login_name = peer
+        .as_ref()
+        .map(|p| p.0.login_name.as_str())
+        .unwrap_or("operator");
+
+    match state
+        .passkeys
+        .finish_login(
+            &body.challenge_id,
+            &body.credential,
+            device_name,
+            login_name,
+        )
+        .await
+    {
+        Ok((raw_token, sess)) => {
+            let cookie = state.passkeys.build_session_cookie_header(&raw_token);
+            let mut res = (StatusCode::OK, Json(json!({ "session": sess }))).into_response();
+            if let Ok(hv) = HeaderValue::from_str(&cookie) {
+                res.headers_mut().insert(header::SET_COOKIE, hv);
+            }
+            res
+        }
+        Err(e) => map_passkey_err(e),
+    }
+}
+
+async fn post_logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(tok) = PasskeyManager::extract_session_token(&headers) {
+        let _ = state.passkeys.logout(&tok).await;
+    }
+    let clear = state.passkeys.build_clear_session_cookie_header();
+    let mut res = (StatusCode::OK, Json(json!({ "logged_out": true }))).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&clear) {
+        res.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    res
+}
+
+fn resolve_operator_actor(explicit: &str, peer: Option<&TailscalePeer>) -> String {
+    let trimmed = explicit.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    if let Some(p) = peer {
+        if !p.login_name.trim().is_empty() {
+            return p.login_name.trim().to_string();
+        }
+        if !p.device_name.trim().is_empty() {
+            return p.device_name.trim().to_string();
+        }
+    }
+    "operator".to_string()
+}

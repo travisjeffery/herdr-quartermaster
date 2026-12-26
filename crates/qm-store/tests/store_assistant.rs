@@ -362,12 +362,14 @@ async fn migration_0007_fresh_upgrade_from_v6_checksum_and_no_desk_foldback_tabl
     let cfg = cluster.connect_config();
     let admin = cluster.admin_client().await;
 
-    // 1. Fresh migrate to v7.
+    // 1. Fresh migrate to CURRENT_SCHEMA_VERSION.
     let unchecked = WriteStore::connect_unchecked(cfg.clone()).await.unwrap();
     let status = unchecked.migrate().await.unwrap();
-    assert_eq!(status.versions, vec![1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(
+        status.versions,
+        (1..=CURRENT_SCHEMA_VERSION).collect::<Vec<_>>()
+    );
     assert_eq!(status.max_version, CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 7);
 
     // Verify qm.desk_foldback was NOT created (fold-backs live in qm.desk_carry.pending_foldbacks).
     let foldback_table: Option<String> = admin
@@ -417,21 +419,24 @@ async fn migration_0007_fresh_upgrade_from_v6_checksum_and_no_desk_foldback_tabl
             .unwrap();
     }
 
-    // Read-only Store::connect refuses v6 when expected is v7.
+    // Read-only Store::connect refuses v6 when expected is CURRENT_SCHEMA_VERSION.
     let err = Store::connect(cfg.clone()).await.err().unwrap();
     assert!(matches!(
         err,
         StoreError::UnsupportedSchema {
             found: 6,
-            expected: 7,
+            expected,
             ..
-        }
+        } if expected == CURRENT_SCHEMA_VERSION
     ));
 
-    // Running migrate() upgrades v6 -> v7 cleanly and verifies 0001..=0006 checksums.
+    // Running migrate() upgrades v6 -> CURRENT_SCHEMA_VERSION cleanly and verifies 0001..=0006 checksums.
     let upgraded = unchecked.migrate().await.unwrap();
-    assert_eq!(upgraded.versions, vec![1, 2, 3, 4, 5, 6, 7]);
-    assert_eq!(upgraded.max_version, 7);
+    assert_eq!(
+        upgraded.versions,
+        (1..=CURRENT_SCHEMA_VERSION).collect::<Vec<_>>()
+    );
+    assert_eq!(upgraded.max_version, CURRENT_SCHEMA_VERSION);
 
     // 3. Tampering with migration 7 checksum must trigger MigrationChecksumMismatch.
     admin

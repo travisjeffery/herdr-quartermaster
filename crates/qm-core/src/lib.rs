@@ -12,6 +12,7 @@ pub mod close;
 pub mod config;
 pub mod dag;
 pub mod decisions;
+pub mod drafts;
 pub mod envelope;
 pub mod error;
 pub mod failure;
@@ -90,15 +91,27 @@ pub use config::{
     is_branch_for_task, is_verify_agent_name_for_task, parse_cleanup_idle_grace,
     reviewer_agent_name_for_task, sanitize_slug, sanitize_worktree_branch, set_model_arg,
     short_title, split_schedule_acceptance, validate_agent_kind, AgentSection, AssistantSection,
-    CleanupSection, ConfigCheck, DeskSection, LoopGuardSection, ProfileEntry, ProfileGroup,
-    QmConfig, ReviewGateCommand, ReviewGateSection, RoleSection, ScheduleConfig, StoreSection,
-    WorktreesSection, DEFAULT_BASE_BRANCH, DEFAULT_WORKER_AGENT,
+    CleanupSection, ConfigCheck, DeskAuthSection, DeskSection, LoopGuardSection, ProfileEntry,
+    ProfileGroup, QmConfig, ReviewGateCommand, ReviewGateSection, RoleSection, ScheduleConfig,
+    StoreSection, WorktreesSection, DEFAULT_BASE_BRANCH, DEFAULT_WORKER_AGENT,
 };
 pub use dag::{DagAnomalies, DagBlockEdge, DagTaskNode, RankedReadyTask, TaskDag, UnblockCascade};
 pub use decisions::{
     require_decision_id, validate_decision_text, AnswerDecisionInput, Decision,
     WithdrawDecisionInput, DECISION_MAX_ACTOR_CHARS, DECISION_MAX_ANSWER_CHARS,
     DECISION_MAX_VIA_CHARS, EVENT_DECISION_ANSWERED, EVENT_DECISION_WITHDRAWN,
+};
+pub use drafts::{
+    compute_draft_payload_sha256, create_draft_aggregate, draft_lease_resource,
+    draft_send_idempotency_key, is_explicit_high_risk_action, is_valid_draft_id, require_draft_id,
+    transition_draft, CreateDraftCommand, DraftAction, DraftAggregate, DraftCommand,
+    DraftConnector, DraftReconcileOutcome, DraftState, DraftTransition, PasskeyPolicy,
+    PasskeyPolicyConfig, PolicyClass, PolicyDecision, PolicyEngine, ToolCallSpec,
+    DEFAULT_DRAFT_EXPIRY_SECS, DEFAULT_PASSKEY_HIGH_RISK_THRESHOLD, DRAFT_SEND_IDEM_FAMILY,
+    EVENT_DRAFT_APPROVED, EVENT_DRAFT_CANCELED, EVENT_DRAFT_EDITED, EVENT_DRAFT_EXPIRED,
+    EVENT_DRAFT_FAILED, EVENT_DRAFT_PENDING_REVIEW, EVENT_DRAFT_RECONCILED, EVENT_DRAFT_REJECTED,
+    EVENT_DRAFT_SENDING, EVENT_DRAFT_SEND_UNCERTAIN, EVENT_DRAFT_SENT,
+    MAX_DRAFT_ERROR_DETAIL_BYTES, MAX_DRAFT_RATIONALE_BYTES, MAX_DRAFT_TARGET_SUMMARY_BYTES,
 };
 pub use envelope::{canonical_sha256, sha256_hex, VersionedEnvelope, ENVELOPE_VERSION};
 pub use error::DomainError;
@@ -212,8 +225,9 @@ pub use submit::{
     is_valid_artifact_id, is_valid_submission_id, truncate_snippet,
     validate_criterion_artifact_bindings, verify_evidence_artifact_receipt, BoundEvidenceArtifact,
     EvidenceArtifact, EvidenceArtifactKind, GateSuiteReport, RecordEvidenceArtifactInput,
-    SubmitTaskInput, TaskSubmission, EVENT_COMMAND_RECEIPT, EVENT_REVIEW_GATE_FAILED,
-    EVENT_REVIEW_GATE_PASSED, EVENT_TASK_SUBMITTED, MAX_ARTIFACT_SNIPPET_BYTES,
+    SubmitTaskInput, TaskSubmission, EVENT_COMMAND_RECEIPT, EVENT_EXTERNAL_DELIVERY,
+    EVENT_REVIEW_GATE_FAILED, EVENT_REVIEW_GATE_PASSED, EVENT_TASK_SUBMITTED, EVENT_WATCH_PROBE,
+    MAX_ARTIFACT_SNIPPET_BYTES,
 };
 pub use telemetry::{
     evaluate_hook_telemetry, hash_tool_call, parse_hook_stdin_sample, should_probe_git_progress,

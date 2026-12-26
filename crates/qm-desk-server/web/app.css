@@ -113,6 +113,30 @@ body { display: flex; flex-direction: column; overflow: hidden; }
 .muted { color: var(--muted); font-size: 12px; }
 .hidden { display: none !important; }
 .confirm-box { margin-top: 8px; padding: 8px; border: 1px solid var(--warn); border-radius: 6px; background: rgba(245, 158, 11, 0.08); }
+.badge-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.badge {
+  display: inline-block; font-size: 11px; padding: 2px 7px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--bg); color: var(--text); font-weight: 600;
+}
+.badge.target { border-color: var(--accent); color: var(--accent); }
+.badge.risk-high { border-color: var(--warn); color: var(--warn); }
+.badge.state-uncertain { border-color: var(--danger); color: var(--danger); }
+.badge.receipt { border-color: var(--ok); color: var(--ok); cursor: pointer; }
+.draft-editor {
+  width: 100%; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px;
+  padding: 8px; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--bg); color: var(--text); margin-top: 6px;
+}
+.approve-bar {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+  margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border);
+}
+.reconcile-card {
+  margin-top: 10px; padding: 10px; border: 1px solid var(--danger);
+  border-radius: 6px; background: rgba(248, 113, 113, 0.08);
+}
+.btn.danger { background: var(--danger); color: #200505; }
+.btn.ok { background: var(--ok); color: #042116; }
 
 @media (max-width: 900px) {
   .mobile-tabs { display: flex; }

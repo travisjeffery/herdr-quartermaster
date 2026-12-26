@@ -16,7 +16,7 @@ use crate::submit::TaskSubmission;
 use crate::telemetry::TaskThrashAlert;
 
 /// Current Rust-owned schema version (`qm.schema_migrations`).
-pub const CURRENT_SCHEMA_VERSION: i32 = 7;
+pub const CURRENT_SCHEMA_VERSION: i32 = 8;
 
 /// Clean task lifecycle statuses (pause/deferral/hold live on the task's hold fields).
 pub const VALID_TASK_STATUSES: &[&str] = &["open", "in_progress", "blocked", "needs_me", "closed"];

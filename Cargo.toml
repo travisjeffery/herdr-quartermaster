@@ -28,3 +28,9 @@ axum = "0.8"
 tower = "0.5"
 tower-http = { version = "0.6", features = ["limit"] }
 bytes = "1"
+zeroize = "1.8"
+url = "2.5"
+uuid = { version = "1", features = ["v4", "serde"] }
+webauthn-rs = "0.6"
+webauthn-rs-proto = "0.6"
+base64 = "0.22"

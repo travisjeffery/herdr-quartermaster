@@ -18,12 +18,55 @@ use crate::runner::{
     RunnerSessionInfo, RunnerStateSnapshot, RunnerToolRecord, RunnerTurnOutcome, RunnerTurnRequest,
 };
 
+/// Supervisor-held secret env vars scrubbed from runner child processes so
+/// model runners cannot directly read supervisor credentials.
+const SCRUBBED_ENV_VARS: &[&str] = &[
+    "MCP_MUX_TOKEN",
+    "MCP_MUX_BEARER_TOKEN",
+    "QM_SESSION_TOKEN",
+    "VAPID_PRIVATE_KEY",
+];
+
+/// Default `--exclude-tools` denylist passed to `pi --mode rpc` so the
+/// coordinator runner cannot directly invoke `admitter` or mutating external
+/// MCP send tools (external writes must go through `quartermaster-draft`
+/// proposals intercepted by the host policy gate).
+pub const DEFAULT_PI_EXCLUDED_TOOLS: &[&str] = &[
+    "mcp__admitter__*",
+    "mcp__slack__conversations_add_message",
+    "mcp__slack__reactions_*",
+    "mcp__slack__conversations_join",
+    "mcp__slack__conversations_leave",
+    "mcp__slack__usergroups_*",
+    "mcp__linear__Create*",
+    "mcp__linear__Update*",
+    "mcp__linear__Delete*",
+    "mcp__linear__Post*",
+    "mcp__linear__Merge*",
+    "mcp__linear__Edit*",
+    "mcp__linear__Submit*",
+    "mcp__linear__Enable*",
+    "mcp__linear__Retire*",
+    "mcp__linear__Restore*",
+    "mcp__notion__notion-create-*",
+    "mcp__notion__notion-update-*",
+    "mcp__notion__notion-delete-*",
+    "mcp__notion__notion-move-*",
+    "mcp__notion__notion-duplicate-*",
+    "mcp__notion__notion-calendar-create-*",
+    "mcp__notion__notion-calendar-update-*",
+    "mcp__notion__notion-calendar-cancel-*",
+    "mcp__deployer__applyProvision",
+    "mcp__deployer__provision",
+];
+
 /// Configuration for [`PiRpcRunner`].
 #[derive(Debug, Clone)]
 pub struct PiRunnerConfig {
     pub binary: String,
     pub model: String,
     pub tools: Vec<String>,
+    pub exclude_tools: Vec<String>,
     pub extra_args: Vec<String>,
     pub workdir: Option<String>,
 }
@@ -34,6 +77,10 @@ impl Default for PiRunnerConfig {
             binary: "pi".to_string(),
             model: String::new(),
             tools: Vec::new(),
+            exclude_tools: DEFAULT_PI_EXCLUDED_TOOLS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
             extra_args: Vec::new(),
             workdir: None,
         }
@@ -74,7 +121,7 @@ impl PiRpcRunner {
         format!("rpc-{n}")
     }
 
-    fn spawn_child(&self, model: &str) -> Result<PiChildHandle, RunnerError> {
+    fn build_command(&self, model: &str) -> Command {
         let mut cmd = Command::new(&self.config.binary);
         cmd.args(["--mode", "rpc", "--no-session"]);
         let effective_model = if !model.trim().is_empty() {
@@ -88,16 +135,27 @@ impl PiRpcRunner {
         if !self.config.tools.is_empty() {
             cmd.args(["--tools", &self.config.tools.join(",")]);
         }
+        if !self.config.exclude_tools.is_empty() {
+            cmd.args(["--exclude-tools", &self.config.exclude_tools.join(",")]);
+        }
         for arg in &self.config.extra_args {
             cmd.arg(arg);
         }
         if let Some(dir) = &self.config.workdir {
             cmd.current_dir(dir);
         }
+        for var in SCRUBBED_ENV_VARS {
+            cmd.env_remove(var);
+        }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        cmd
+    }
+
+    fn spawn_child(&self, model: &str) -> Result<PiChildHandle, RunnerError> {
+        let mut cmd = self.build_command(model);
 
         let mut child = cmd
             .spawn()
@@ -590,5 +648,25 @@ mod tests {
                 output_tokens: 42
             })
         );
+    }
+
+    #[test]
+    fn pi_runner_default_command_excludes_admitter_and_direct_external_writes() {
+        let runner = PiRpcRunner::new(PiRunnerConfig::default());
+        let cmd = runner.build_command("test-model");
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let idx = args
+            .iter()
+            .position(|a| a == "--exclude-tools")
+            .expect("must pass --exclude-tools");
+        let excluded = &args[idx + 1];
+        assert!(excluded.contains("mcp__admitter__*"));
+        assert!(excluded.contains("mcp__slack__conversations_add_message"));
+        assert!(excluded.contains("mcp__linear__Create*"));
+        assert!(excluded.contains("mcp__notion__notion-create-*"));
     }
 }

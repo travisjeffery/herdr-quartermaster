@@ -17,6 +17,7 @@
       <span class="pill" id="lane-pill">idle</span>
     </div>
     <div class="actions">
+      <button id="passkey-btn" type="button" class="btn secondary">Passkeys</button>
       <button id="rotate-btn" type="button" class="btn secondary">Rotate Session</button>
     </div>
   </header>
@@ -33,6 +34,8 @@
         <h2>Queue</h2>
         <button type="button" id="refresh-queue-btn" class="btn small secondary">Refresh</button>
       </div>
+      <div class="section-label">Approvals &amp; Drafts (<span id="drafts-count">0</span>)</div>
+      <ul class="item-list" id="drafts-list"></ul>
       <div class="section-label">Open Decisions (<span id="decisions-count">0</span>)</div>
       <ul class="item-list" id="decisions-list"></ul>
       <div class="section-label">Active Workers (<span id="workers-count">0</span>)</div>

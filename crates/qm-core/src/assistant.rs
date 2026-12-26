@@ -1747,6 +1747,52 @@ pub struct AssistantConfig {
     pub allowed_devices: Vec<String>,
     #[serde(default)]
     pub trust_loopback_proxy_headers: bool,
+    #[serde(default)]
+    pub passkey_policy: crate::drafts::PasskeyPolicy,
+    #[serde(default = "default_passkey_threshold")]
+    pub passkey_high_risk_threshold: u8,
+    #[serde(default = "default_webauthn_rp_id")]
+    pub webauthn_rp_id: String,
+    #[serde(default = "default_webauthn_rp_origin")]
+    pub webauthn_rp_origin: String,
+    #[serde(default = "default_mcp_mux_url")]
+    pub mcp_mux_url: String,
+    #[serde(default)]
+    pub mcp_mux_env_file: Option<String>,
+    #[serde(default = "default_email_adapter")]
+    pub email_adapter: String,
+    #[serde(default = "default_gws_bin")]
+    pub gws_bin: String,
+    #[serde(default = "default_gh_bin")]
+    pub gh_bin: String,
+}
+
+fn default_passkey_threshold() -> u8 {
+    crate::drafts::DEFAULT_PASSKEY_HIGH_RISK_THRESHOLD
+}
+
+fn default_webauthn_rp_id() -> String {
+    "localhost".to_string()
+}
+
+fn default_webauthn_rp_origin() -> String {
+    "https://localhost:8642".to_string()
+}
+
+fn default_mcp_mux_url() -> String {
+    "http://127.0.0.1:9444".to_string()
+}
+
+fn default_email_adapter() -> String {
+    "gws".to_string()
+}
+
+fn default_gws_bin() -> String {
+    "gws".to_string()
+}
+
+fn default_gh_bin() -> String {
+    "gh".to_string()
 }
 
 impl Default for AssistantConfig {
@@ -1762,6 +1808,15 @@ impl Default for AssistantConfig {
             tailscaled_socket: DEFAULT_TAILSCALED_SOCKET.to_string(),
             allowed_devices: Vec::new(),
             trust_loopback_proxy_headers: false,
+            passkey_policy: crate::drafts::PasskeyPolicy::HighRisk,
+            passkey_high_risk_threshold: crate::drafts::DEFAULT_PASSKEY_HIGH_RISK_THRESHOLD,
+            webauthn_rp_id: default_webauthn_rp_id(),
+            webauthn_rp_origin: default_webauthn_rp_origin(),
+            mcp_mux_url: default_mcp_mux_url(),
+            mcp_mux_env_file: None,
+            email_adapter: default_email_adapter(),
+            gws_bin: default_gws_bin(),
+            gh_bin: default_gh_bin(),
         }
     }
 }
@@ -1769,6 +1824,13 @@ impl Default for AssistantConfig {
 impl AssistantConfig {
     pub fn clamp_parallel_lanes(n: usize) -> usize {
         n.clamp(1, MAX_PARALLEL_LANES)
+    }
+
+    pub fn passkey_policy_config(&self) -> crate::drafts::PasskeyPolicyConfig {
+        crate::drafts::PasskeyPolicyConfig::new(
+            self.passkey_policy,
+            self.passkey_high_risk_threshold,
+        )
     }
 }
 

@@ -14,11 +14,14 @@ use axum::extract::ConnectInfo;
 use axum::http::{header, Method, Request, StatusCode};
 use futures_util::StreamExt;
 use qm_assistant::{
-    AssistantRunner, RunnerError, RunnerEvent, RunnerSessionInfo, RunnerTurnOutcome,
-    RunnerTurnRequest, TurnCoordinator,
+    AssistantRunner, ConnectorRegistry, DraftExecutor, RunnerError, RunnerEvent, RunnerSessionInfo,
+    RunnerTurnOutcome, RunnerTurnRequest, TurnCoordinator,
 };
 use qm_core::{AssistantConfig, InputState, RunnerKind, RunnerProcessFence};
-use qm_desk_server::{build_router, AppState, AuthConfig, TailscalePeer, TailscaleWhoisVerifier};
+use qm_desk_server::{
+    build_router, AppState, AuthConfig, PasskeyManager, TailscalePeer, TailscaleWhoisVerifier,
+    WebAuthnConfig,
+};
 use qm_store::{clean_posix_path, ConnectConfig, Store, WriteStore, DEFAULT_PG_SOCKET};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Notify};
@@ -515,8 +518,15 @@ async fn desk_server_auth_middleware_csrf_and_idempotency() {
         }),
         vec!["desktop".to_string()],
     ));
+    let draft_executor = Arc::new(DraftExecutor::new(
+        writer.clone(),
+        Arc::new(ConnectorRegistry::new()),
+    ));
+    let passkeys = PasskeyManager::new(writer.clone(), WebAuthnConfig::default()).unwrap();
     let app = build_router(AppState {
         coordinator: coord,
+        draft_executor,
+        passkeys,
         reader,
         writer,
         auth,
@@ -632,8 +642,15 @@ async fn e2e_sse_resume_last_event_id_and_mock_runner_crash_uncertain_zero_resen
         }),
         vec!["desktop".to_string()],
     ));
+    let draft_executor = Arc::new(DraftExecutor::new(
+        writer.clone(),
+        Arc::new(ConnectorRegistry::new()),
+    ));
+    let passkeys = PasskeyManager::new(writer.clone(), WebAuthnConfig::default()).unwrap();
     let app = build_router(AppState {
         coordinator: coord1.clone(),
+        draft_executor: draft_executor.clone(),
+        passkeys: passkeys.clone(),
         reader: reader.clone(),
         writer: writer.clone(),
         auth: auth.clone(),
@@ -698,6 +715,8 @@ async fn e2e_sse_resume_last_event_id_and_mock_runner_crash_uncertain_zero_resen
     // and assert we receive the exact remaining events (zero lost, zero duplicated!).
     let sse_app = build_router(AppState {
         coordinator: coord1.clone(),
+        draft_executor,
+        passkeys,
         reader: reader.clone(),
         writer: writer.clone(),
         auth: auth.clone(),

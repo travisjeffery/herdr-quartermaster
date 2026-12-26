@@ -137,6 +137,16 @@ window.DeskModel = (function () {
         });
         break;
       }
+      case "daemon_notice": {
+        const text = p.message || p.reason || p.error || p.notice_kind || "Daemon notice";
+        state.messages.push({
+          role: "notice",
+          text: text,
+          noticeKind: p.notice_kind || "",
+          draftId: p.draft_id || null
+        });
+        break;
+      }
       default:
         break;
     }

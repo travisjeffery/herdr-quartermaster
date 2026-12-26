@@ -185,7 +185,10 @@ impl Sprint3Harness {
             .await
             .expect("connect writer");
         let status = writer.migrate().await.expect("migrate sprint3 schema");
-        assert_eq!(status.versions, vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(
+            status.versions,
+            (1..=CURRENT_SCHEMA_VERSION).collect::<Vec<_>>()
+        );
         assert_eq!(status.max_version, CURRENT_SCHEMA_VERSION);
         let reader = Store::connect(cfg.clone()).await.expect("connect reader");
 
