@@ -14,18 +14,23 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::stream::Stream;
 use qm_assistant::{
-    validate_public_url, AdmitMessageRequest, AssistantError, DraftExecutor, HostResolver,
-    NotificationDispatcher, SystemHostResolver, TurnCoordinator, WatchControlHandle, WatchEngine,
+    validate_public_url, AdmitMessageRequest, AssistantError, ChatCandidateDispatchRequest,
+    DraftExecutor, HostResolver, NotificationDispatcher, SkillError, SystemHostResolver,
+    TurnCoordinator, WatchControlHandle, WatchEngine,
 };
 use qm_core::{
-    parse_timestamp_or_duration, AnswerDecisionInput, DraftConnector, DraftReconcileOutcome,
-    DraftState, InputMode, InputSource, NotificationState, PushSubscriptionSummary,
-    ReconcileAction, ReplyToRef, SessionRole, StreamCursor, WakeWindow, WatchOnTrigger,
-    WatchProbeKind, WatchState, DEFAULT_STREAM_CATCHUP_LIMIT, DEFAULT_WATCH_INTERVAL_SECS,
+    build_causal_trace, parse_timestamp_or_duration, render_causal_trace_jsonl,
+    render_causal_trace_otel_json, AnswerDecisionInput, DraftConnector, DraftReconcileOutcome,
+    DraftState, InputMode, InputSource, MemoryEdgeSpec, MemoryNodeKind, MemoryNodeStatus,
+    MemoryProposalState, NotificationState, PushSubscriptionSummary, ReconcileAction, ReplyToRef,
+    SelectCandidateWinnerInput, SessionRole, StreamCursor, WakeWindow, WatchOnTrigger,
+    WatchProbeKind, WatchState, DEFAULT_MEMORY_SEARCH_LIMIT, DEFAULT_STREAM_CATCHUP_LIMIT,
+    DEFAULT_WATCH_INTERVAL_SECS,
 };
 use qm_store::{
-    ApproveDraftInput, CreateWatchInput, DraftListFilter, EditDraftInput, Store, StoreError,
-    UpsertPushSubscriptionInput, WatchListFilter, WriteStore,
+    ApproveDraftInput, CreateMemoryNodeInput, CreateMemoryProposalInput, CreateWatchInput,
+    DraftListFilter, EditDraftInput, MemoryListFilter, MemorySearchRequest, Store, StoreError,
+    SupersedeMemoryNodeInput, UpsertPushSubscriptionInput, WatchListFilter, WriteStore,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -119,6 +124,38 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/notifications/test", post(post_notifications_test))
         .route("/v1/push/subscribe", post(post_push_subscribe))
         .route("/v1/push/subscribe/{id}", delete(delete_push_subscribe))
+        // Sprint 4: Bi-temporal Memory Graph, Progressive Skills, Causal Traces, Multi-Candidate Runs
+        .route("/v1/memory/search", get(get_memory_search))
+        .route(
+            "/v1/memory/nodes",
+            get(get_memory_nodes).post(post_memory_node),
+        )
+        .route("/v1/memory/nodes/{id}", get(get_memory_node_detail))
+        .route("/v1/memory/nodes/{id}/pin", post(post_memory_node_pin))
+        .route(
+            "/v1/memory/nodes/{id}/supersede",
+            post(post_memory_node_supersede),
+        )
+        .route("/v1/memory/proposals", get(get_memory_proposals))
+        .route(
+            "/v1/memory/proposals/{id}/approve",
+            post(post_memory_proposal_approve),
+        )
+        .route(
+            "/v1/memory/proposals/{id}/dismiss",
+            post(post_memory_proposal_dismiss),
+        )
+        .route("/v1/skills", get(get_skills_catalog))
+        .route("/v1/skills/{name}", get(get_skill_document))
+        .route("/v1/traces", get(get_recent_traces))
+        .route("/v1/traces/{correlation_id}", get(get_causal_trace))
+        .route("/v1/candidates", get(get_candidate_runs))
+        .route("/v1/candidates/dispatch", post(post_candidates_dispatch))
+        .route("/v1/candidates/{run_id}", get(get_candidate_run_detail))
+        .route(
+            "/v1/candidates/{run_id}/select",
+            post(post_candidate_run_select),
+        )
         .layer(RequestBodyLimitLayer::new(MAX_REQUEST_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             auth_cfg,
@@ -322,6 +359,16 @@ async fn get_snapshot(State(state): State<AppState>, Query(q): Query<SnapshotQue
         })
         .await
         .unwrap_or_default();
+    let pending_memory_proposals = state
+        .reader
+        .list_memory_proposals(Some(MemoryProposalState::Pending), 50)
+        .await
+        .unwrap_or_default();
+    let active_candidate_runs = state
+        .reader
+        .list_candidate_runs(None, false, 20)
+        .await
+        .unwrap_or_default();
 
     (
         StatusCode::OK,
@@ -335,6 +382,8 @@ async fn get_snapshot(State(state): State<AppState>, Query(q): Query<SnapshotQue
             "uncertain_inputs": snap.uncertain_inputs,
             "pending_drafts": pending_drafts_view,
             "active_watches": active_watches,
+            "pending_memory_proposals": pending_memory_proposals,
+            "active_candidate_runs": active_candidate_runs,
             "ready_tasks": ready_tasks,
             "active_workers": active_workers,
             "open_decisions": open_decisions,
@@ -1700,6 +1749,664 @@ async fn post_notifications_test(
     };
     match notifier.dispatch_test(title, msg).await {
         Ok(ep) => (StatusCode::OK, Json(ep)).into_response(),
+        Err(e) => map_store_err(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sprint 4: Bi-Temporal Memory Graph API (`/v1/memory/*`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct MemorySearchQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    seed_entities: String,
+    limit: Option<usize>,
+    #[serde(default)]
+    include_superseded: bool,
+}
+
+async fn get_memory_search(
+    State(state): State<AppState>,
+    Query(q): Query<MemorySearchQuery>,
+) -> Response {
+    let seeds: Vec<String> = q
+        .seed_entities
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    match state
+        .reader
+        .search_memory(&MemorySearchRequest {
+            query: q.q,
+            seed_entities: seeds,
+            limit: q.limit.unwrap_or(DEFAULT_MEMORY_SEARCH_LIMIT),
+            include_superseded: q.include_superseded,
+            as_of: None,
+        })
+        .await
+    {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(e) => map_store_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ListMemoryNodesQuery {
+    kind: Option<String>,
+    status: Option<String>,
+    #[serde(default)]
+    pinned_only: bool,
+    #[serde(default)]
+    include_superseded: bool,
+    limit: Option<i64>,
+}
+
+async fn get_memory_nodes(
+    State(state): State<AppState>,
+    Query(q): Query<ListMemoryNodesQuery>,
+) -> Response {
+    let kind = match q.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => match MemoryNodeKind::parse(raw) {
+            Ok(k) => Some(k),
+            Err(e) => return error_response(StatusCode::BAD_REQUEST, e.to_string()),
+        },
+        None => None,
+    };
+    let status = match q.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => match MemoryNodeStatus::parse(raw) {
+            Ok(s) => Some(s),
+            Err(e) => return error_response(StatusCode::BAD_REQUEST, e.to_string()),
+        },
+        None => None,
+    };
+    match state
+        .reader
+        .list_memory_nodes(&MemoryListFilter {
+            kind,
+            status,
+            pinned_only: q.pinned_only,
+            include_superseded: q.include_superseded,
+            limit: q.limit.unwrap_or(100),
+        })
+        .await
+    {
+        Ok(nodes) => (StatusCode::OK, Json(nodes)).into_response(),
+        Err(e) => map_store_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateMemoryNodeBody {
+    kind: String,
+    #[serde(default)]
+    canonical_key: Option<String>,
+    summary: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    pinned: bool,
+    #[serde(default = "default_memory_confidence")]
+    confidence: f32,
+    #[serde(default)]
+    valid_from: Option<String>,
+    #[serde(default)]
+    valid_until: Option<String>,
+    #[serde(default)]
+    source_turn_id: Option<String>,
+    #[serde(default)]
+    source_untrusted: bool,
+    #[serde(default)]
+    edges: Vec<MemoryEdgeSpec>,
+    #[serde(default)]
+    supersedes_id: Option<String>,
+    /// When true, records a `pending` proposal in `qm.memory_proposals` rather than an active node.
+    #[serde(default)]
+    propose: bool,
+    #[serde(default)]
+    actor: String,
+}
+
+fn default_memory_confidence() -> f32 {
+    1.0
+}
+
+async fn post_memory_node(
+    State(state): State<AppState>,
+    peer: Option<Extension<TailscalePeer>>,
+    Json(body): Json<CreateMemoryNodeBody>,
+) -> Response {
+    let kind = match MemoryNodeKind::parse(&body.kind) {
+        Ok(k) => k,
+        Err(e) => return error_response(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let actor = resolve_operator_actor(&body.actor, peer.as_ref().map(|p| &p.0));
+
+    // Hard constraint #6: externally sourced / untrusted memory writes or explicit `propose=true`
+    // MUST go through `qm.memory_proposals` awaiting operator approval.
+    if body.propose || body.source_untrusted {
+        match state
+            .writer
+            .create_memory_proposal(&CreateMemoryProposalInput {
+                kind,
+                canonical_key: body.canonical_key,
+                summary: body.summary,
+                body: body.body,
+                edges: body.edges,
+                supersedes_id: body.supersedes_id,
+                source_turn_id: body.source_turn_id,
+                source_untrusted: body.source_untrusted,
+                actor,
+                now: None,
+            })
+            .await
+        {
+            Ok(prop) => return (StatusCode::ACCEPTED, Json(prop)).into_response(),
+            Err(e) => return map_store_err(e),
+        }
+    }
+
+    let valid_from = match body
+        .valid_from
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match parse_timestamp_or_duration(raw, std::time::SystemTime::now()) {
+            Ok(ts) => Some(ts),
+            Err(e) => {
+                return error_response(StatusCode::BAD_REQUEST, format!("invalid valid_from: {e}"))
+            }
+        },
+        None => None,
+    };
+    let valid_until = match body
+        .valid_until
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match parse_timestamp_or_duration(raw, std::time::SystemTime::now()) {
+            Ok(ts) => Some(ts),
+            Err(e) => {
+                return error_response(StatusCode::BAD_REQUEST, format!("invalid valid_until: {e}"))
+            }
+        },
+        None => None,
+    };
+
+    match state
+        .writer
+        .create_memory_node(&CreateMemoryNodeInput {
+            kind,
+            canonical_key: body.canonical_key,
+            summary: body.summary,
+            body: body.body,
+            tags: body.tags,
+            pinned: body.pinned,
+            confidence: body.confidence,
+            valid_from,
+            valid_until,
+            source_turn_id: body.source_turn_id,
+            created_by: "operator".to_string(),
+            source_untrusted: false,
+            edges: body.edges,
+            actor,
+            now: None,
+        })
+        .await
+    {
+        Ok(node) => (StatusCode::CREATED, Json(node)).into_response(),
+        Err(e) => map_store_err(e),
+    }
+}
+
+async fn get_memory_node_detail(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.reader.get_memory_node_detail(&id).await {
+        Ok(detail) => (StatusCode::OK, Json(detail)).into_response(),
+        Err(e) => map_store_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PinMemoryNodeBody {
+    pinned: bool,
+    #[serde(default)]
+    actor: String,
+}
+
+async fn post_memory_node_pin(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    peer: Option<Extension<TailscalePeer>>,
+    Json(body): Json<PinMemoryNodeBody>,
+) -> Response {
+    let actor = resolve_operator_actor(&body.actor, peer.as_ref().map(|p| &p.0));
+    match state
+        .writer
+        .set_memory_node_pinned(&id, body.pinned, &actor, None)
+        .await
+    {
+        Ok(node) => (StatusCode::OK, Json(node)).into_response(),
+        Err(e) => map_store_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SupersedeMemoryNodeBody {
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    canonical_key: Option<String>,
+    summary: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    pinned: Option<bool>,
+    #[serde(default)]
+    confidence: Option<f32>,
+    #[serde(default)]
+    edges: Vec<MemoryEdgeSpec>,
+    #[serde(default)]
+    actor: String,
+}
+
+async fn post_memory_node_supersede(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    peer: Option<Extension<TailscalePeer>>,
+    Json(body): Json<SupersedeMemoryNodeBody>,
+) -> Response {
+    let kind = match body
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match MemoryNodeKind::parse(raw) {
+            Ok(k) => Some(k),
+            Err(e) => return error_response(StatusCode::BAD_REQUEST, e.to_string()),
+        },
+        None => None,
+    };
+    let actor = resolve_operator_actor(&body.actor, peer.as_ref().map(|p| &p.0));
+    match state
+        .writer
+        .supersede_memory_node(&SupersedeMemoryNodeInput {
+            prior_node_id: id,
+            kind,
+            canonical_key: body.canonical_key,
+            summary: body.summary,
+            body: body.body,
+            tags: body.tags,
+            pinned: body.pinned,
+            confidence: body.confidence,
+            valid_from: None,
+            valid_until: None,
+            source_turn_id: None,
+            created_by: "operator".to_string(),
+            source_untrusted: false,
+            edges: body.edges,
+            actor,
+            now: None,
+        })
+        .await
+    {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(e) => map_store_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ListMemoryProposalsQuery {
+    state: Option<String>,
+    limit: Option<i64>,
+}
+
+async fn get_memory_proposals(
+    State(state): State<AppState>,
+    Query(q): Query<ListMemoryProposalsQuery>,
+) -> Response {
+    let parsed_state = match q.state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => match MemoryProposalState::parse(raw) {
+            Ok(s) => Some(s),
+            Err(e) => return error_response(StatusCode::BAD_REQUEST, e.to_string()),
+        },
+        None => None,
+    };
+    match state
+        .reader
+        .list_memory_proposals(parsed_state, q.limit.unwrap_or(50))
+        .await
+    {
+        Ok(list) => (StatusCode::OK, Json(list)).into_response(),
+        Err(e) => map_store_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ApproveMemoryProposalBody {
+    #[serde(default)]
+    pin: Option<bool>,
+    #[serde(default)]
+    actor: String,
+}
+
+async fn post_memory_proposal_approve(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    peer: Option<Extension<TailscalePeer>>,
+    body: Option<Json<ApproveMemoryProposalBody>>,
+) -> Response {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let actor = resolve_operator_actor(&req.actor, peer.as_ref().map(|p| &p.0));
+    // Authenticated Tailscale/Unix operator session holds `SessionRole::Operator`.
+    match state
+        .writer
+        .approve_memory_proposal(&id, &actor, SessionRole::Operator, req.pin, None)
+        .await
+    {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(e) => map_store_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct DismissMemoryProposalBody {
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    actor: String,
+}
+
+async fn post_memory_proposal_dismiss(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    peer: Option<Extension<TailscalePeer>>,
+    body: Option<Json<DismissMemoryProposalBody>>,
+) -> Response {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let actor = resolve_operator_actor(&req.actor, peer.as_ref().map(|p| &p.0));
+    match state
+        .writer
+        .dismiss_memory_proposal(&id, &actor, SessionRole::Operator, &req.reason, None)
+        .await
+    {
+        Ok(prop) => (StatusCode::OK, Json(prop)).into_response(),
+        Err(e) => map_store_err(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sprint 4: Progressive Skills API (`/v1/skills`, `/v1/skills/:name`)
+// ---------------------------------------------------------------------------
+
+async fn get_skills_catalog(State(state): State<AppState>) -> Response {
+    let loader = state.coordinator.skill_loader();
+    let skills = loader.list_catalog();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "skills_dir": loader.skills_dir().display().to_string(),
+            "count": skills.len(),
+            "skills": skills,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct SkillLoadQuery {
+    source_turn_id: Option<String>,
+    root_correlation_id: Option<String>,
+}
+
+async fn get_skill_document(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    peer: Option<Extension<TailscalePeer>>,
+    Query(q): Query<SkillLoadQuery>,
+) -> Response {
+    let actor = resolve_operator_actor("", peer.as_ref().map(|p| &p.0));
+    let loader = state.coordinator.skill_loader();
+    match loader
+        .load_skill_traced(
+            &name,
+            &state.writer,
+            q.source_turn_id.as_deref(),
+            q.root_correlation_id.as_deref(),
+            &actor,
+        )
+        .await
+    {
+        Ok((doc, trace_event_id)) => (
+            StatusCode::OK,
+            Json(json!({
+                "skill": doc,
+                "trace_event_id": trace_event_id,
+            })),
+        )
+            .into_response(),
+        Err(SkillError::InvalidName(msg)) => error_response(StatusCode::BAD_REQUEST, msg),
+        Err(SkillError::NotFound(msg)) => error_response(StatusCode::NOT_FOUND, msg),
+        Err(SkillError::Store(e)) => map_store_err(e),
+        Err(SkillError::Io(msg)) => error_response(StatusCode::INTERNAL_SERVER_ERROR, msg),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sprint 4: Causal Provenance & Trace Explorer API (`/v1/traces/*`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct RecentTracesQuery {
+    limit: Option<i64>,
+}
+
+async fn get_recent_traces(
+    State(state): State<AppState>,
+    Query(q): Query<RecentTracesQuery>,
+) -> Response {
+    match state
+        .reader
+        .list_recent_causal_correlations(q.limit.unwrap_or(25))
+        .await
+    {
+        Ok(list) => (StatusCode::OK, Json(list)).into_response(),
+        Err(e) => map_store_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct TraceFormatQuery {
+    format: Option<String>,
+}
+
+async fn get_causal_trace(
+    State(state): State<AppState>,
+    Path(correlation_id): Path<String>,
+    Query(q): Query<TraceFormatQuery>,
+) -> Response {
+    let input = match state.reader.load_causal_trace_input(&correlation_id).await {
+        Ok(i) => i,
+        Err(e) => return map_store_err(e),
+    };
+    let trace = build_causal_trace(&input);
+    let fmt = q
+        .format
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("json")
+        .to_ascii_lowercase();
+    match fmt.as_str() {
+        "otel" | "otlp" => {
+            (StatusCode::OK, Json(render_causal_trace_otel_json(&trace))).into_response()
+        }
+        "jsonl" => (
+            [(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")],
+            render_causal_trace_jsonl(&trace),
+        )
+            .into_response(),
+        _ => (StatusCode::OK, Json(trace)).into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sprint 4: Multi-Candidate Workflows API (`/v1/candidates/*`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct ListCandidateRunsQuery {
+    task_id: Option<String>,
+    #[serde(default)]
+    active_only: bool,
+    limit: Option<i64>,
+}
+
+async fn get_candidate_runs(
+    State(state): State<AppState>,
+    Query(q): Query<ListCandidateRunsQuery>,
+) -> Response {
+    match state
+        .reader
+        .list_candidate_runs(q.task_id.as_deref(), q.active_only, q.limit.unwrap_or(25))
+        .await
+    {
+        Ok(runs) => (StatusCode::OK, Json(runs)).into_response(),
+        Err(e) => map_store_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct DispatchCandidatesBody {
+    task_id: String,
+    candidate_count: usize,
+    #[serde(default)]
+    candidate_agents: Vec<String>,
+    #[serde(default)]
+    candidate_models: Vec<String>,
+    #[serde(default)]
+    actor: String,
+    #[serde(default)]
+    source_turn_id: Option<String>,
+}
+
+async fn post_candidates_dispatch(
+    State(state): State<AppState>,
+    peer: Option<Extension<TailscalePeer>>,
+    Json(body): Json<DispatchCandidatesBody>,
+) -> Response {
+    let actor = resolve_operator_actor(&body.actor, peer.as_ref().map(|p| &p.0));
+    match state
+        .coordinator
+        .dispatch_candidates_from_chat(
+            &ChatCandidateDispatchRequest {
+                task_id: body.task_id,
+                candidate_count: body.candidate_count,
+                candidate_agents: body.candidate_agents,
+                candidate_models: body.candidate_models,
+                actor,
+                source_turn_id: body.source_turn_id,
+            },
+            "main",
+            None,
+        )
+        .await
+    {
+        Ok(run) => (StatusCode::CREATED, Json(run)).into_response(),
+        Err(e) => map_assistant_err(e),
+    }
+}
+
+async fn get_candidate_run_detail(
+    State(state): State<AppState>,
+    Path(run_id): Path<String>,
+) -> Response {
+    let run = match state.reader.get_candidate_run(&run_id).await {
+        Ok(r) => r,
+        Err(e) => return map_store_err(e),
+    };
+    // Attach gate evidence artifacts referenced by each candidate for comparative review cards.
+    let mut gate_artifacts = serde_json::Map::new();
+    for cand in &run.candidates {
+        for art_id in &cand.gate_artifact_ids {
+            if !gate_artifacts.contains_key(art_id) {
+                if let Ok(art) = state.reader.get_evidence_artifact(art_id).await {
+                    if let Ok(v) = serde_json::to_value(art) {
+                        gate_artifacts.insert(art_id.clone(), v);
+                    }
+                }
+            }
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "run": run,
+            "gate_artifacts": gate_artifacts,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct SelectCandidateBody {
+    candidate_id: String,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    allow_unvalidated: bool,
+    #[serde(default)]
+    actor: String,
+}
+
+async fn post_candidate_run_select(
+    State(state): State<AppState>,
+    Path(run_id): Path<String>,
+    peer: Option<Extension<TailscalePeer>>,
+    Json(body): Json<SelectCandidateBody>,
+) -> Response {
+    let run = match state.reader.get_candidate_run(&run_id).await {
+        Ok(r) => r,
+        Err(e) => return map_store_err(e),
+    };
+    if !run
+        .candidates
+        .iter()
+        .any(|c| c.candidate_id == body.candidate_id.trim())
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "candidate {} does not belong to run {run_id}",
+                body.candidate_id
+            ),
+        );
+    }
+    let actor = resolve_operator_actor(&body.actor, peer.as_ref().map(|p| &p.0));
+    // Hard constraint #6: candidate selection is an operator-only store action
+    // behind auth + CSRF and NEVER merges or sends anything externally.
+    match state
+        .writer
+        .select_candidate_winner(&SelectCandidateWinnerInput {
+            task_id: run.task_id,
+            candidate_id: body.candidate_id,
+            actor,
+            reason: body.reason,
+            allow_unvalidated: body.allow_unvalidated,
+            now: None,
+        })
+        .await
+    {
+        Ok(updated) => (StatusCode::OK, Json(updated)).into_response(),
         Err(e) => map_store_err(e),
     }
 }

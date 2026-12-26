@@ -19,7 +19,7 @@ use crate::error::StoreError;
 use crate::store::Store;
 use crate::write::{append_event_tx, WriteStore};
 
-const SELECT_DECISION_COLS: &str = "\
+pub(crate) const SELECT_DECISION_COLS: &str = "\
     d.id, d.kind, d.task_id, t.status, d.subject, d.class, d.state, \
     d.question, d.answer, d.answered_by, d.via, d.opened_at, d.resolved_at, \
     d.deadline_fired_at, d.deadline_outcome, d.deadline_canceled_at, d.deadline_canceled_by";
@@ -399,7 +399,7 @@ async fn fetch_decisions(
     rows.iter().map(scan_decision).collect()
 }
 
-fn scan_decision(r: &Row) -> Result<Decision, StoreError> {
+pub(crate) fn scan_decision(r: &Row) -> Result<Decision, StoreError> {
     let raw_task_status: Option<String> = r.get(3);
     let task_status = raw_task_status
         .as_deref()

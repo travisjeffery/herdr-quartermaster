@@ -140,6 +140,28 @@ body { display: flex; flex-direction: column; overflow: hidden; }
 .watch-open-link { color: var(--text); text-decoration: none; }
 .watch-open-link:hover { color: var(--accent); text-decoration: underline; }
 .watch-form { margin-top: 8px; }
+.waterfall-row {
+  display: grid; grid-template-columns: 180px 1fr 64px; gap: 8px;
+  align-items: center; padding: 5px 0; border-top: 1px solid var(--border); font-size: 12px;
+}
+.waterfall-track {
+  position: relative; height: 14px; background: var(--bg);
+  border: 1px solid var(--border); border-radius: 4px; overflow: hidden;
+}
+.waterfall-bar {
+  position: absolute; top: 1px; bottom: 1px; min-width: 4px;
+  border-radius: 3px; background: var(--accent);
+}
+.waterfall-bar.status-ok { background: var(--ok); }
+.waterfall-bar.status-error { background: var(--danger); }
+.candidate-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-top: 8px; }
+.candidate-card { border: 1px solid var(--border); border-radius: 8px; padding: 10px; background: var(--bg); }
+.candidate-card.winner { border-color: var(--ok); }
+.search-bar { display: flex; gap: 6px; margin-bottom: 10px; }
+.search-bar input {
+  flex: 1; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--bg); color: var(--text); font: inherit; font-size: 13px;
+}
 
 @media (max-width: 900px) {
   .mobile-tabs { display: flex; }

@@ -19,6 +19,7 @@ pub mod drafts;
 pub mod error;
 pub mod import;
 pub mod listen;
+pub mod memory;
 pub mod messages;
 pub mod migrate;
 pub mod notifications;
@@ -53,6 +54,10 @@ pub use import::import_from_legacy;
 pub use listen::{
     DeadlineKind, EventListener, QmEventNotification, ReconcileEngineLock, ScheduledDeadline,
     QM_EVENTS_CHANNEL,
+};
+pub use memory::{
+    ApproveMemoryProposalResult, CreateMemoryNodeInput, CreateMemoryProposalInput,
+    MemoryListFilter, MemorySearchRequest, SupersedeMemoryNodeInput, SupersedeMemoryNodeResult,
 };
 pub use migrate::{run_migrations, validate_schema_status, EmbeddedMigration, MIGRATIONS};
 pub use notifications::{

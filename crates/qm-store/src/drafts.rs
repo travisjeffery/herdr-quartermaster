@@ -22,7 +22,7 @@ use crate::error::StoreError;
 use crate::store::Store;
 use crate::write::{append_event_with_id_tx, WriteStore};
 
-const SELECT_DRAFT_COLS: &str = "\
+pub(crate) const SELECT_DRAFT_COLS: &str = "\
     draft_id, connector, action_kind, risk_class, state, revision, target_summary, \
     payload_json::text, payload_sha256, rationale, source_turn_id, task_id, \
     approved_by, approved_via, approved_digest, approved_at, webauthn_challenge_id, \
@@ -122,7 +122,7 @@ pub struct DeskAuthSessionRecord {
     pub expires_at: String,
 }
 
-fn scan_draft_row(row: &Row) -> Result<(DraftAction, DraftAggregate), StoreError> {
+pub(crate) fn scan_draft_row(row: &Row) -> Result<(DraftAction, DraftAggregate), StoreError> {
     let connector_raw: String = row.get(1);
     let risk_raw: i32 = row.get(3);
     let state_raw: String = row.get(4);

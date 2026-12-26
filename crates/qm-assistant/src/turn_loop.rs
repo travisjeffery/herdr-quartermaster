@@ -11,15 +11,19 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use qm_core::{
-    transition_turn_lane, AnswerDecisionInput, AssistantConfig, Clock, DeskInput, DeskStreamEvent,
-    DeskThread, FastPathCommand, InputMode, InputSource, InputState, ReconcileAction, ReplyToRef,
-    RunnerKind, RunnerProcessFence, StreamEventKind, SystemClock, ToolCallSpec, TurnLaneAggregate,
-    TurnLaneCommand, TurnLaneState, TurnState, CURRENT_SCHEMA_VERSION,
+    candidate_agent_name, candidate_branch_name, extract_seed_entities, resolve_candidate_slots,
+    transition_turn_lane, AnswerDecisionInput, AssistantConfig, CandidateRun, CandidateState,
+    Clock, CreateCandidateRunInput, DeskInput, DeskStreamEvent, DeskThread, FastPathCommand,
+    InputMode, InputSource, InputState, MemoryNodeKind, MemoryProposalState, ReconcileAction,
+    RecordCandidateInput, ReplyToRef, RunnerKind, RunnerProcessFence, StreamEventKind, SystemClock,
+    ToolCallSpec, TurnLaneAggregate, TurnLaneCommand, TurnLaneState, TurnState,
+    CURRENT_SCHEMA_VERSION, DEFAULT_MEMORY_SEARCH_LIMIT, DEFAULT_WORKER_AGENT,
 };
 use qm_store::{
-    AdmitDeskInputRequest, CompleteDeskTurnRequest, ReconcileDeskInputResult, StartDeskTurnRequest,
-    StoreError, WatchListFilter, WriteStore,
+    AdmitDeskInputRequest, CompleteDeskTurnRequest, CreateMemoryProposalInput, MemorySearchRequest,
+    ReconcileDeskInputResult, StartDeskTurnRequest, StoreError, WatchListFilter, WriteStore,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -27,10 +31,11 @@ use tokio::sync::{broadcast, mpsc, Mutex, Notify, Semaphore};
 
 use crate::context::{ContextAssembler, ContextInputs, SettledDecisionSummary};
 use crate::policy::{
-    detect_observed_external_write_tool, parse_draft_proposals, InterceptedToolCall,
-    ToolPolicyInterceptor,
+    detect_observed_external_write_tool, parse_draft_proposals, parse_memory_proposals,
+    InterceptedToolCall, ToolPolicyInterceptor,
 };
 use crate::runner::{redact_secrets, AssistantRunner, RunnerError, RunnerEvent, RunnerTurnRequest};
+use crate::skills::SkillLoader;
 
 const BROADCAST_CAPACITY: usize = 1024;
 
@@ -143,15 +148,141 @@ impl MainLaneState {
     }
 }
 
+/// Request to dispatch a multi-candidate speculative workflow from assistant chat or PWA.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatCandidateDispatchRequest {
+    pub task_id: String,
+    pub candidate_count: usize,
+    #[serde(default)]
+    pub candidate_agents: Vec<String>,
+    #[serde(default)]
+    pub candidate_models: Vec<String>,
+    #[serde(default)]
+    pub actor: String,
+    #[serde(default)]
+    pub source_turn_id: Option<String>,
+}
+
+/// Pluggable dispatcher executing `--candidates N` workflows from assistant chat.
+///
+/// Defaults to [`StoreCandidateChatDispatcher`] which persists `qm.candidate_runs`
+/// and `qm.candidates` cleanly without touching live Herdr/git unless an
+/// orchestrator-backed dispatcher is installed.
+#[async_trait]
+pub trait CandidateChatDispatcher: Send + Sync {
+    async fn dispatch_candidates(
+        &self,
+        req: &ChatCandidateDispatchRequest,
+    ) -> Result<CandidateRun, AssistantError>;
+}
+
+/// Store-backed multi-candidate dispatcher that creates `qm.candidate_runs` and
+/// `qm.candidates` records in Postgres with deterministic slot assignments
+/// (`t-<id>-c1`..`cN`) without spawning external processes.
+pub struct StoreCandidateChatDispatcher {
+    store: WriteStore,
+    default_agent: String,
+    default_model: Option<String>,
+    branch_prefix: String,
+}
+
+impl StoreCandidateChatDispatcher {
+    pub fn new(store: WriteStore) -> Self {
+        Self {
+            store,
+            default_agent: DEFAULT_WORKER_AGENT.to_string(),
+            default_model: None,
+            branch_prefix: "cand/".to_string(),
+        }
+    }
+
+    pub fn with_defaults(
+        mut self,
+        default_agent: impl Into<String>,
+        default_model: Option<String>,
+        branch_prefix: impl Into<String>,
+    ) -> Self {
+        self.default_agent = default_agent.into();
+        self.default_model = default_model;
+        self.branch_prefix = branch_prefix.into();
+        self
+    }
+}
+
+#[async_trait]
+impl CandidateChatDispatcher for StoreCandidateChatDispatcher {
+    async fn dispatch_candidates(
+        &self,
+        req: &ChatCandidateDispatchRequest,
+    ) -> Result<CandidateRun, AssistantError> {
+        let slots = resolve_candidate_slots(
+            req.candidate_count,
+            &self.default_agent,
+            self.default_model.as_deref(),
+            &req.candidate_agents,
+            &req.candidate_models,
+        )
+        .map_err(|e| AssistantError::InvalidInput(e.to_string()))?;
+
+        let actor = if req.actor.trim().is_empty() {
+            "operator".to_string()
+        } else {
+            req.actor.trim().to_string()
+        };
+
+        let task = self.store.task_detail(&req.task_id, 1).await?;
+        let run = self
+            .store
+            .create_candidate_run(&CreateCandidateRunInput {
+                task_id: task.id.clone(),
+                candidate_count: slots.len(),
+                actor: actor.clone(),
+                now: None,
+            })
+            .await?;
+
+        for slot in &slots {
+            let agent_name = candidate_agent_name(&task.id, slot.index);
+            let branch =
+                candidate_branch_name(&self.branch_prefix, &task.id, &task.title, slot.index);
+            self.store
+                .record_candidate(&RecordCandidateInput {
+                    run_id: run.run_id.clone(),
+                    task_id: task.id.clone(),
+                    candidate_index: slot.index as i32,
+                    agent_name,
+                    agent_kind: slot.agent_kind.clone(),
+                    model: slot.model.clone(),
+                    workspace_id: String::new(),
+                    pane_id: String::new(),
+                    tab_id: None,
+                    worktree_path: String::new(),
+                    branch,
+                    head_sha: String::new(),
+                    state: CandidateState::Running,
+                    session_token_hash: None,
+                    actor: actor.clone(),
+                    now: None,
+                })
+                .await?;
+        }
+
+        let refreshed = self.store.get_candidate_run(&run.run_id).await?;
+        Ok(refreshed)
+    }
+}
+
 /// Non-blocking, idempotent coordinator driving the main lane, bounded parallel
 /// lanes, fast-path command router, disposable session rotation, policy gate,
-/// and SSE fanout.
+/// progressive skill loader, bi-temporal memory context, and SSE fanout.
 pub struct TurnCoordinator {
     store: WriteStore,
     runner: Arc<dyn AssistantRunner>,
     config: AssistantConfig,
     policy_interceptor: ToolPolicyInterceptor,
     assembler: ContextAssembler,
+    skill_loader: Arc<SkillLoader>,
+    candidate_dispatcher: Arc<dyn CandidateChatDispatcher>,
     thread: DeskThread,
     clock: Arc<dyn Clock>,
     main: Mutex<MainLaneState>,
@@ -226,7 +357,11 @@ impl TurnCoordinator {
             .ensure_default_desk_thread(config.runner, &config.model)
             .await?;
         let (stream_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
-        let assembler = ContextAssembler::new(config.context_budget_chars);
+        let assembler = ContextAssembler::new(config.context_budget_chars)
+            .with_tier2_budget(config.tier2_budget_chars);
+        let skill_loader = Arc::new(SkillLoader::from_optional_dir(config.skills_dir.as_deref()));
+        let candidate_dispatcher: Arc<dyn CandidateChatDispatcher> =
+            Arc::new(StoreCandidateChatDispatcher::new(store.clone()));
         let parallel_sem = Arc::new(Semaphore::new(config.parallel_lanes));
 
         let coord = Arc::new(Self {
@@ -235,6 +370,8 @@ impl TurnCoordinator {
             config,
             policy_interceptor,
             assembler,
+            skill_loader,
+            candidate_dispatcher,
             main: Mutex::new(MainLaneState::new(thread.lane_epoch)),
             thread,
             clock,
@@ -274,6 +411,51 @@ impl TurnCoordinator {
 
     pub fn policy_interceptor(&self) -> &ToolPolicyInterceptor {
         &self.policy_interceptor
+    }
+
+    pub fn skill_loader(&self) -> &Arc<SkillLoader> {
+        &self.skill_loader
+    }
+
+    /// Dispatches a multi-candidate speculative workflow (`--candidates N`)
+    /// from chat or the Desk API and broadcasts a `daemon_notice` stream event.
+    /// Never merges or sends anything externally.
+    pub async fn dispatch_candidates_from_chat(
+        &self,
+        req: &ChatCandidateDispatchRequest,
+        lane: &str,
+        input_id: Option<&str>,
+    ) -> Result<CandidateRun, AssistantError> {
+        let run = self.candidate_dispatcher.dispatch_candidates(req).await?;
+        let message = format!(
+            "Started multi-candidate run {} for {} ({} candidates, state={}).",
+            run.run_id,
+            run.task_id,
+            run.candidate_count,
+            run.state.as_str()
+        );
+        if let Ok(ev) = self
+            .store
+            .append_desk_stream_event(
+                &self.thread.thread_id,
+                StreamEventKind::DaemonNotice,
+                lane,
+                req.source_turn_id.as_deref(),
+                input_id,
+                &json!({
+                    "notice_kind": "candidate_run_started",
+                    "refresh_candidates": true,
+                    "run_id": run.run_id,
+                    "task_id": run.task_id,
+                    "candidate_count": run.candidate_count,
+                    "message": message,
+                }),
+            )
+            .await
+        {
+            let _ = self.stream_tx.send(ev);
+        }
+        Ok(run)
     }
 
     /// Routes a coordinator-proposed or host-executed tool call through
@@ -917,6 +1099,49 @@ impl TurnCoordinator {
                     "Refused fast-path close for {task_id}: operator close/attest requires explicit confirmation."
                 )
             }
+            FastPathCommand::DispatchCandidates {
+                task_id,
+                count,
+                agents,
+                models,
+            } => {
+                let req = ChatCandidateDispatchRequest {
+                    task_id: task_id.clone(),
+                    candidate_count: count,
+                    candidate_agents: agents,
+                    candidate_models: models,
+                    actor: "operator".to_string(),
+                    source_turn_id: Some(started.turn.turn_id.clone()),
+                };
+                match self
+                    .dispatch_candidates_from_chat(&req, "main", Some(&input.input_id))
+                    .await
+                {
+                    Ok(run) => {
+                        let mut lines = vec![format!(
+                            "Dispatched multi-candidate run {} for {} ({} candidates, state={}):",
+                            run.run_id,
+                            run.task_id,
+                            run.candidate_count,
+                            run.state.as_str()
+                        )];
+                        for c in &run.candidates {
+                            let model = c.model.as_deref().unwrap_or("default");
+                            lines.push(format!(
+                                "- c{} {} [{}] {}/{} branch={}",
+                                c.candidate_index,
+                                c.candidate_id,
+                                c.state.as_str(),
+                                c.agent_kind,
+                                model,
+                                c.branch
+                            ));
+                        }
+                        lines.join("\n")
+                    }
+                    Err(e) => format!("Failed to dispatch candidates for {task_id}: {e}"),
+                }
+            }
         };
 
         if let Ok(done) = self
@@ -1208,6 +1433,16 @@ impl TurnCoordinator {
                 // ToolPolicyInterceptor BEFORE emitting TurnEnd so newly created
                 // PendingReview drafts are immediately durable and visible in snapshot/API.
                 self.process_turn_draft_proposals(
+                    &turn_id,
+                    &input.input_id,
+                    "main",
+                    &outcome.assistant_text,
+                )
+                .await;
+
+                // Persist any coordinator-proposed ```quartermaster-memory blocks strictly
+                // as `pending` proposals in `qm.memory_proposals` (never active directly).
+                self.process_turn_memory_proposals(
                     &turn_id,
                     &input.input_id,
                     "main",
@@ -1543,6 +1778,14 @@ impl TurnCoordinator {
                     )
                     .await;
 
+                    self.process_turn_memory_proposals(
+                        &started.turn.turn_id,
+                        &input.input_id,
+                        &lane_name,
+                        &outcome.assistant_text,
+                    )
+                    .await;
+
                     let tool_summary = build_tool_summary_json(&outcome.tools, &observed_flags);
                     let done = self
                         .store
@@ -1607,12 +1850,22 @@ impl TurnCoordinator {
             carry.pending_foldbacks.clone()
         };
 
-        let ready_tasks = self
-            .store
-            .load_task_dag_at(self.clock.now())
-            .await
-            .map(|dag| dag.ready_ranked(None))
-            .unwrap_or_default();
+        let (ready_tasks, active_repos) = match self.store.load_task_dag_at(self.clock.now()).await
+        {
+            Ok(dag) => {
+                let ranked = dag.ready_ranked(None);
+                let mut repos = Vec::new();
+                for t in ranked.iter().take(6) {
+                    if let Some(node) = dag.node(&t.task_id) {
+                        if let Some(r) = node.repo.as_deref().filter(|s| !s.is_empty()) {
+                            repos.push(r.to_string());
+                        }
+                    }
+                }
+                (ranked, repos)
+            }
+            Err(_) => (Vec::new(), Vec::new()),
+        };
 
         let all_decisions = self
             .store
@@ -1643,15 +1896,141 @@ impl TurnCoordinator {
             }
         }
 
+        let now = self.clock.now();
+
+        // Tier 0 pinned active preferences (sorted deterministically for byte-identical Tier 0).
+        let pinned_memories = self
+            .store
+            .list_pinned_memory_nodes(Some(now), 24)
+            .await
+            .unwrap_or_default();
+
+        // Tier 1 pending memory proposals for `[quartermaster.desk-settled]`.
+        let pending_memory_proposals = self
+            .store
+            .list_memory_proposals(Some(MemoryProposalState::Pending), 16)
+            .await
+            .unwrap_or_default();
+
+        // Tier 2 hybrid memory + 2-hop graph retrieval over active bi-temporal nodes.
+        let active_task_ids: Vec<String> = ready_tasks
+            .iter()
+            .take(6)
+            .map(|t| t.task_id.clone())
+            .collect();
+        let seed_entities =
+            extract_seed_entities(&input.text_body, &active_task_ids, &active_repos);
+        let memory_hits = self
+            .store
+            .search_memory(&MemorySearchRequest {
+                query: input.text_body.clone(),
+                seed_entities,
+                limit: DEFAULT_MEMORY_SEARCH_LIMIT,
+                include_superseded: false,
+                as_of: Some(now),
+            })
+            .await
+            .map(|r| r.hits)
+            .unwrap_or_default();
+
+        // Tier 2 progressive skill frontmatter catalog (read-only, tolerates missing dir).
+        let skill_catalog = self.skill_loader.list_catalog();
+
         self.assembler.assemble(&ContextInputs {
             carry,
             foldbacks,
             settled_decisions,
+            pending_memory_proposals,
             ready_tasks,
             open_decisions,
+            pinned_memories,
+            memory_hits,
+            skill_catalog,
             user_message: input.text_body.clone(),
             reply_to_excerpt: input.reply_to.as_ref().map(|r| r.excerpt.clone()),
         })
+    }
+
+    async fn process_turn_memory_proposals(
+        &self,
+        turn_id: &str,
+        input_id: &str,
+        lane: &str,
+        assistant_text: &str,
+    ) {
+        let parsed = parse_memory_proposals(assistant_text);
+        for bad in parsed.malformed {
+            if let Ok(ev) = self
+                .store
+                .append_desk_stream_event(
+                    &self.thread.thread_id,
+                    StreamEventKind::DaemonNotice,
+                    lane,
+                    Some(turn_id),
+                    Some(input_id),
+                    &json!({
+                        "notice_kind": "malformed_memory_proposal",
+                        "block_index": bad.block_index,
+                        "error": bad.error,
+                        "snippet": bad.snippet,
+                        "message": format!("Ignored malformed quartermaster-memory block #{}: {}", bad.block_index, bad.error),
+                    }),
+                )
+                .await
+            {
+                let _ = self.stream_tx.send(ev);
+            }
+        }
+
+        for prop in parsed.proposals {
+            let Ok(kind) = MemoryNodeKind::parse(&prop.kind) else {
+                continue;
+            };
+            let safe_summary = redact_secrets(&prop.summary);
+            let safe_body = redact_secrets(&prop.body);
+            if let Ok(created) = self
+                .store
+                .create_memory_proposal(&CreateMemoryProposalInput {
+                    kind,
+                    canonical_key: prop.canonical_key.clone(),
+                    summary: safe_summary,
+                    body: safe_body,
+                    edges: prop.edges.clone(),
+                    supersedes_id: prop.supersedes_id.clone(),
+                    source_turn_id: Some(turn_id.to_string()),
+                    source_untrusted: prop.source_untrusted,
+                    actor: "assistant_coordinator".to_string(),
+                    now: Some(self.clock.now()),
+                })
+                .await
+            {
+                if let Ok(ev) = self
+                    .store
+                    .append_desk_stream_event(
+                        &self.thread.thread_id,
+                        StreamEventKind::DaemonNotice,
+                        lane,
+                        Some(turn_id),
+                        Some(input_id),
+                        &json!({
+                            "notice_kind": "memory_proposal_created",
+                            "refresh_memory": true,
+                            "proposal_id": created.proposal_id,
+                            "kind": created.kind.as_str(),
+                            "canonical_key": created.canonical_key,
+                            "summary": created.summary,
+                            "message": format!(
+                                "Proposed memory {} [{}]: {} (awaiting operator approval).",
+                                created.proposal_id, created.kind, created.summary
+                            ),
+                        }),
+                    )
+                    .await
+                {
+                    let _ = self.stream_tx.send(ev);
+                }
+            }
+        }
     }
 
     async fn process_turn_draft_proposals(

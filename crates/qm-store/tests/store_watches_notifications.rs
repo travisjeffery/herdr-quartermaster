@@ -377,9 +377,11 @@ async fn migration_0009_watches_notifications_deadlines_and_dedupe_lifecycle() {
 
     let unchecked = WriteStore::connect_unchecked(cfg.clone()).await.unwrap();
     let status = unchecked.migrate().await.unwrap();
-    assert_eq!(CURRENT_SCHEMA_VERSION, 9);
-    assert_eq!(status.max_version, 9);
-    assert_eq!(status.versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(status.max_version, CURRENT_SCHEMA_VERSION);
+    assert_eq!(
+        status.versions,
+        (1..=CURRENT_SCHEMA_VERSION).collect::<Vec<_>>()
+    );
 
     let writer = WriteStore::connect(cfg.clone()).await.unwrap();
     let reader = Store::connect(cfg.clone()).await.unwrap();
