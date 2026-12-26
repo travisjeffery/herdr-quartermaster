@@ -14,8 +14,8 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::stream::Stream;
 use qm_assistant::{
-    AdmitMessageRequest, AssistantError, DraftExecutor, NotificationDispatcher, TurnCoordinator,
-    WatchControlHandle, WatchEngine,
+    validate_public_url, AdmitMessageRequest, AssistantError, DraftExecutor, HostResolver,
+    NotificationDispatcher, SystemHostResolver, TurnCoordinator, WatchControlHandle, WatchEngine,
 };
 use qm_core::{
     parse_timestamp_or_duration, AnswerDecisionInput, DraftConnector, DraftReconcileOutcome,
@@ -65,6 +65,7 @@ pub struct AppState {
     pub watch_engine: Option<Arc<WatchEngine>>,
     pub watch_control: Option<WatchControlHandle>,
     pub notifier: Option<Arc<NotificationDispatcher>>,
+    pub host_resolver: Option<Arc<dyn HostResolver>>,
     pub reader: Store,
     pub writer: WriteStore,
     pub auth: Arc<AuthConfig>,
@@ -1324,6 +1325,8 @@ struct CreateWatchBody {
     #[serde(default)]
     root_correlation_id: Option<String>,
     #[serde(default)]
+    causal_depth: Option<i32>,
+    #[serde(default)]
     expires_at: Option<String>,
 }
 
@@ -1377,6 +1380,7 @@ async fn post_watch(
             task_id: body.task_id,
             source_turn_id: body.source_turn_id,
             root_correlation_id: body.root_correlation_id.unwrap_or_default(),
+            causal_depth: body.causal_depth,
             next_check_at: None,
             expires_at,
             actor,
@@ -1615,11 +1619,26 @@ async fn post_push_subscribe(
             .unwrap_or_default()
     };
 
+    let default_resolver = SystemHostResolver;
+    let resolver: &dyn HostResolver = match &state.host_resolver {
+        Some(r) => r.as_ref(),
+        None => &default_resolver,
+    };
+    let validated_endpoint = match validate_public_url(&body.endpoint, true, resolver).await {
+        Ok(v) => v.url.to_string(),
+        Err(e) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                format!("invalid push endpoint: {e}"),
+            );
+        }
+    };
+
     match state
         .writer
         .upsert_push_subscription(&UpsertPushSubscriptionInput {
             device_name,
-            endpoint: body.endpoint,
+            endpoint: validated_endpoint,
             p256dh,
             auth_secret,
             now: None,

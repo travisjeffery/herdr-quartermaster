@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use axum::body::Body;
@@ -19,21 +19,23 @@ use axum::extract::ConnectInfo;
 use axum::http::{header, Method, Request, StatusCode};
 use base64::Engine as _;
 use qm_assistant::{
-    AssistantRunner, CommandOutput, CommandRunner, ConnectorRegistry, CronRoutineProbe,
-    DeliveryOutcome, DesktopNotifier, DraftExecutor, GhPrProbe, GmailQueryProbe, HttpProbe,
-    HttpResponse, HttpTransport, NotificationDispatcher, NotificationDispatcherConfig,
-    PreparedWebPushRequest, ProbeRegistry, RunnerError, RunnerEvent, RunnerSessionInfo,
-    RunnerTurnOutcome, RunnerTurnRequest, TaskStateProbe, TurnCoordinator, VapidKeyPair,
-    WatchEngine, WatchEngineConfig, WebPushNotifier, WebPushTransport,
+    AdmitMessageRequest, AssistantRunner, CommandOutput, CommandRunner, ConnectorRegistry,
+    CronRoutineProbe, DeliveryOutcome, DesktopNotifier, DraftExecutor, GhPrProbe, GmailQueryProbe,
+    HostResolver, HttpProbe, HttpResponse, HttpTransport, NotificationDispatcher,
+    NotificationDispatcherConfig, PreparedWebPushRequest, ProbeRegistry, RunnerError, RunnerEvent,
+    RunnerSessionInfo, RunnerTurnOutcome, RunnerTurnRequest, TaskStateProbe, TurnCoordinator,
+    VapidKeyPair, WatchEngine, WatchEngineConfig, WebPushNotifier, WebPushTransport,
 };
 use qm_core::{
-    verify_evidence_artifact_receipt, AssistantConfig, EvidenceArtifact, RunnerKind,
-    RunnerProcessFence,
+    parse_rfc3339_utc, truncate_to_micros, verify_evidence_artifact_receipt, AssistantConfig,
+    Clock, EvidenceArtifact, InputMode, InputSource, NotificationCategory, NotificationUrgency,
+    RunnerKind, RunnerProcessFence,
 };
 use qm_desk_server::{
     build_router, AppState, AuthConfig, PasskeyManager, TailscalePeer, TailscaleWhoisVerifier,
     WebAuthnConfig,
 };
+use qm_orchestrator::compute_next_wakeup;
 use qm_store::{clean_posix_path, ConnectConfig, Store, WriteStore, DEFAULT_PG_SOCKET};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -485,6 +487,43 @@ impl WebPushTransport for RecordingWebPush {
     }
 }
 
+struct FakeHostResolver;
+
+#[async_trait]
+impl HostResolver for FakeHostResolver {
+    async fn resolve(&self, host: &str, _port: u16) -> Result<Vec<IpAddr>, String> {
+        match host {
+            "web.push.apple.com" | "fcm.googleapis.com" => {
+                Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))])
+            }
+            "internal.push.test" => Ok(vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))]),
+            other => Err(format!("nxdomain in test resolver: {other}")),
+        }
+    }
+}
+
+struct ManualClock {
+    now: StdMutex<SystemTime>,
+}
+
+impl ManualClock {
+    fn new(start: SystemTime) -> Self {
+        Self {
+            now: StdMutex::new(start),
+        }
+    }
+
+    fn set(&self, ts: SystemTime) {
+        *self.now.lock().unwrap() = ts;
+    }
+}
+
+impl Clock for ManualClock {
+    fn now(&self) -> SystemTime {
+        *self.now.lock().unwrap()
+    }
+}
+
 fn attach_peer(mut req: Request<Body>, ip: IpAddr) -> Request<Body> {
     req.extensions_mut()
         .insert(ConnectInfo(SocketAddr::new(ip, 50000)));
@@ -584,6 +623,7 @@ async fn watches_notifications_push_and_sw_api_end_to_end() {
         watch_engine: Some(Arc::clone(&watch_engine)),
         watch_control: None,
         notifier: Some(Arc::clone(&notifier)),
+        host_resolver: Some(Arc::new(FakeHostResolver)),
         reader: reader.clone(),
         writer: writer.clone(),
         auth,
@@ -788,7 +828,41 @@ async fn watches_notifications_push_and_sw_api_end_to_end() {
         assert_eq!(response_json(r).await["state"], expected);
     }
 
-    // 6. Push subscribe -> secret-free response -> POST /v1/notifications/test -> Web Push + notify-send mocks hit -> delete sub.
+    // 5b. Unimplemented `on_trigger = wake_worker` is explicitly rejected at arm time (HTTP 400).
+    let reject_worker = app
+        .clone()
+        .oneshot(attach_peer(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/watches")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-desk-csrf", "1")
+                .body(Body::from(
+                    json!({
+                        "label": "Unsupported worker watch",
+                        "probe_kind": "http",
+                        "probe_spec_json": { "url": "https://93.184.216.34/health" },
+                        "on_trigger": "wake_worker",
+                        "interval_secs": 120
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+            allowed_ip,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(reject_worker.status(), StatusCode::BAD_REQUEST);
+    let rw_body = response_json(reject_worker).await;
+    assert!(
+        rw_body["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("wake_worker"),
+        "expected clear wake_worker rejection error, got {rw_body}"
+    );
+
+    // 6. Push subscribe rejects SSRF / non-https endpoints (400), accepts public https (201) -> secret-free response -> POST /v1/notifications/test -> Web Push + notify-send mocks hit -> delete sub.
     let valid_p256dh = {
         let mut raw = [0u8; 32];
         getrandom::fill(&mut raw).unwrap();
@@ -798,6 +872,48 @@ async fn watches_notifications_push_and_sw_api_end_to_end() {
             .encode(sk.public_key().to_sec1_point(false).as_bytes())
     };
     let valid_auth = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([3u8; 16]);
+
+    for bad_endpoint in [
+        "http://93.184.216.34/push",
+        "https://127.0.0.1/push",
+        "https://localhost/push",
+        "https://10.0.0.1/push",
+        "https://192.168.1.1/push",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://[::1]/push",
+        "https://user:pass@93.184.216.34/push",
+        "https://internal.push.test/push",
+    ] {
+        let bad_res = app
+            .clone()
+            .oneshot(attach_peer(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/push/subscribe")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-desk-csrf", "1")
+                    .body(Body::from(
+                        json!({
+                            "device_name": "ssrf-test",
+                            "endpoint": bad_endpoint,
+                            "keys": {
+                                "p256dh": valid_p256dh,
+                                "auth": valid_auth
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+                allowed_ip,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            bad_res.status(),
+            StatusCode::BAD_REQUEST,
+            "POST /v1/push/subscribe must reject {bad_endpoint}"
+        );
+    }
 
     let sub_res = app
         .clone()
@@ -972,6 +1088,7 @@ async fn watch_engine_run_loop_wakes_on_listen_qm_events_and_cancels_resolved_qu
             task_id: None,
             source_turn_id: None,
             root_correlation_id: "root-reactive".into(),
+            causal_depth: None,
             next_check_at: None,
             expires_at: None,
             actor: "test".into(),
@@ -1042,4 +1159,454 @@ async fn watch_engine_run_loop_wakes_on_listen_qm_events_and_cancels_resolved_qu
 
     let _ = shutdown_tx.send(true);
     let _ = loop_handle.await;
+}
+
+#[tokio::test]
+async fn wake_storm_persists_causal_provenance_inherits_source_turn_and_trips_at_depth_4() {
+    let Some(pg) = EphemeralPg::start("storm", "wake_storm_provenance") else {
+        return;
+    };
+    let cfg = pg.connect_config();
+    let unchecked = WriteStore::connect_unchecked(cfg.clone()).await.unwrap();
+    unchecked.migrate().await.unwrap();
+    let writer = WriteStore::connect(cfg.clone()).await.unwrap();
+    let reader = Store::connect(cfg.clone()).await.unwrap();
+
+    let coord = TurnCoordinator::start(
+        writer.clone(),
+        Arc::new(FakeAssistantRunner {
+            prompts: StdMutex::new(Vec::new()),
+        }),
+        AssistantConfig::default(),
+    )
+    .await
+    .unwrap();
+
+    let notifier = Arc::new(NotificationDispatcher::new(
+        writer.clone(),
+        DesktopNotifier::disabled(),
+        WebPushNotifier::new(
+            None,
+            Arc::new(RecordingWebPush {
+                sent: StdMutex::new(Vec::new()),
+            }),
+        ),
+        NotificationDispatcherConfig {
+            cooldown_secs: 0,
+            quiet_hours: None,
+            ..Default::default()
+        },
+    ));
+
+    let mut probes = ProbeRegistry::new();
+    probes.register(Arc::new(HttpProbe::new(Arc::new(MockHttpTransport))));
+
+    let t0 = parse_rfc3339_utc("2026-12-26T12:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(t0));
+    let engine = WatchEngine::with_clock(
+        writer.clone(),
+        Arc::new(probes),
+        Arc::clone(&notifier),
+        Arc::clone(&coord),
+        WatchEngineConfig::default(),
+        clock.clone(),
+    );
+
+    // 1. Create a desk turn at causal_depth = 2 with root_correlation_id = "root-depth-chain".
+    let admitted = writer
+        .admit_desk_input(&qm_store::AdmitDeskInputRequest {
+            input_id: "inp-depth2".into(),
+            thread_id: coord.thread().thread_id.clone(),
+            client_id: "test".into(),
+            source: InputSource::Automated,
+            mode: InputMode::Queue,
+            text_body: "depth-2 turn input".into(),
+            reply_to: None,
+            attachment_ids: Vec::new(),
+            causation_event_id: None,
+            root_correlation_id: "root-depth-chain".into(),
+            causal_depth: 2,
+        })
+        .await
+        .unwrap();
+    let started = writer
+        .start_desk_turn(&qm_store::StartDeskTurnRequest {
+            thread_id: coord.thread().thread_id.clone(),
+            input_id: admitted.input.input_id.clone(),
+            lane: "main".into(),
+            runner_kind: RunnerKind::Agy,
+            model: "fake".into(),
+            runner_session_id: "sess-depth2".into(),
+            causation_event_id: None,
+            root_correlation_id: "root-depth-chain".into(),
+            causal_depth: 2,
+        })
+        .await
+        .unwrap();
+
+    // 2. Arm a watch referencing that depth-2 turn with empty root_correlation_id and causal_depth=None.
+    //    It must inherit causal_depth=2 and root_correlation_id="root-depth-chain"!
+    let inherited = writer
+        .arm_watch(&qm_store::CreateWatchInput {
+            label: "Inherited depth-2 watch".into(),
+            probe_kind: qm_core::WatchProbeKind::Http,
+            probe_spec_json: json!({ "url": "https://example.invalid/ok", "expect_status": 200 }),
+            on_trigger: qm_core::WatchOnTrigger::WakeAssistant,
+            interval_secs: 60,
+            max_triggers: Some(1),
+            wake_window: None,
+            initial_cursor: None,
+            task_id: None,
+            source_turn_id: Some(started.turn.turn_id.clone()),
+            root_correlation_id: String::new(),
+            causal_depth: None,
+            next_check_at: Some(t0),
+            expires_at: None,
+            actor: "assistant".into(),
+            now: Some(t0),
+        })
+        .await
+        .unwrap();
+    assert_eq!(inherited.causal_depth, 2);
+    assert_eq!(inherited.root_correlation_id, "root-depth-chain");
+
+    // Triggering the depth-2 watch admits a wake input with causal_depth=3 and the inherited root!
+    let pass1 = engine.run_once().await.unwrap();
+    assert_eq!(pass1.triggers_emitted, 1);
+    assert_eq!(pass1.wake_storms_blocked, 0);
+
+    let mut pg_cfg = tokio_postgres::Config::new();
+    pg_cfg.host(&cfg.host).dbname(&cfg.dbname).user(&cfg.user);
+    let (sql_client, conn) = pg_cfg.connect(tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let wake_rows = sql_client
+        .query(
+            "SELECT input_id, root_correlation_id, causal_depth \
+             FROM qm.desk_inputs \
+             WHERE input_id LIKE 'wake-%' \
+             ORDER BY admitted_at ASC",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(wake_rows.len(), 1);
+    assert_eq!(wake_rows[0].get::<_, String>(1), "root-depth-chain");
+    assert_eq!(wake_rows[0].get::<_, i32>(2), 3);
+
+    // 3. Arm a watch with stored causal_depth=4 under the same root.
+    //    Triggering it MUST trip the wake-storm circuit breaker:
+    //    - zero new automated wakes admitted
+    //    - watch.wake_storm_blocked event recorded
+    //    - exactly ONE open operator decision recorded!
+    let depth4 = writer
+        .arm_watch(&qm_store::CreateWatchInput {
+            label: "Depth-4 storm watch".into(),
+            probe_kind: qm_core::WatchProbeKind::Http,
+            probe_spec_json: json!({ "url": "https://example.invalid/ok", "expect_status": 200 }),
+            on_trigger: qm_core::WatchOnTrigger::WakeAssistant,
+            interval_secs: 60,
+            max_triggers: Some(1),
+            wake_window: None,
+            initial_cursor: None,
+            task_id: None,
+            source_turn_id: None,
+            root_correlation_id: "root-depth-chain".into(),
+            causal_depth: Some(4),
+            next_check_at: Some(t0),
+            expires_at: None,
+            actor: "assistant".into(),
+            now: Some(t0),
+        })
+        .await
+        .unwrap();
+    assert_eq!(depth4.causal_depth, 4);
+
+    let pass2 = engine.run_once().await.unwrap();
+    assert_eq!(pass2.triggers_emitted, 1);
+    assert_eq!(pass2.wake_storms_blocked, 1);
+
+    // Still only the 1 wake from depth-2 -> depth-3; depth-4 did NOT admit another wake.
+    let wake_count_after: i64 = sql_client
+        .query_one(
+            "SELECT COUNT(*) FROM qm.desk_inputs WHERE input_id LIKE 'wake-%'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(wake_count_after, 1);
+
+    // Wake-storm event recorded in qm.events.
+    let trip_events: i64 = sql_client
+        .query_one(
+            "SELECT COUNT(*) FROM qm.events WHERE kind = 'watch.wake_storm_blocked' AND entity_id = $1",
+            &[&depth4.watch_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(trip_events, 1);
+
+    // Exactly one open operator decision created for this wake-storm trip.
+    let decisions = reader.list_decisions(false, None, 50).await.unwrap();
+    let storm_decisions: Vec<_> = decisions
+        .iter()
+        .filter(|d| d.subject == format!("wake-storm:{}", depth4.watch_id))
+        .collect();
+    assert_eq!(storm_decisions.len(), 1);
+}
+
+#[tokio::test]
+async fn notification_cooldown_hold_defers_deadline_and_prevents_50ms_busy_loop() {
+    let Some(pg) = EphemeralPg::start("cooldown", "notification_cooldown_wakeup") else {
+        return;
+    };
+    let cfg = pg.connect_config();
+    let unchecked = WriteStore::connect_unchecked(cfg.clone()).await.unwrap();
+    unchecked.migrate().await.unwrap();
+    let writer = WriteStore::connect(cfg.clone()).await.unwrap();
+    let reader = Store::connect(cfg.clone()).await.unwrap();
+
+    let t0 = parse_rfc3339_utc("2026-12-26T14:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(t0));
+    let notify_runner = Arc::new(RecordingNotifyRunner {
+        calls: StdMutex::new(Vec::new()),
+    });
+    let notifier = NotificationDispatcher::with_clock(
+        writer.clone(),
+        DesktopNotifier::with_runner("notify-send", "https://desk.example", notify_runner.clone()),
+        WebPushNotifier::new(
+            None,
+            Arc::new(RecordingWebPush {
+                sent: StdMutex::new(Vec::new()),
+            }),
+        ),
+        NotificationDispatcherConfig {
+            cooldown_secs: 60,
+            quiet_hours: None,
+            ..Default::default()
+        },
+        clock.clone(),
+    );
+
+    // 1. First notification at t0 dispatches immediately and starts the 60s cooldown.
+    notifier
+        .enqueue(
+            "watch:wtc-1",
+            NotificationCategory::Watch,
+            NotificationUrgency::Normal,
+            "First alert",
+            "body 1",
+            "/desk",
+            None,
+        )
+        .await
+        .unwrap();
+    let r0 = notifier.flush_due(t0).await.unwrap();
+    assert_eq!(r0.submitted, 1);
+    assert!(!r0.held_cooldown);
+
+    // 2. Second notification at t1 = t0 + 10s is held by cooldown (50s remaining).
+    let t1 = t0 + Duration::from_secs(10);
+    clock.set(t1);
+    notifier
+        .enqueue(
+            "watch:wtc-2",
+            NotificationCategory::Watch,
+            NotificationUrgency::Normal,
+            "Second alert",
+            "body 2",
+            "/desk",
+            None,
+        )
+        .await
+        .unwrap();
+    let r1 = notifier.flush_due(t1).await.unwrap();
+    assert!(r1.held_cooldown);
+    assert_eq!(r1.submitted, 0);
+
+    // 3. Upcoming deadlines MUST NOT contain a past deadline; next wakeup must be ~50s (well above 50ms) and <= cooldown end!
+    let deadlines = reader
+        .upcoming_reconcile_deadlines(Duration::from_secs(3600))
+        .await
+        .unwrap();
+    assert!(
+        !deadlines.is_empty(),
+        "expected a scheduled notification deadline for cooldown end"
+    );
+    for d in &deadlines {
+        assert!(
+            d.due_at > t1,
+            "no past deadline may remain for a cooldown-held episode: {d:?}"
+        );
+    }
+    let cooldown_end = truncate_to_micros(t0 + Duration::from_secs(60));
+    let (wait_dur, next_deadline) = compute_next_wakeup(&deadlines, t1, Duration::from_secs(300));
+    assert!(
+        wait_dur > Duration::from_secs(1),
+        "wakeup after cooldown hold must be well above 50ms, got {wait_dur:?}"
+    );
+    assert!(
+        wait_dur <= Duration::from_secs(50),
+        "wakeup must be no later than cooldown end (50s remaining), got {wait_dur:?}"
+    );
+    assert_eq!(next_deadline.unwrap().due_at, cooldown_end);
+
+    // 4. Once cooldown elapses at t0 + 60s, flush_due dispatches the held episode!
+    let t2 = t0 + Duration::from_secs(60);
+    clock.set(t2);
+    let r2 = notifier.flush_due(t2).await.unwrap();
+    assert!(!r2.held_cooldown);
+    assert_eq!(r2.submitted, 1);
+    assert_eq!(notify_runner.calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn fast_path_watch_list_returns_active_watches_from_store() {
+    let Some(pg) = EphemeralPg::start("fpwatch", "fast_path_watch_list") else {
+        return;
+    };
+    let cfg = pg.connect_config();
+    let unchecked = WriteStore::connect_unchecked(cfg.clone()).await.unwrap();
+    unchecked.migrate().await.unwrap();
+    let writer = WriteStore::connect(cfg.clone()).await.unwrap();
+
+    let fake_runner = Arc::new(FakeAssistantRunner {
+        prompts: StdMutex::new(Vec::new()),
+    });
+    let coord = TurnCoordinator::start(
+        writer.clone(),
+        fake_runner.clone(),
+        AssistantConfig::default(),
+    )
+    .await
+    .unwrap();
+
+    // 1. With no watches armed, `watch list` fast path reports "No active watches." (zero LLM calls).
+    let res1 = coord
+        .admit_message(AdmitMessageRequest {
+            input_id: "inp-fp-watches-empty".into(),
+            client_id: "test".into(),
+            source: InputSource::Operator,
+            mode: InputMode::Normal,
+            text: "watch list".into(),
+            reply_to: None,
+            attachment_ids: Vec::new(),
+            causation_event_id: None,
+            root_correlation_id: "inp-fp-watches-empty".into(),
+            causal_depth: 0,
+        })
+        .await
+        .unwrap();
+    assert!(res1.fast_path);
+
+    let mut reply1 = String::new();
+    for _ in 0..40 {
+        let turns = writer
+            .list_recent_desk_turns(&coord.thread().thread_id, 5)
+            .await
+            .unwrap();
+        if let Some(t) = turns
+            .iter()
+            .find(|t| !t.assistant_text.is_empty() && t.runner_kind == RunnerKind::FastPath)
+        {
+            reply1 = t.assistant_text.clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(reply1, "No active watches.");
+    assert!(fake_runner.prompts.lock().unwrap().is_empty());
+
+    // 2. Arm one active watch and one canceled watch; `watches` fast path lists only the active one!
+    let active = writer
+        .arm_watch(&qm_store::CreateWatchInput {
+            label: "Deploy health check".into(),
+            probe_kind: qm_core::WatchProbeKind::Http,
+            probe_spec_json: json!({ "url": "https://93.184.216.34/health", "expect_status": 200 }),
+            on_trigger: qm_core::WatchOnTrigger::NotifyOnly,
+            interval_secs: 120,
+            max_triggers: Some(1),
+            wake_window: None,
+            initial_cursor: None,
+            task_id: None,
+            source_turn_id: None,
+            root_correlation_id: "root-fp".into(),
+            causal_depth: None,
+            next_check_at: None,
+            expires_at: None,
+            actor: "test".into(),
+            now: None,
+        })
+        .await
+        .unwrap();
+    let canceled = writer
+        .arm_watch(&qm_store::CreateWatchInput {
+            label: "Old canceled watch".into(),
+            probe_kind: qm_core::WatchProbeKind::Http,
+            probe_spec_json: json!({ "url": "https://93.184.216.34/old", "expect_status": 200 }),
+            on_trigger: qm_core::WatchOnTrigger::NotifyOnly,
+            interval_secs: 120,
+            max_triggers: Some(1),
+            wake_window: None,
+            initial_cursor: None,
+            task_id: None,
+            source_turn_id: None,
+            root_correlation_id: "root-fp-2".into(),
+            causal_depth: None,
+            next_check_at: None,
+            expires_at: None,
+            actor: "test".into(),
+            now: None,
+        })
+        .await
+        .unwrap();
+    writer
+        .cancel_watch(&canceled.watch_id, "done", "test", None)
+        .await
+        .unwrap();
+
+    let res2 = coord
+        .admit_message(AdmitMessageRequest {
+            input_id: "inp-fp-watches-list".into(),
+            client_id: "test".into(),
+            source: InputSource::Operator,
+            mode: InputMode::Normal,
+            text: "watch list".into(),
+            reply_to: None,
+            attachment_ids: Vec::new(),
+            causation_event_id: None,
+            root_correlation_id: "inp-fp-watches-list".into(),
+            causal_depth: 0,
+        })
+        .await
+        .unwrap();
+    assert!(res2.fast_path);
+
+    let mut reply2 = String::new();
+    for _ in 0..40 {
+        let turns = writer
+            .list_recent_desk_turns(&coord.thread().thread_id, 5)
+            .await
+            .unwrap();
+        if let Some(t) = turns.iter().find(|t| {
+            t.runner_kind == RunnerKind::FastPath && t.assistant_text.contains(&active.watch_id)
+        }) {
+            reply2 = t.assistant_text.clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        reply2.contains(&active.watch_id) && reply2.contains("Deploy health check"),
+        "expected active watch in fast-path reply, got {reply2:?}"
+    );
+    assert!(
+        !reply2.contains(&canceled.watch_id),
+        "terminal watch must not appear in active watch list, got {reply2:?}"
+    );
+    assert!(fake_runner.prompts.lock().unwrap().is_empty());
 }

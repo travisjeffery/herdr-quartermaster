@@ -738,6 +738,62 @@ impl WriteStore {
         Ok(updated)
     }
 
+    /// Defers due non-critical notification episodes (`detected` or retryable `failed`)
+    /// whose `next_retry_at` is earlier than `until` so cooldown holds never leave a
+    /// past deadline that would spin the scheduler loop.
+    pub async fn defer_notifications_for_cooldown(
+        &self,
+        until: SystemTime,
+        now: SystemTime,
+    ) -> Result<u64, StoreError> {
+        let until = truncate_to_micros(until);
+        let now = truncate_to_micros(now);
+        let client = self.get_conn().await?;
+        let n = client
+            .execute(
+                "UPDATE qm.notification_episodes \
+                 SET next_retry_at = $1, updated_at = $2 \
+                 WHERE state IN ('detected','failed') \
+                   AND urgency <> 'critical' \
+                   AND attempts < $3 \
+                   AND (next_retry_at IS NULL OR next_retry_at < $1)",
+                &[&until, &now, &MAX_NOTIFY_RETRIES],
+            )
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "defer notifications for cooldown",
+                source,
+            })?;
+        Ok(n)
+    }
+
+    /// Moves any due `detected`/`failed` episodes into `held_quiet` until quiet hours end
+    /// so no past `next_retry_at` remains during quiet hours.
+    pub async fn hold_due_notifications_for_quiet_hours(
+        &self,
+        until: SystemTime,
+        now: SystemTime,
+    ) -> Result<u64, StoreError> {
+        let until = truncate_to_micros(until);
+        let now = truncate_to_micros(now);
+        let client = self.get_conn().await?;
+        let n = client
+            .execute(
+                "UPDATE qm.notification_episodes \
+                 SET state = 'held_quiet', next_retry_at = $1, updated_at = $2 \
+                 WHERE state IN ('detected','failed') \
+                   AND attempts < $3 \
+                   AND (next_retry_at IS NULL OR next_retry_at <= $2)",
+                &[&until, &now, &MAX_NOTIFY_RETRIES],
+            )
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "hold due notifications for quiet hours",
+                source,
+            })?;
+        Ok(n)
+    }
+
     /// Crash-recovery helper: marks any orphaned `attempting` episodes as `unknown`
     /// (never blindly retrying ambiguous outcomes after a supervisor restart).
     pub async fn recover_attempting_notifications(
@@ -774,11 +830,9 @@ impl WriteStore {
                 "device_name must be 1..=128 bytes".into(),
             )));
         }
-        if endpoint.is_empty()
-            || (!endpoint.starts_with("https://") && !endpoint.starts_with("http://"))
-        {
+        if endpoint.is_empty() || !endpoint.starts_with("https://") {
             return Err(StoreError::Domain(DomainError::InvalidInput(
-                "push subscription endpoint must be an http(s) URL".into(),
+                "push subscription endpoint must be an https URL".into(),
             )));
         }
         if p256dh.is_empty() || auth_secret.is_empty() {

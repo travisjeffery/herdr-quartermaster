@@ -25,7 +25,10 @@ use serde_json::Value;
 
 pub use github::{GhPrProbe, GhReleaseProbe, GhRunProbe};
 pub use gmail::GmailQueryProbe;
-pub use http::{CommandHttpTransport, HttpProbe, HttpResponse, HttpTransport};
+pub use http::{
+    check_public_ip, validate_public_url, CommandHttpTransport, HostResolver, HttpProbe,
+    HttpResponse, HttpTransport, SystemHostResolver, ValidatedPublicUrl,
+};
 pub use linear::LinearIssueProbe;
 pub use slack::SlackThreadProbe;
 pub use task::{CronRoutineProbe, TaskStateProbe};
@@ -177,6 +180,7 @@ mod tests {
             task_id: None,
             source_turn_id: None,
             root_correlation_id: "root-test".into(),
+            causal_depth: 0,
             next_check_at: "2026-12-26T10:00:00Z".into(),
             snoozed_until: None,
             expires_at: None,

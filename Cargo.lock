@@ -2065,6 +2065,7 @@ dependencies = [
  "qm-assistant",
  "qm-core",
  "qm-herdr",
+ "qm-orchestrator",
  "qm-store",
  "serde",
  "serde_json",

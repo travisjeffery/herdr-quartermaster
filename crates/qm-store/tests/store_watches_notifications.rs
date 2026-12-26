@@ -408,6 +408,7 @@ async fn migration_0009_watches_notifications_deadlines_and_dedupe_lifecycle() {
             task_id: Some(task.id.clone()),
             source_turn_id: None,
             root_correlation_id: "root-watch-1".into(),
+            causal_depth: None,
             next_check_at: Some(t0),
             expires_at: Some(t0 + Duration::from_secs(6 * 3600)),
             actor: "test".into(),

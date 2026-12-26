@@ -29,6 +29,7 @@ qm-herdr = { path = "../qm-herdr" }
 
 [dev-dependencies]
 p256 = "0.14"
+qm-orchestrator = { path = "../qm-orchestrator" }
 tokio-postgres.workspace = true
 
 [[bin]]

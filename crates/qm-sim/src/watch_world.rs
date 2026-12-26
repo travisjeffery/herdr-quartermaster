@@ -177,6 +177,7 @@ impl SimWatchWorld {
                         None
                     };
                     let root = format!("root-{}", root_idx % 4);
+                    let depth = causal_depth.clamp(0, 6);
                     if let Ok(tr) = arm_watch(
                         ArmWatchCommand {
                             watch_id: wid.clone(),
@@ -191,13 +192,13 @@ impl SimWatchWorld {
                             task_id: None,
                             source_turn_id: None,
                             root_correlation_id: root,
+                            causal_depth: depth,
                             next_check_at: Some(now),
                             expires_at,
                         },
                         now,
                     ) {
-                        self.watch_causal_depths
-                            .insert(wid, causal_depth.clamp(0, 6));
+                        self.watch_causal_depths.insert(wid, depth);
                         self.watches.push(tr.watch);
                     }
                 }

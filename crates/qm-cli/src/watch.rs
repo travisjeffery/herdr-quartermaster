@@ -21,7 +21,7 @@ pub enum WatchCommand {
         /// Probe spec JSON object (e.g. '{"repo":"o/r","pr":42}' or '{"cron":"*/5 * * * *","prompt":"check"}')
         #[arg(long)]
         spec: String,
-        /// Trigger action: notify_only, wake_assistant (default), wake_worker, dispatch_routine
+        /// Trigger action: notify_only, wake_assistant (default), dispatch_routine (wake_worker is not yet implemented)
         #[arg(long, default_value = "wake_assistant")]
         on_trigger: String,
         /// Poll interval in seconds (>= 30, default 300)
@@ -39,6 +39,15 @@ pub enum WatchCommand {
         /// Optional linked Quartermaster task ID
         #[arg(long)]
         task_id: Option<String>,
+        /// Optional originating desk turn ID (inherits causal_depth and root_correlation_id)
+        #[arg(long)]
+        source_turn_id: Option<String>,
+        /// Optional causal root correlation ID
+        #[arg(long)]
+        root_correlation_id: Option<String>,
+        /// Optional explicit causal depth (>= 0)
+        #[arg(long)]
+        causal_depth: Option<i32>,
         /// Override local Unix control socket path
         #[arg(long)]
         socket: Option<PathBuf>,
@@ -113,6 +122,9 @@ pub async fn execute_watch_command(
             ttl,
             wake_window,
             task_id,
+            source_turn_id,
+            root_correlation_id,
+            causal_depth,
             socket,
         } => {
             let sock = resolve_desk_socket(socket.as_deref());
@@ -131,6 +143,9 @@ pub async fn execute_watch_command(
                 "expires_at": ttl,
                 "wake_window": wake_window_val,
                 "task_id": task_id,
+                "source_turn_id": source_turn_id,
+                "root_correlation_id": root_correlation_id,
+                "causal_depth": causal_depth,
             });
             let (status, val) = unix_http_json(&sock, "POST", "/v1/watches", Some(&body)).await?;
             ensure_ok(status, &val)?;

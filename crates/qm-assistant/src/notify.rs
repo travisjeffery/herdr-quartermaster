@@ -27,10 +27,10 @@ use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::pkcs8::DecodePrivateKey;
 use p256::{PublicKey, SecretKey};
 use qm_core::{
-    coalesce_notification_batch, Clock, CoalescedNotificationBatch, NotificationCategory,
-    NotificationCommand, NotificationEpisode, NotificationState, NotificationUrgency,
-    PushSubscriptionRecord, QuietHoursConfig, SystemClock, DEFAULT_NOTIFY_COOLDOWN_SECS,
-    MAX_COALESCED_NOTIFY_ITEMS,
+    coalesce_notification_batch, truncate_to_micros, Clock, CoalescedNotificationBatch,
+    NotificationCategory, NotificationCommand, NotificationEpisode, NotificationState,
+    NotificationUrgency, PushSubscriptionRecord, QuietHoursConfig, SystemClock,
+    DEFAULT_NOTIFY_COOLDOWN_SECS, MAX_COALESCED_NOTIFY_ITEMS,
 };
 use qm_store::{EnqueueNotificationInput, StoreError, WriteStore};
 use serde_json::json;
@@ -39,6 +39,7 @@ use tokio::sync::Mutex;
 use url::Url;
 
 use crate::connectors::{CommandRunner, TokioCommandRunner, ZeroizedSecret};
+use crate::probes::{validate_public_url, HostResolver, SystemHostResolver};
 use crate::runner::redact_secrets;
 
 const B64URL: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -370,16 +371,25 @@ pub trait WebPushTransport: Send + Sync {
 }
 
 /// Production Web Push transport invoking `curl` with headers passed via stdin
-/// (`-K -`) so VAPID JWTs never appear in process command lines.
+/// (`-K -`) so VAPID JWTs never appear in process command lines, and validating
+/// the push endpoint against SSRF rules (HTTPS only, public IPs only, no redirects).
 #[derive(Clone)]
 pub struct CurlWebPushTransport {
     curl_bin: String,
+    resolver: Arc<dyn HostResolver>,
 }
 
 impl Default for CurlWebPushTransport {
     fn default() -> Self {
+        Self::with_resolver("curl", Arc::new(SystemHostResolver))
+    }
+}
+
+impl CurlWebPushTransport {
+    pub fn with_resolver(curl_bin: impl Into<String>, resolver: Arc<dyn HostResolver>) -> Self {
         Self {
-            curl_bin: "curl".to_string(),
+            curl_bin: curl_bin.into(),
+            resolver,
         }
     }
 }
@@ -390,11 +400,11 @@ impl WebPushTransport for CurlWebPushTransport {
         use tokio::io::AsyncWriteExt;
         use tokio::process::Command;
 
-        if !req.endpoint.starts_with("https://") && !req.endpoint.starts_with("http://") {
-            return DeliveryOutcome::Failed {
-                reason: "invalid push endpoint scheme".into(),
-            };
-        }
+        let validated = match validate_public_url(&req.endpoint, true, self.resolver.as_ref()).await
+        {
+            Ok(v) => v,
+            Err(reason) => return DeliveryOutcome::Failed { reason },
+        };
 
         let tmp_path = std::env::temp_dir().join(format!(
             "qm-webpush-{}-{}.bin",
@@ -407,21 +417,36 @@ impl WebPushTransport for CurlWebPushTransport {
             };
         }
 
+        let max_time = WEB_PUSH_TIMEOUT.as_secs().to_string();
+        let data_arg = format!("@{}", tmp_path.display());
+        let mut args = vec![
+            "-sS".to_string(),
+            "--proto".to_string(),
+            "=https".to_string(),
+            "--max-redirs".to_string(),
+            "0".to_string(),
+            "--max-time".to_string(),
+            max_time,
+        ];
+        if let Some(resolve_arg) = validated.curl_resolve_arg() {
+            args.push("--resolve".to_string());
+            args.push(resolve_arg);
+        }
+        args.extend([
+            "-K".to_string(),
+            "-".to_string(),
+            "-X".to_string(),
+            "POST".to_string(),
+            "--data-binary".to_string(),
+            data_arg,
+            "-w".to_string(),
+            "\n%{http_code}".to_string(),
+            "--".to_string(),
+            validated.url.to_string(),
+        ]);
+
         let mut child = match Command::new(&self.curl_bin)
-            .args([
-                "-sS",
-                "--max-time",
-                &WEB_PUSH_TIMEOUT.as_secs().to_string(),
-                "-K",
-                "-",
-                "-X",
-                "POST",
-                "--data-binary",
-                &format!("@{}", tmp_path.display()),
-                "-w",
-                "\n%{http_code}",
-                &req.endpoint,
-            ])
+            .args(&args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -739,11 +764,19 @@ impl NotificationDispatcher {
     /// Releases any `held_quiet` episodes whose quiet hours ended, respects
     /// cooldown batching, and dispatches one coalesced batch across desktop + Web Push.
     pub async fn flush_due(&self, now: SystemTime) -> Result<NotifyFlushReport, StoreError> {
+        let now = truncate_to_micros(now);
         let mut report = NotifyFlushReport::default();
 
-        // 1. If currently in quiet hours, never fire anything (Invariant I6).
+        // 1. If currently in quiet hours, never fire anything (Invariant I6),
+        //    and move any due episodes to `held_quiet` until quiet-hours end so
+        //    no past deadline spins the scheduler loop.
         if let Some(ref qh) = self.config.quiet_hours {
             if qh.contains(now) {
+                let end = truncate_to_micros(qh.next_window_end(now));
+                let _ = self
+                    .store
+                    .hold_due_notifications_for_quiet_hours(end, now)
+                    .await?;
                 return Ok(report);
             }
         }
@@ -759,14 +792,22 @@ impl NotificationDispatcher {
         }
 
         // 4. Enforce 60s coalescing cooldown unless a Critical episode is present.
+        //    Defer held episodes' `next_retry_at` to `last_dispatch_at + cooldown`
+        //    so `upcoming_reconcile_deadlines` sleeps until cooldown end instead of
+        //    spinning at 50ms.
         let has_critical = due
             .iter()
             .any(|e| e.urgency == NotificationUrgency::Critical);
         if !has_critical && self.config.cooldown_secs > 0 {
             let last = *self.last_dispatch_at.lock().await;
             if let Some(prev) = last {
-                let elapsed = now.duration_since(prev).unwrap_or_default();
-                if elapsed < Duration::from_secs(self.config.cooldown_secs) {
+                let cooldown_end =
+                    truncate_to_micros(prev) + Duration::from_secs(self.config.cooldown_secs);
+                if now < cooldown_end {
+                    let _ = self
+                        .store
+                        .defer_notifications_for_cooldown(cooldown_end, now)
+                        .await?;
                     report.held_cooldown = true;
                     return Ok(report);
                 }

@@ -276,6 +276,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         watch_engine: Some(watch_engine),
         watch_control: Some(watch_control),
         notifier: Some(notifier),
+        host_resolver: None,
         reader,
         writer,
         auth,

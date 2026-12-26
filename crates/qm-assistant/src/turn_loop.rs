@@ -19,7 +19,7 @@ use qm_core::{
 };
 use qm_store::{
     AdmitDeskInputRequest, CompleteDeskTurnRequest, ReconcileDeskInputResult, StartDeskTurnRequest,
-    StoreError, WriteStore,
+    StoreError, WatchListFilter, WriteStore,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -828,9 +828,40 @@ impl TurnCoordinator {
                     Err(e) => format!("Failed to answer {target_id}: {e}"),
                 }
             }
-            FastPathCommand::WatchList => {
-                "No active watches (watch engine is scheduled for Sprint 3).".to_string()
-            }
+            FastPathCommand::WatchList => match self
+                .store
+                .list_watches(&WatchListFilter {
+                    include_terminal: false,
+                    limit: 50,
+                    ..Default::default()
+                })
+                .await
+            {
+                Ok(watches) if watches.is_empty() => "No active watches.".to_string(),
+                Ok(watches) => {
+                    let mut lines = Vec::with_capacity(watches.len() + 1);
+                    lines.push(format!("Active watches ({}):", watches.len()));
+                    for w in watches {
+                        let exp = w
+                            .expires_at
+                            .as_deref()
+                            .map(|e| format!(" ttl={e}"))
+                            .unwrap_or_default();
+                        lines.push(format!(
+                            "- {} [{} / {}] triggers={} next={}{} — {}",
+                            w.watch_id,
+                            w.state,
+                            w.probe_kind,
+                            w.trigger_count,
+                            w.next_check_at,
+                            exp,
+                            w.label
+                        ));
+                    }
+                    lines.join("\n")
+                }
+                Err(e) => format!("Failed to list active watches: {e}"),
+            },
             FastPathCommand::Approve { draft_id } => {
                 format!(
                     "Refused fast-path approve for {draft_id}: elevated approval gate is required (approve in the Approvals view or via `quartermaster-rs draft approve`)."

@@ -49,9 +49,10 @@ pub use policy::{
     ToolPolicyInterceptor, DRAFT_PROPOSAL_FENCE_TAG,
 };
 pub use probes::{
-    CommandHttpTransport, CronRoutineProbe, GhPrProbe, GhReleaseProbe, GhRunProbe, GmailQueryProbe,
-    HttpProbe, HttpResponse, HttpTransport, LinearIssueProbe, ProbeRegistry, ProbeResult,
-    SlackThreadProbe, TaskStateProbe, WatchProbe,
+    check_public_ip, validate_public_url, CommandHttpTransport, CronRoutineProbe, GhPrProbe,
+    GhReleaseProbe, GhRunProbe, GmailQueryProbe, HostResolver, HttpProbe, HttpResponse,
+    HttpTransport, LinearIssueProbe, ProbeRegistry, ProbeResult, SlackThreadProbe,
+    SystemHostResolver, TaskStateProbe, ValidatedPublicUrl, WatchProbe,
 };
 pub use runner::{
     read_proc_start_time_ticks, redact_secrets, AssistantRunner, RunnerError, RunnerEvent,

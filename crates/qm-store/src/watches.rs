@@ -47,7 +47,7 @@ const SELECT_WATCH_COLS: &str = "\
     watch_id, label, probe_kind, probe_spec_json::text, state, on_trigger, \
     interval_secs, max_triggers, trigger_count, wake_window_json::text, \
     cursor_json::text, eval_fencing, consecutive_failures, last_error, \
-    task_id, source_turn_id, root_correlation_id, \
+    task_id, source_turn_id, root_correlation_id, causal_depth, \
     next_check_at, snoozed_until, expires_at, last_checked_at, last_triggered_at, \
     created_at, updated_at";
 
@@ -74,6 +74,7 @@ pub struct CreateWatchInput {
     pub task_id: Option<String>,
     pub source_turn_id: Option<String>,
     pub root_correlation_id: String,
+    pub causal_depth: Option<i32>,
     pub next_check_at: Option<SystemTime>,
     pub expires_at: Option<SystemTime>,
     pub actor: String,
@@ -147,13 +148,13 @@ fn scan_watch(row: &Row) -> Result<(WatchRecord, WatchAggregate), StoreError> {
     let cursor_json: Value = serde_json::from_str(&cursor_text)
         .map_err(|e| StoreError::Domain(DomainError::InvalidInput(e.to_string())))?;
 
-    let next_check_at: SystemTime = row.get(17);
-    let snoozed_until: Option<SystemTime> = row.get(18);
-    let expires_at: Option<SystemTime> = row.get(19);
-    let last_checked_at: Option<SystemTime> = row.get(20);
-    let last_triggered_at: Option<SystemTime> = row.get(21);
-    let created_at: SystemTime = row.get(22);
-    let updated_at: SystemTime = row.get(23);
+    let next_check_at: SystemTime = row.get(18);
+    let snoozed_until: Option<SystemTime> = row.get(19);
+    let expires_at: Option<SystemTime> = row.get(20);
+    let last_checked_at: Option<SystemTime> = row.get(21);
+    let last_triggered_at: Option<SystemTime> = row.get(22);
+    let created_at: SystemTime = row.get(23);
+    let updated_at: SystemTime = row.get(24);
 
     let record = WatchRecord {
         watch_id: row.get(0),
@@ -173,6 +174,7 @@ fn scan_watch(row: &Row) -> Result<(WatchRecord, WatchAggregate), StoreError> {
         task_id: row.get(14),
         source_turn_id: row.get(15),
         root_correlation_id: row.get(16),
+        causal_depth: row.get(17),
         next_check_at: format_system_time_rfc3339(next_check_at),
         snoozed_until: snoozed_until.map(format_system_time_rfc3339),
         expires_at: expires_at.map(format_system_time_rfc3339),
@@ -200,6 +202,7 @@ fn scan_watch(row: &Row) -> Result<(WatchRecord, WatchAggregate), StoreError> {
         task_id: record.task_id.clone(),
         source_turn_id: record.source_turn_id.clone(),
         root_correlation_id: record.root_correlation_id.clone(),
+        causal_depth: record.causal_depth,
         next_check_at: truncate_to_micros(next_check_at),
         snoozed_until: snoozed_until.map(truncate_to_micros),
         expires_at: expires_at.map(truncate_to_micros),
@@ -612,6 +615,47 @@ impl WriteStore {
             }
         }
 
+        let mut client = self.get_conn().await?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "begin arm_watch tx",
+                source,
+            })?;
+
+        let mut root_correlation_id = input.root_correlation_id.trim().to_string();
+        let mut causal_depth = input.causal_depth.unwrap_or(0);
+        if let Some(ref turn_id) = input.source_turn_id {
+            let turn_row = tx
+                .query_opt(
+                    "SELECT root_correlation_id, causal_depth FROM qm.desk_turns WHERE turn_id = $1",
+                    &[turn_id],
+                )
+                .await
+                .map_err(|source| StoreError::Query {
+                    context: "lookup source_turn_id provenance",
+                    source,
+                })?
+                .ok_or_else(|| StoreError::NotFound(format!("source turn {turn_id} not found")))?;
+            let turn_root: String = turn_row.get(0);
+            let turn_depth: i32 = turn_row.get(1);
+            if root_correlation_id.is_empty() {
+                root_correlation_id = if !turn_root.trim().is_empty() {
+                    turn_root.trim().to_string()
+                } else {
+                    turn_id.clone()
+                };
+            }
+            causal_depth = match input.causal_depth {
+                Some(explicit) if explicit < 0 => explicit,
+                Some(explicit) => explicit.max(turn_depth),
+                None => turn_depth,
+            };
+        }
+
         let tr = arm_watch(
             ArmWatchCommand {
                 watch_id,
@@ -625,24 +669,14 @@ impl WriteStore {
                 initial_cursor: input.initial_cursor.clone(),
                 task_id: input.task_id.clone(),
                 source_turn_id: input.source_turn_id.clone(),
-                root_correlation_id: input.root_correlation_id.clone(),
+                root_correlation_id,
+                causal_depth,
                 next_check_at: input.next_check_at.map(truncate_to_micros),
                 expires_at: input.expires_at.map(truncate_to_micros),
             },
             now,
         )?;
         let w = &tr.watch;
-
-        let mut client = self.get_conn().await?;
-        let tx = client
-            .build_transaction()
-            .isolation_level(IsolationLevel::ReadCommitted)
-            .start()
-            .await
-            .map_err(|source| StoreError::Query {
-                context: "begin arm_watch tx",
-                source,
-            })?;
 
         let spec_str = serde_json::to_string(&w.probe_spec_json)
             .map_err(|e| StoreError::Domain(DomainError::InvalidInput(e.to_string())))?;
@@ -660,14 +694,14 @@ impl WriteStore {
                  watch_id, label, probe_kind, probe_spec_json, state, on_trigger, \
                  interval_secs, max_triggers, trigger_count, wake_window_json, \
                  cursor_json, eval_fencing, consecutive_failures, last_error, \
-                 task_id, source_turn_id, root_correlation_id, \
+                 task_id, source_turn_id, root_correlation_id, causal_depth, \
                  next_check_at, snoozed_until, expires_at, created_at, updated_at \
              ) VALUES ( \
                  $1, $2, $3, $4::text::jsonb, $5, $6, \
                  $7, $8, $9, $10::text::jsonb, \
                  $11::text::jsonb, $12, $13, $14, \
-                 $15, $16, $17, \
-                 $18, $19, $20, $21, $21 \
+                 $15, $16, $17, $18, \
+                 $19, $20, $21, $22, $22 \
              ) RETURNING {SELECT_WATCH_COLS}"
         );
 
@@ -692,6 +726,7 @@ impl WriteStore {
                     &w.task_id,
                     &w.source_turn_id,
                     &w.root_correlation_id,
+                    &w.causal_depth,
                     &w.next_check_at,
                     &w.snoozed_until,
                     &w.expires_at,
@@ -1332,8 +1367,8 @@ impl WriteStore {
             );
             tx.execute(
                 "INSERT INTO qm.decisions ( \
-                     id, kind, task_id, subject, class, state, question, opened_at, updated_at \
-                 ) VALUES ($1, 'watch_wake_storm', NULL, $2, 3, 'open', $3, $4, $4)",
+                     id, kind, task_id, subject, class, state, question, opened_at \
+                 ) VALUES ($1, 'critical', NULL, $2, 3, 'open', $3, $4)",
                 &[&dec_id, &subject, &question, &now],
             )
             .await

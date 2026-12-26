@@ -1256,6 +1256,8 @@ pub struct WatchRecord {
     pub source_turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub root_correlation_id: String,
+    #[serde(default)]
+    pub causal_depth: i32,
     pub next_check_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snoozed_until: Option<String>,
@@ -1304,6 +1306,7 @@ pub struct WatchAggregate {
     pub task_id: Option<String>,
     pub source_turn_id: Option<String>,
     pub root_correlation_id: String,
+    pub causal_depth: i32,
     pub next_check_at: SystemTime,
     pub snoozed_until: Option<SystemTime>,
     pub expires_at: Option<SystemTime>,
@@ -1326,6 +1329,7 @@ pub struct ArmWatchCommand {
     pub task_id: Option<String>,
     pub source_turn_id: Option<String>,
     pub root_correlation_id: String,
+    pub causal_depth: i32,
     pub next_check_at: Option<SystemTime>,
     pub expires_at: Option<SystemTime>,
 }
@@ -1393,6 +1397,18 @@ pub fn arm_watch(
     if label.is_empty() || label.len() > MAX_WATCH_LABEL_BYTES {
         return Err(TransitionError::InvalidInput(format!(
             "watch label must be 1..={MAX_WATCH_LABEL_BYTES} bytes"
+        )));
+    }
+    if cmd.on_trigger == WatchOnTrigger::WakeWorker {
+        return Err(TransitionError::InvalidInput(
+            "on_trigger = wake_worker is not yet implemented; use wake_assistant, notify_only, or dispatch_routine"
+                .to_string(),
+        ));
+    }
+    if cmd.causal_depth < 0 {
+        return Err(TransitionError::InvalidInput(format!(
+            "watch causal_depth {} must be >= 0",
+            cmd.causal_depth
         )));
     }
     if cmd.interval_secs < MIN_WATCH_INTERVAL_SECS {
@@ -1466,6 +1482,7 @@ pub fn arm_watch(
         task_id: cmd.task_id,
         source_turn_id: cmd.source_turn_id,
         root_correlation_id: cmd.root_correlation_id,
+        causal_depth: cmd.causal_depth,
         next_check_at: computed_next_check,
         snoozed_until: None,
         expires_at: cmd.expires_at,
@@ -1534,7 +1551,7 @@ pub fn transition_watch(
         }
 
         // ---------------------------------------------------------------
-        // ConditionNotMet: Evaluating -> Armed
+        // ConditionNotMet: Evaluating -> Armed | Expired
         // ---------------------------------------------------------------
         (
             WatchState::Evaluating,
@@ -1545,6 +1562,9 @@ pub fn transition_watch(
             },
         ) => {
             require_eval_fencing(current, eval_fencing)?;
+            if current.expires_at.is_some_and(|exp| exp <= now) {
+                return Ok(expire_on_eval_completion(next, now));
+            }
             next.state = WatchState::Armed;
             next.consecutive_failures = 0;
             next.last_error.clear();
@@ -1562,7 +1582,7 @@ pub fn transition_watch(
         }
 
         // ---------------------------------------------------------------
-        // ConditionMet: Evaluating -> Triggered | CoolingDown | Snoozed
+        // ConditionMet: Evaluating -> Triggered | CoolingDown | Snoozed | Expired
         // ---------------------------------------------------------------
         (
             WatchState::Evaluating,
@@ -1574,6 +1594,9 @@ pub fn transition_watch(
             },
         ) => {
             require_eval_fencing(current, eval_fencing)?;
+            if current.expires_at.is_some_and(|exp| exp <= now) {
+                return Ok(expire_on_eval_completion(next, now));
+            }
             next.consecutive_failures = 0;
             next.last_error.clear();
             next.cursor_json = next_cursor;
@@ -1705,7 +1728,7 @@ pub fn transition_watch(
         }
 
         // ---------------------------------------------------------------
-        // ProbeError: Evaluating -> FailedBackoff
+        // ProbeError: Evaluating -> FailedBackoff | Expired
         // ---------------------------------------------------------------
         (
             WatchState::Evaluating,
@@ -1715,6 +1738,9 @@ pub fn transition_watch(
             },
         ) => {
             require_eval_fencing(current, eval_fencing)?;
+            if current.expires_at.is_some_and(|exp| exp <= now) {
+                return Ok(expire_on_eval_completion(next, now));
+            }
             let failures = current.consecutive_failures.saturating_add(1);
             let backoff = compute_watch_backoff_secs(current.interval_secs, failures);
             next.state = WatchState::FailedBackoff;
@@ -1821,6 +1847,19 @@ pub fn transition_watch(
             "cannot apply {cmd:?} to watch {} in state {state}",
             current.watch_id
         ))),
+    }
+}
+
+fn expire_on_eval_completion(mut next: WatchAggregate, now: SystemTime) -> WatchTransition {
+    next.state = WatchState::Expired;
+    next.snoozed_until = None;
+    next.last_checked_at = Some(now);
+    WatchTransition {
+        watch: next,
+        event_kind: Some(EVENT_WATCH_EXPIRED),
+        eval_outcome: Some(WatchEvalOutcome::Expired),
+        emit_trigger: false,
+        alert_operator_failures: false,
     }
 }
 
@@ -2329,6 +2368,7 @@ mod tests {
                 task_id: None,
                 source_turn_id: None,
                 root_correlation_id: "root-1".into(),
+                causal_depth: 0,
                 next_check_at: Some(t0),
                 expires_at: Some(t0 + Duration::from_secs(6 * 3600)),
             },
@@ -2404,6 +2444,163 @@ mod tests {
 
         // Triggered is terminal -> PollDue refused.
         assert!(transition_watch(&trig.watch, WatchCommand::PollDue, wake_t).is_err());
+    }
+
+    #[test]
+    fn watch_fsm_expires_on_evaluation_completion_after_ttl() {
+        let t0 = parse_rfc3339_utc("2026-12-26T10:00:00Z").unwrap();
+        let expires_at = t0 + Duration::from_secs(60);
+
+        let arm_and_lease = || {
+            let armed = arm_watch(
+                ArmWatchCommand {
+                    watch_id: "wtc-112233445566".into(),
+                    label: "Expiring probe".into(),
+                    probe_kind: WatchProbeKind::Http,
+                    probe_spec_json: json!({ "url": "https://93.184.216.34/health" }),
+                    on_trigger: WatchOnTrigger::WakeAssistant,
+                    interval_secs: 60,
+                    max_triggers: Some(1),
+                    wake_window: None,
+                    initial_cursor: None,
+                    task_id: None,
+                    source_turn_id: None,
+                    root_correlation_id: "root-exp".into(),
+                    causal_depth: 0,
+                    next_check_at: Some(t0),
+                    expires_at: Some(expires_at),
+                },
+                t0,
+            )
+            .unwrap()
+            .watch;
+            transition_watch(&armed, WatchCommand::PollDue, t0)
+                .unwrap()
+                .watch
+        };
+
+        // 1. ConditionMet completing at exact expires_at -> Expired, watch.expired, NO trigger!
+        let eval1 = arm_and_lease();
+        let tr1 = transition_watch(
+            &eval1,
+            WatchCommand::ConditionMet {
+                eval_fencing: 1,
+                next_cursor: json!({ "ok": true }),
+                snooze_payload: None,
+                next_check_override: None,
+            },
+            expires_at,
+        )
+        .unwrap();
+        assert_eq!(tr1.watch.state, WatchState::Expired);
+        assert_eq!(tr1.event_kind, Some(EVENT_WATCH_EXPIRED));
+        assert_eq!(tr1.eval_outcome, Some(WatchEvalOutcome::Expired));
+        assert!(!tr1.emit_trigger);
+        assert_eq!(tr1.watch.trigger_count, 0);
+
+        // 2. ConditionNotMet completing after expires_at -> Expired, watch.expired.
+        let eval2 = arm_and_lease();
+        let tr2 = transition_watch(
+            &eval2,
+            WatchCommand::ConditionNotMet {
+                eval_fencing: 1,
+                next_cursor: json!({}),
+                next_check_override: None,
+            },
+            expires_at + Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(tr2.watch.state, WatchState::Expired);
+        assert_eq!(tr2.event_kind, Some(EVENT_WATCH_EXPIRED));
+        assert_eq!(tr2.eval_outcome, Some(WatchEvalOutcome::Expired));
+        assert!(!tr2.emit_trigger);
+
+        // 3. ProbeError completing after expires_at -> Expired, no failure alert.
+        let mut eval3 = arm_and_lease();
+        eval3.consecutive_failures = WATCH_FAILURE_ALERT_THRESHOLD - 1;
+        let tr3 = transition_watch(
+            &eval3,
+            WatchCommand::ProbeError {
+                eval_fencing: 1,
+                error: "timeout".into(),
+            },
+            expires_at + Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(tr3.watch.state, WatchState::Expired);
+        assert_eq!(tr3.event_kind, Some(EVENT_WATCH_EXPIRED));
+        assert_eq!(tr3.eval_outcome, Some(WatchEvalOutcome::Expired));
+        assert!(!tr3.emit_trigger);
+        assert!(!tr3.alert_operator_failures);
+
+        // 4. Stale fencing is still rejected even when past expires_at.
+        let eval4 = arm_and_lease();
+        assert!(matches!(
+            transition_watch(
+                &eval4,
+                WatchCommand::ConditionMet {
+                    eval_fencing: 99,
+                    next_cursor: json!({}),
+                    snooze_payload: None,
+                    next_check_override: None,
+                },
+                expires_at + Duration::from_secs(5),
+            ),
+            Err(TransitionError::FencingMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn arm_watch_rejects_unimplemented_wake_worker_and_negative_causal_depth() {
+        let t0 = parse_rfc3339_utc("2026-12-26T10:00:00Z").unwrap();
+        let err = arm_watch(
+            ArmWatchCommand {
+                watch_id: "wtc-aabbccddeeff".into(),
+                label: "Worker watch".into(),
+                probe_kind: WatchProbeKind::Http,
+                probe_spec_json: json!({ "url": "https://93.184.216.34/health" }),
+                on_trigger: WatchOnTrigger::WakeWorker,
+                interval_secs: 60,
+                max_triggers: Some(1),
+                wake_window: None,
+                initial_cursor: None,
+                task_id: None,
+                source_turn_id: None,
+                root_correlation_id: String::new(),
+                causal_depth: 0,
+                next_check_at: Some(t0),
+                expires_at: None,
+            },
+            t0,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, TransitionError::InvalidInput(ref msg) if msg.contains("wake_worker")),
+            "expected clear wake_worker rejection, got {err:?}"
+        );
+
+        let neg_err = arm_watch(
+            ArmWatchCommand {
+                watch_id: "wtc-aabbccddeeff".into(),
+                label: "Bad depth".into(),
+                probe_kind: WatchProbeKind::Http,
+                probe_spec_json: json!({ "url": "https://93.184.216.34/health" }),
+                on_trigger: WatchOnTrigger::WakeAssistant,
+                interval_secs: 60,
+                max_triggers: Some(1),
+                wake_window: None,
+                initial_cursor: None,
+                task_id: None,
+                source_turn_id: None,
+                root_correlation_id: String::new(),
+                causal_depth: -1,
+                next_check_at: Some(t0),
+                expires_at: None,
+            },
+            t0,
+        )
+        .unwrap_err();
+        assert!(matches!(neg_err, TransitionError::InvalidInput(_)));
     }
 
     #[test]

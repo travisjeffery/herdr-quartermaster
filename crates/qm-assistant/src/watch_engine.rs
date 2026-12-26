@@ -667,7 +667,7 @@ impl WatchEngine {
         let root_corr = if watch.root_correlation_id.trim().is_empty() {
             watch.watch_id.clone()
         } else {
-            watch.root_correlation_id.clone()
+            watch.root_correlation_id.trim().to_string()
         };
 
         match watch.on_trigger {
@@ -687,21 +687,24 @@ impl WatchEngine {
                 false
             }
             WatchOnTrigger::WakeAssistant => {
-                // Invariant I4: check causal depth and per-root wake rate.
-                let parent_depth = watch
-                    .probe_spec_json
-                    .get("causal_depth")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0) as i32;
-                let recent_wakes = self
+                // Invariant I4: check persisted causal depth and per-root wake rate (fail closed on DB errors).
+                let parent_depth = watch.causal_depth;
+                let recent_wakes = match self
                     .store
                     .count_recent_wakes_for_root(&root_corr, now)
                     .await
-                    .unwrap_or(0);
-
-                match evaluate_wake_storm(parent_depth, recent_wakes) {
-                    WakeStormDecision::Tripped { reason, .. } => {
-                        let _ = self
+                {
+                    Ok(count) => count,
+                    Err(e) => {
+                        let reason = format!(
+                            "wake-storm rate lookup failed (failing closed): {}",
+                            redact_secrets(&e.to_string())
+                        );
+                        eprintln!(
+                            "watch_engine: blocking automated wake for {} (root={}): {}",
+                            watch.watch_id, root_corr, reason
+                        );
+                        if let Err(err) = self
                             .store
                             .record_wake_storm_trip(
                                 &watch.watch_id,
@@ -710,7 +713,47 @@ impl WatchEngine {
                                 "watch_engine",
                                 Some(now),
                             )
+                            .await
+                        {
+                            eprintln!(
+                                "watch_engine: failed to record wake-storm trip for {}: {err}",
+                                watch.watch_id
+                            );
+                        }
+                        let _ = self
+                            .notifier
+                            .enqueue(
+                                format!("wake_storm:{}", watch.watch_id),
+                                NotificationCategory::Problem,
+                                NotificationUrgency::Critical,
+                                format!("Wake-storm halted: {}", watch.label),
+                                reason,
+                                "/desk",
+                                trigger_event_id.map(ToString::to_string),
+                            )
                             .await;
+                        return true;
+                    }
+                };
+
+                match evaluate_wake_storm(parent_depth, recent_wakes) {
+                    WakeStormDecision::Tripped { reason, .. } => {
+                        if let Err(err) = self
+                            .store
+                            .record_wake_storm_trip(
+                                &watch.watch_id,
+                                &root_corr,
+                                &reason,
+                                "watch_engine",
+                                Some(now),
+                            )
+                            .await
+                        {
+                            eprintln!(
+                                "watch_engine: failed to record wake-storm trip for {}: {err}",
+                                watch.watch_id
+                            );
+                        }
                         let _ = self
                             .notifier
                             .enqueue(
@@ -770,14 +813,23 @@ impl WatchEngine {
                 }
             }
             WatchOnTrigger::WakeWorker => {
+                // `wake_worker` is rejected at arm time; if a legacy row is ever encountered,
+                // report it explicitly as an unsupported configuration rather than silently acting as a no-op.
+                eprintln!(
+                    "watch_engine: watch {} triggered with unsupported on_trigger=wake_worker",
+                    watch.watch_id
+                );
                 let _ = self
                     .notifier
                     .enqueue(
                         dedupe_key,
-                        NotificationCategory::Watch,
+                        NotificationCategory::Problem,
                         NotificationUrgency::Normal,
-                        format!("Worker watch triggered: {}", watch.label),
-                        summary.to_string(),
+                        format!("Unsupported wake_worker watch: {}", watch.label),
+                        format!(
+                            "Watch {} uses unimplemented on_trigger=wake_worker: {}",
+                            watch.watch_id, summary
+                        ),
                         "/desk",
                         trigger_event_id.map(ToString::to_string),
                     )

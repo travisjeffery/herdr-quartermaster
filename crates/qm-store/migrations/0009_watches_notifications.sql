@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS qm.watches (
     task_id               TEXT REFERENCES qm.tasks(id) ON DELETE SET NULL,
     source_turn_id        TEXT REFERENCES qm.desk_turns(turn_id) ON DELETE SET NULL,
     root_correlation_id   TEXT NOT NULL DEFAULT '',
+    causal_depth          INTEGER NOT NULL DEFAULT 0 CHECK (causal_depth >= 0),
     next_check_at         TIMESTAMPTZ NOT NULL,
     snoozed_until         TIMESTAMPTZ,
     expires_at            TIMESTAMPTZ,
