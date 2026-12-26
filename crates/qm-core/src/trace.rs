@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::assistant::{DeskInput, DeskTurn, InputSource, RunnerKind, TurnState};
 use crate::candidates::{
     CandidateRun, EVENT_CANDIDATE_CLEANED, EVENT_CANDIDATE_DISPATCHED, EVENT_CANDIDATE_GATED,
     EVENT_CANDIDATE_REVIEW_STARTED, EVENT_CANDIDATE_RUN_FAILED, EVENT_CANDIDATE_RUN_STARTED,
@@ -20,12 +21,15 @@ use crate::close::{
     EVENT_TASK_CLOSED, EVENT_VERIFY_FAILED, EVENT_VERIFY_UNVERIFIABLE, EVENT_VERIFY_WEAK,
     VERDICT_KIND_ATTESTED, VERDICT_KIND_OPERATOR, VERDICT_KIND_VERIFIED,
 };
+use crate::decisions::Decision;
+use crate::drafts::{DraftAction, DraftState};
 use crate::envelope::sha256_hex;
 use crate::messages::{EVENT_MESSAGE_PICKED_UP, EVENT_MESSAGE_SENT, MSG_KIND_HANDOFF};
 use crate::models::{CloseVerdict, Event};
 use crate::prime::{
     DispatchRecord, EVENT_TASK_DISPATCHED, EVENT_TASK_DISPATCH_ATTACHED, EVENT_TASK_DISPATCH_FAILED,
 };
+use crate::redact::{redact_json_secrets, redact_secrets, redact_trace_attributes};
 use crate::review::{
     ReviewRound, EVENT_REVIEW_ESCALATED, EVENT_REVIEW_REQUESTED, EVENT_REVIEW_VERDICT,
     REVIEW_VERDICT_CAN_MERGE,
@@ -37,6 +41,7 @@ use crate::submit::{
 };
 use crate::telemetry::{TaskTelemetryState, EVENT_TASK_THRASHING};
 use crate::time::{format_system_time_rfc3339, parse_rfc3339_utc};
+use crate::watches::{WatchEvalOutcome, WatchEvaluationRecord, WatchRecord};
 
 /// OpenTelemetry-aligned span status code.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -441,7 +446,7 @@ pub fn build_task_trace(input: &TaskTraceInput) -> TaskTrace {
         if !art.head_sha.is_empty() {
             attrs.insert("head_sha".into(), json!(art.head_sha));
         }
-        attrs.insert("command".into(), json!(art.command));
+        attrs.insert("command".into(), json!(redact_secrets(&art.command)));
         attrs.insert("exit_code".into(), json!(art.exit_code));
         attrs.insert("passed".into(), json!(art.passed));
         attrs.insert("stdout_sha256".into(), json!(art.stdout_sha256));
@@ -642,6 +647,9 @@ pub fn build_task_trace(input: &TaskTraceInput) -> TaskTrace {
     let mut spans = Vec::with_capacity(children.len() + 1);
     spans.push(root);
     spans.extend(children);
+    for span in &mut spans {
+        redact_trace_attributes(&mut span.attributes);
+    }
     let span_count = spans.len();
 
     TaskTrace {
@@ -840,6 +848,800 @@ pub struct ReplayEvalReport {
     pub by_agent_model: Vec<AgentModelRoi>,
     pub by_repo: Vec<RepoEvalSummary>,
     pub tasks: Vec<TaskReplayMetrics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_metrics: Option<AssistantReplayMetrics>,
+}
+
+/// Input bundle for assistant replay evaluation (`quartermaster-rs eval`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AssistantReplayInput {
+    #[serde(default)]
+    pub inputs: Vec<DeskInput>,
+    #[serde(default)]
+    pub turns: Vec<DeskTurn>,
+    #[serde(default)]
+    pub drafts: Vec<DraftAction>,
+    #[serde(default)]
+    pub watches_triggered: usize,
+    #[serde(default)]
+    pub memory_proposals_total: usize,
+    #[serde(default)]
+    pub memory_proposals_approved: usize,
+}
+
+/// Offline replay evaluation metrics for the assistant coordinator:
+/// latency, token budget, fast-path hit rate, and approval friction.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AssistantReplayMetrics {
+    pub inputs_total: usize,
+    pub operator_inputs: usize,
+    pub automated_inputs: usize,
+    pub uncertain_inputs: usize,
+    pub turns_total: usize,
+    pub fast_path_turns: usize,
+    pub fast_path_hit_rate: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_turn_latency_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p95_turn_latency_ms: Option<i64>,
+    pub total_input_tokens: i64,
+    pub total_output_tokens: i64,
+    pub avg_tokens_per_model_turn: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p95_tokens_per_model_turn: Option<i64>,
+    pub drafts_total: usize,
+    pub drafts_approved_or_sent: usize,
+    pub drafts_rejected: usize,
+    pub drafts_expired: usize,
+    pub drafts_pending: usize,
+    pub draft_approval_rate: f64,
+    /// Fraction of resolved drafts that were rejected, expired, or canceled (`0.0` = zero friction).
+    pub approval_friction_rate: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_approval_latency_secs: Option<i64>,
+    pub watches_triggered: usize,
+    pub memory_proposals_total: usize,
+    pub memory_proposals_approved: usize,
+}
+
+/// Summary row for listing recent causal correlation roots in the Trace Explorer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CausalCorrelationSummary {
+    pub root_correlation_id: String,
+    pub started_at: String,
+    pub last_activity_at: String,
+    pub turn_count: usize,
+    pub draft_count: usize,
+    pub watch_count: usize,
+    pub task_count: usize,
+    #[serde(default)]
+    pub preview: String,
+}
+
+/// Self-contained input bundle for building a unified [`CausalTrace`] across
+/// assistant inputs, turns, draft actions, watches, decisions, tasks, and
+/// evidence artifacts sharing a `root_correlation_id`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CausalTraceInput {
+    pub root_correlation_id: String,
+    #[serde(default)]
+    pub inputs: Vec<DeskInput>,
+    #[serde(default)]
+    pub turns: Vec<DeskTurn>,
+    #[serde(default)]
+    pub drafts: Vec<DraftAction>,
+    #[serde(default)]
+    pub watches: Vec<WatchRecord>,
+    #[serde(default)]
+    pub watch_evaluations: Vec<WatchEvaluationRecord>,
+    #[serde(default)]
+    pub decisions: Vec<Decision>,
+    #[serde(default)]
+    pub tasks: Vec<TaskTraceInput>,
+    #[serde(default)]
+    pub artifacts: Vec<EvidenceArtifact>,
+    #[serde(default)]
+    pub events: Vec<Event>,
+}
+
+/// Unified causal provenance trace rooted at `root_correlation_id` (Graph 2).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CausalTrace {
+    pub root_correlation_id: String,
+    pub trace_id: String,
+    pub span_count: usize,
+    pub max_causal_depth: i32,
+    pub turn_count: usize,
+    pub draft_count: usize,
+    pub watch_count: usize,
+    pub task_count: usize,
+    pub spans: Vec<TraceSpan>,
+}
+
+/// Synthesizes a unified [`CausalTrace`] across `desk_inputs`, `desk_turns`,
+/// `draft_actions`, `watches`, `decisions`, `tasks`, and `evidence_artifacts`
+/// rooted at `root_correlation_id`.
+pub fn build_causal_trace(input: &CausalTraceInput) -> CausalTrace {
+    let corr = input.root_correlation_id.trim();
+    let trace_id = deterministic_trace_id(&format!("corr:{corr}"));
+    let root_span_id = deterministic_span_id(&format!("corr-root:{corr}"));
+
+    let mut min_ns: Option<u64> = None;
+    let mut max_ns: u64 = 0;
+    let mut bump = |ns: u64| {
+        if ns > 0 {
+            min_ns = Some(min_ns.map_or(ns, |cur| cur.min(ns)));
+            if ns > max_ns {
+                max_ns = ns;
+            }
+        }
+    };
+
+    let mut max_depth = 0i32;
+    let mut children: Vec<TraceSpan> = Vec::new();
+    let mut input_span_by_turn: BTreeMap<String, String> = BTreeMap::new();
+    let mut turn_span_by_id: BTreeMap<String, String> = BTreeMap::new();
+
+    // 1. Desk inputs.
+    for inp in &input.inputs {
+        max_depth = max_depth.max(inp.causal_depth);
+        let start_ns = rfc3339_to_unix_nanos(&inp.admitted_at).unwrap_or(0);
+        let end_ns = inp
+            .ended_at
+            .as_deref()
+            .and_then(rfc3339_to_unix_nanos)
+            .or_else(|| inp.started_at.as_deref().and_then(rfc3339_to_unix_nanos))
+            .unwrap_or(start_ns)
+            .max(start_ns);
+        bump(start_ns);
+        bump(end_ns);
+
+        let span_id = deterministic_span_id(&format!("inp:{}", inp.input_id));
+        if let Some(ref tid) = inp.turn_id {
+            input_span_by_turn.insert(tid.clone(), span_id.clone());
+        }
+
+        let mut attrs = BTreeMap::new();
+        attrs.insert("input_id".into(), json!(inp.input_id));
+        attrs.insert("source".into(), json!(inp.source.as_str()));
+        attrs.insert("mode".into(), json!(inp.mode.as_str()));
+        attrs.insert("lane".into(), json!(inp.lane));
+        attrs.insert("state".into(), json!(inp.state.as_str()));
+        attrs.insert("causal_depth".into(), json!(inp.causal_depth));
+        if let Some(ref cev) = inp.causation_event_id {
+            attrs.insert("causation_event_id".into(), json!(cev));
+        }
+        attrs.insert(
+            "preview".into(),
+            json!(redact_secrets(&inp.text_body)
+                .chars()
+                .take(120)
+                .collect::<String>()),
+        );
+
+        let status = match inp.state.as_str() {
+            "completed" | "reconciled" => SpanStatus::Ok,
+            "uncertain" | "canceled" => SpanStatus::Error,
+            _ => SpanStatus::Unset,
+        };
+        children.push(TraceSpan {
+            trace_id: trace_id.clone(),
+            span_id,
+            parent_span_id: Some(root_span_id.clone()),
+            name: format!("input.{}", inp.source.as_str()),
+            kind: "desk_input".to_string(),
+            start_time_unix_nano: start_ns,
+            end_time_unix_nano: end_ns,
+            duration_ms: duration_ms_between(start_ns, end_ns),
+            status,
+            attributes: attrs,
+        });
+    }
+
+    // 2. Desk turns.
+    for turn in &input.turns {
+        max_depth = max_depth.max(turn.causal_depth);
+        let start_ns = rfc3339_to_unix_nanos(&turn.started_at).unwrap_or(0);
+        let end_ns = turn
+            .ended_at
+            .as_deref()
+            .and_then(rfc3339_to_unix_nanos)
+            .unwrap_or(start_ns)
+            .max(start_ns);
+        bump(start_ns);
+        bump(end_ns);
+
+        let span_id = deterministic_span_id(&format!("trn:{}", turn.turn_id));
+        turn_span_by_id.insert(turn.turn_id.clone(), span_id.clone());
+        let parent_id = input_span_by_turn
+            .get(&turn.turn_id)
+            .cloned()
+            .unwrap_or_else(|| root_span_id.clone());
+
+        let mut attrs = BTreeMap::new();
+        attrs.insert("turn_id".into(), json!(turn.turn_id));
+        attrs.insert("lane".into(), json!(turn.lane));
+        attrs.insert("runner_kind".into(), json!(turn.runner_kind.as_str()));
+        attrs.insert("model".into(), json!(turn.model));
+        attrs.insert("state".into(), json!(turn.state.as_str()));
+        attrs.insert("causal_depth".into(), json!(turn.causal_depth));
+        attrs.insert("input_tokens".into(), json!(turn.input_tokens));
+        attrs.insert("output_tokens".into(), json!(turn.output_tokens));
+        if let Some(ref cev) = turn.causation_event_id {
+            attrs.insert("causation_event_id".into(), json!(cev));
+        }
+
+        let status = match turn.state {
+            TurnState::Completed => SpanStatus::Ok,
+            TurnState::Aborted | TurnState::Uncertain => SpanStatus::Error,
+            _ => SpanStatus::Unset,
+        };
+        children.push(TraceSpan {
+            trace_id: trace_id.clone(),
+            span_id,
+            parent_span_id: Some(parent_id),
+            name: format!("turn.{}", turn.runner_kind.as_str()),
+            kind: "desk_turn".to_string(),
+            start_time_unix_nano: start_ns,
+            end_time_unix_nano: end_ns,
+            duration_ms: duration_ms_between(start_ns, end_ns),
+            status,
+            attributes: attrs,
+        });
+    }
+
+    // 3. Draft-before-send action cards.
+    for draft in &input.drafts {
+        let start_ns = rfc3339_to_unix_nanos(&draft.created_at).unwrap_or(0);
+        let end_ns = rfc3339_to_unix_nanos(&draft.updated_at)
+            .unwrap_or(start_ns)
+            .max(start_ns);
+        bump(start_ns);
+        bump(end_ns);
+
+        let parent_id = draft
+            .source_turn_id
+            .as_deref()
+            .and_then(|tid| turn_span_by_id.get(tid))
+            .cloned()
+            .unwrap_or_else(|| root_span_id.clone());
+        let span_id = deterministic_span_id(&format!("drf:{}", draft.draft_id));
+
+        let mut attrs = BTreeMap::new();
+        attrs.insert("draft_id".into(), json!(draft.draft_id));
+        attrs.insert("connector".into(), json!(draft.connector.as_str()));
+        attrs.insert("action_kind".into(), json!(draft.action_kind));
+        attrs.insert("risk_class".into(), json!(draft.risk_class.as_u8()));
+        attrs.insert("state".into(), json!(draft.state.as_str()));
+        attrs.insert("revision".into(), json!(draft.revision));
+        attrs.insert(
+            "target_summary".into(),
+            json!(redact_secrets(&draft.target_summary)),
+        );
+        if let Some(ref art) = draft.delivery_artifact_id {
+            attrs.insert("delivery_artifact_id".into(), json!(art));
+        }
+        if let Some(ref tid) = draft.task_id {
+            attrs.insert("task_id".into(), json!(tid));
+        }
+
+        let status = match draft.state {
+            DraftState::Sent | DraftState::Approved => SpanStatus::Ok,
+            DraftState::Failed | DraftState::SendUncertain | DraftState::Rejected => {
+                SpanStatus::Error
+            }
+            _ => SpanStatus::Unset,
+        };
+        children.push(TraceSpan {
+            trace_id: trace_id.clone(),
+            span_id,
+            parent_span_id: Some(parent_id),
+            name: format!("draft.{}.{}", draft.connector.as_str(), draft.action_kind),
+            kind: "draft_action".to_string(),
+            start_time_unix_nano: start_ns,
+            end_time_unix_nano: end_ns,
+            duration_ms: duration_ms_between(start_ns, end_ns),
+            status,
+            attributes: attrs,
+        });
+    }
+
+    // 4. Watches & watch evaluations.
+    let mut watch_span_by_id: BTreeMap<String, String> = BTreeMap::new();
+    for watch in &input.watches {
+        max_depth = max_depth.max(watch.causal_depth);
+        let start_ns = rfc3339_to_unix_nanos(&watch.created_at).unwrap_or(0);
+        let end_ns = watch
+            .last_triggered_at
+            .as_deref()
+            .and_then(rfc3339_to_unix_nanos)
+            .or_else(|| {
+                watch
+                    .last_checked_at
+                    .as_deref()
+                    .and_then(rfc3339_to_unix_nanos)
+            })
+            .unwrap_or(start_ns)
+            .max(start_ns);
+        bump(start_ns);
+        bump(end_ns);
+
+        let parent_id = watch
+            .source_turn_id
+            .as_deref()
+            .and_then(|tid| turn_span_by_id.get(tid))
+            .cloned()
+            .unwrap_or_else(|| root_span_id.clone());
+        let span_id = deterministic_span_id(&format!("wtc:{}", watch.watch_id));
+        watch_span_by_id.insert(watch.watch_id.clone(), span_id.clone());
+
+        let mut attrs = BTreeMap::new();
+        attrs.insert("watch_id".into(), json!(watch.watch_id));
+        attrs.insert("label".into(), json!(redact_secrets(&watch.label)));
+        attrs.insert("probe_kind".into(), json!(watch.probe_kind.as_str()));
+        attrs.insert("state".into(), json!(watch.state.as_str()));
+        attrs.insert("trigger_count".into(), json!(watch.trigger_count));
+        attrs.insert("causal_depth".into(), json!(watch.causal_depth));
+        if let Some(ref tid) = watch.task_id {
+            attrs.insert("task_id".into(), json!(tid));
+        }
+
+        let status = match watch.state.as_str() {
+            "triggered" | "armed" | "cooling_down" => SpanStatus::Ok,
+            "failed_backoff" => SpanStatus::Error,
+            _ => SpanStatus::Unset,
+        };
+        children.push(TraceSpan {
+            trace_id: trace_id.clone(),
+            span_id,
+            parent_span_id: Some(parent_id),
+            name: format!("watch.{}", watch.probe_kind.as_str()),
+            kind: "watch".to_string(),
+            start_time_unix_nano: start_ns,
+            end_time_unix_nano: end_ns,
+            duration_ms: duration_ms_between(start_ns, end_ns),
+            status,
+            attributes: attrs,
+        });
+    }
+
+    for eval in &input.watch_evaluations {
+        let end_ns = rfc3339_to_unix_nanos(&eval.evaluated_at).unwrap_or(0);
+        let dur_ms = eval.duration_ms.max(0) as u64;
+        let start_ns = end_ns.saturating_sub(dur_ms.saturating_mul(1_000_000));
+        bump(start_ns);
+        bump(end_ns);
+        let parent_id = watch_span_by_id
+            .get(&eval.watch_id)
+            .cloned()
+            .unwrap_or_else(|| root_span_id.clone());
+        let mut attrs = BTreeMap::new();
+        attrs.insert("watch_id".into(), json!(eval.watch_id));
+        attrs.insert("outcome".into(), json!(eval.outcome.as_str()));
+        if let Some(ref art) = eval.artifact_id {
+            attrs.insert("artifact_id".into(), json!(art));
+        }
+        if let Some(ref tev) = eval.trigger_event_id {
+            attrs.insert("trigger_event_id".into(), json!(tev));
+        }
+        let status = match eval.outcome {
+            WatchEvalOutcome::Triggered | WatchEvalOutcome::NotMet | WatchEvalOutcome::Snoozed => {
+                SpanStatus::Ok
+            }
+            WatchEvalOutcome::Error => SpanStatus::Error,
+            WatchEvalOutcome::Expired => SpanStatus::Unset,
+        };
+        children.push(TraceSpan {
+            trace_id: trace_id.clone(),
+            span_id: deterministic_span_id(&format!("wev:{}:{}", eval.watch_id, eval.eval_id)),
+            parent_span_id: Some(parent_id),
+            name: format!("watch.eval.{}", eval.outcome.as_str()),
+            kind: "watch_evaluation".to_string(),
+            start_time_unix_nano: start_ns,
+            end_time_unix_nano: end_ns,
+            duration_ms: dur_ms,
+            status,
+            attributes: attrs,
+        });
+    }
+
+    // 5. Decisions linked to correlated tasks.
+    for dec in &input.decisions {
+        let start_ns = rfc3339_to_unix_nanos(&dec.opened_at).unwrap_or(0);
+        let end_ns = dec
+            .resolved_at
+            .as_deref()
+            .and_then(rfc3339_to_unix_nanos)
+            .unwrap_or(start_ns)
+            .max(start_ns);
+        bump(start_ns);
+        bump(end_ns);
+        let mut attrs = BTreeMap::new();
+        attrs.insert("decision_id".into(), json!(dec.id));
+        attrs.insert("kind".into(), json!(dec.kind));
+        attrs.insert("class".into(), json!(dec.class));
+        attrs.insert("state".into(), json!(dec.state.as_str()));
+        if let Some(ref tid) = dec.task_id {
+            attrs.insert("task_id".into(), json!(tid));
+        }
+        if !dec.answer.is_empty() {
+            attrs.insert("answer".into(), json!(redact_secrets(&dec.answer)));
+        }
+        children.push(TraceSpan {
+            trace_id: trace_id.clone(),
+            span_id: deterministic_span_id(&format!("dec:{}", dec.id)),
+            parent_span_id: Some(root_span_id.clone()),
+            name: format!("decision.{}", dec.kind),
+            kind: "decision".to_string(),
+            start_time_unix_nano: start_ns,
+            end_time_unix_nano: end_ns,
+            duration_ms: duration_ms_between(start_ns, end_ns),
+            status: if dec.state.as_str() == "answered" {
+                SpanStatus::Ok
+            } else {
+                SpanStatus::Unset
+            },
+            attributes: attrs,
+        });
+    }
+
+    // 6. Linked task sub-traces re-parented under this causal trace's trace_id.
+    let mut seen_artifacts: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for task_in in &input.tasks {
+        let sub = build_task_trace(task_in);
+        for mut span in sub.spans {
+            span.trace_id = trace_id.clone();
+            if span.parent_span_id.is_none() {
+                span.parent_span_id = Some(root_span_id.clone());
+            }
+            if let Some(art_id) = span.attributes.get("artifact_id").and_then(Value::as_str) {
+                seen_artifacts.insert(art_id.to_string());
+            }
+            bump(span.start_time_unix_nano);
+            bump(span.end_time_unix_nano);
+            children.push(span);
+        }
+    }
+
+    // 7. Standalone evidence artifacts (e.g. external_delivery or watch_probe receipts not on a task).
+    for art in &input.artifacts {
+        if seen_artifacts.contains(&art.artifact_id) {
+            continue;
+        }
+        let end_ns = rfc3339_to_unix_nanos(&art.recorded_at).unwrap_or(0);
+        let dur_ms = art.duration_ms.max(0) as u64;
+        let start_ns = end_ns.saturating_sub(dur_ms.saturating_mul(1_000_000));
+        bump(start_ns);
+        bump(end_ns);
+        let mut attrs = BTreeMap::new();
+        attrs.insert("artifact_id".into(), json!(art.artifact_id));
+        attrs.insert("artifact_kind".into(), json!(art.kind.as_str()));
+        attrs.insert("command".into(), json!(redact_secrets(&art.command)));
+        attrs.insert("passed".into(), json!(art.passed));
+        attrs.insert("receipt_sha256".into(), json!(art.receipt_sha256));
+        children.push(TraceSpan {
+            trace_id: trace_id.clone(),
+            span_id: deterministic_span_id(&format!("art:{}", art.artifact_id)),
+            parent_span_id: Some(root_span_id.clone()),
+            name: format!("evidence.{}", art.kind.as_str()),
+            kind: "evidence".to_string(),
+            start_time_unix_nano: start_ns,
+            end_time_unix_nano: end_ns,
+            duration_ms: dur_ms,
+            status: if art.passed {
+                SpanStatus::Ok
+            } else {
+                SpanStatus::Error
+            },
+            attributes: attrs,
+        });
+    }
+
+    // 8. Additional correlated events (e.g. skill.loaded, memory.proposal_created).
+    for ev in &input.events {
+        let start_ns = rfc3339_to_unix_nanos(&ev.created_at).unwrap_or(0);
+        bump(start_ns);
+        let mut attrs = BTreeMap::new();
+        attrs.insert("event_id".into(), json!(ev.event_id));
+        attrs.insert("entity_type".into(), json!(ev.entity_type));
+        attrs.insert("entity_id".into(), json!(ev.entity_id));
+        attrs.insert("actor".into(), json!(ev.actor));
+        if let Some(obj) = redact_json_secrets(&ev.payload).as_object() {
+            for (k, v) in obj {
+                attrs.insert(k.clone(), v.clone());
+            }
+        }
+        let parent_id = ev
+            .payload
+            .get("source_turn_id")
+            .or_else(|| ev.payload.get("turn_id"))
+            .and_then(Value::as_str)
+            .and_then(|tid| turn_span_by_id.get(tid))
+            .cloned()
+            .unwrap_or_else(|| root_span_id.clone());
+        children.push(TraceSpan {
+            trace_id: trace_id.clone(),
+            span_id: deterministic_span_id(&format!("cevt:{}", ev.event_id)),
+            parent_span_id: Some(parent_id),
+            name: ev.kind.clone(),
+            kind: "event".to_string(),
+            start_time_unix_nano: start_ns,
+            end_time_unix_nano: start_ns,
+            duration_ms: 0,
+            status: SpanStatus::Ok,
+            attributes: attrs,
+        });
+    }
+
+    children.sort_by_key(|s| (s.start_time_unix_nano, s.span_id.clone()));
+
+    let root_start = min_ns.unwrap_or(0);
+    let root_end = max_ns.max(root_start);
+    let has_error = children.iter().any(|s| s.status == SpanStatus::Error);
+    let mut root_attrs = BTreeMap::new();
+    root_attrs.insert("qm.root_correlation_id".into(), json!(corr));
+    root_attrs.insert("qm.max_causal_depth".into(), json!(max_depth));
+    root_attrs.insert("qm.turn_count".into(), json!(input.turns.len()));
+    root_attrs.insert("qm.draft_count".into(), json!(input.drafts.len()));
+    root_attrs.insert("qm.watch_count".into(), json!(input.watches.len()));
+    root_attrs.insert("qm.task_count".into(), json!(input.tasks.len()));
+
+    let root = TraceSpan {
+        trace_id: trace_id.clone(),
+        span_id: root_span_id,
+        parent_span_id: None,
+        name: "causal.root".to_string(),
+        kind: "causal_root".to_string(),
+        start_time_unix_nano: root_start,
+        end_time_unix_nano: root_end,
+        duration_ms: duration_ms_between(root_start, root_end),
+        status: if has_error {
+            SpanStatus::Error
+        } else {
+            SpanStatus::Ok
+        },
+        attributes: root_attrs,
+    };
+
+    let mut spans = Vec::with_capacity(children.len() + 1);
+    spans.push(root);
+    spans.extend(children);
+    for span in &mut spans {
+        redact_trace_attributes(&mut span.attributes);
+    }
+    let span_count = spans.len();
+
+    CausalTrace {
+        root_correlation_id: corr.to_string(),
+        trace_id,
+        span_count,
+        max_causal_depth: max_depth,
+        turn_count: input.turns.len(),
+        draft_count: input.drafts.len(),
+        watch_count: input.watches.len(),
+        task_count: input.tasks.len(),
+        spans,
+    }
+}
+
+/// Renders a [`CausalTrace`] as newline-delimited JSON.
+pub fn render_causal_trace_jsonl(trace: &CausalTrace) -> String {
+    let mut out = String::new();
+    for span in &trace.spans {
+        if let Ok(line) = serde_json::to_string(span) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Renders a [`CausalTrace`] in OpenTelemetry OTLP/JSON format.
+pub fn render_causal_trace_otel_json(trace: &CausalTrace) -> Value {
+    let resource_attrs = vec![
+        otel_kv("service.name", &json!("quartermaster.desk")),
+        otel_kv("qm.root_correlation_id", &json!(trace.root_correlation_id)),
+        otel_kv("qm.max_causal_depth", &json!(trace.max_causal_depth)),
+    ];
+    let otlp_spans: Vec<Value> = trace
+        .spans
+        .iter()
+        .map(|s| {
+            let attrs: Vec<Value> = s.attributes.iter().map(|(k, v)| otel_kv(k, v)).collect();
+            let mut obj = json!({
+                "traceId": s.trace_id,
+                "spanId": s.span_id,
+                "name": s.name,
+                "kind": 1,
+                "startTimeUnixNano": s.start_time_unix_nano.to_string(),
+                "endTimeUnixNano": s.end_time_unix_nano.to_string(),
+                "attributes": attrs,
+                "status": { "code": s.status.otlp_code() }
+            });
+            if let Some(ref parent) = s.parent_span_id {
+                obj["parentSpanId"] = json!(parent);
+            }
+            obj
+        })
+        .collect();
+
+    json!({
+        "resourceSpans": [{
+            "resource": { "attributes": resource_attrs },
+            "scopeSpans": [{
+                "scope": {
+                    "name": "quartermaster.causal_trace",
+                    "version": "1.0.0"
+                },
+                "spans": otlp_spans
+            }]
+        }]
+    })
+}
+
+/// Computes offline replay metrics for the desktop assistant (latency, token
+/// budget, fast-path hit rate, and approval friction).
+pub fn evaluate_assistant_replay(input: &AssistantReplayInput) -> AssistantReplayMetrics {
+    let inputs_total = input.inputs.len();
+    let operator_inputs = input
+        .inputs
+        .iter()
+        .filter(|i| i.source == InputSource::Operator)
+        .count();
+    let automated_inputs = input
+        .inputs
+        .iter()
+        .filter(|i| i.source == InputSource::Automated)
+        .count();
+    let uncertain_inputs = input
+        .inputs
+        .iter()
+        .filter(|i| i.state.as_str() == "uncertain")
+        .count();
+
+    let turns_total = input.turns.len();
+    let fast_path_turns = input
+        .turns
+        .iter()
+        .filter(|t| t.runner_kind == RunnerKind::FastPath)
+        .count();
+    let fast_path_hit_rate = ratio(fast_path_turns, turns_total);
+
+    let mut turn_latencies_ms: Vec<i64> = Vec::new();
+    let mut model_turn_tokens: Vec<i64> = Vec::new();
+    let mut total_input_tokens: i64 = 0;
+    let mut total_output_tokens: i64 = 0;
+
+    for turn in &input.turns {
+        if let (Ok(s), Some(Ok(e))) = (
+            parse_rfc3339_utc(&turn.started_at),
+            turn.ended_at.as_deref().map(parse_rfc3339_utc),
+        ) {
+            if let Ok(dur) = e.duration_since(s) {
+                turn_latencies_ms.push(dur.as_millis() as i64);
+            }
+        }
+        total_input_tokens = total_input_tokens.saturating_add(turn.input_tokens.max(0));
+        total_output_tokens = total_output_tokens.saturating_add(turn.output_tokens.max(0));
+        if turn.runner_kind != RunnerKind::FastPath {
+            let combined = turn
+                .input_tokens
+                .max(0)
+                .saturating_add(turn.output_tokens.max(0));
+            model_turn_tokens.push(combined);
+        }
+    }
+
+    turn_latencies_ms.sort_unstable();
+    model_turn_tokens.sort_unstable();
+    let median_turn_latency_ms = percentile(&turn_latencies_ms, 50);
+    let p95_turn_latency_ms = percentile(&turn_latencies_ms, 95);
+    let avg_tokens_per_model_turn = if model_turn_tokens.is_empty() {
+        0.0
+    } else {
+        let sum: i64 = model_turn_tokens.iter().sum();
+        round4(sum as f64 / model_turn_tokens.len() as f64)
+    };
+    let p95_tokens_per_model_turn = percentile(&model_turn_tokens, 95);
+
+    let drafts_total = input.drafts.len();
+    let drafts_approved_or_sent = input
+        .drafts
+        .iter()
+        .filter(|d| {
+            matches!(
+                d.state,
+                DraftState::Approved | DraftState::Sending | DraftState::Sent
+            )
+        })
+        .count();
+    let drafts_rejected = input
+        .drafts
+        .iter()
+        .filter(|d| d.state == DraftState::Rejected)
+        .count();
+    let drafts_expired = input
+        .drafts
+        .iter()
+        .filter(|d| d.state == DraftState::Expired)
+        .count();
+    let drafts_pending = input
+        .drafts
+        .iter()
+        .filter(|d| {
+            matches!(
+                d.state,
+                DraftState::PendingReview | DraftState::SendUncertain
+            )
+        })
+        .count();
+    let drafts_canceled = input
+        .drafts
+        .iter()
+        .filter(|d| d.state == DraftState::Canceled)
+        .count();
+
+    let resolved_drafts =
+        drafts_approved_or_sent + drafts_rejected + drafts_expired + drafts_canceled;
+    let draft_approval_rate = ratio(drafts_approved_or_sent, resolved_drafts);
+    let approval_friction_rate = ratio(
+        drafts_rejected + drafts_expired + drafts_canceled,
+        resolved_drafts,
+    );
+
+    let mut approval_latencies: Vec<i64> = Vec::new();
+    for d in &input.drafts {
+        if let (Ok(c), Some(Ok(a))) = (
+            parse_rfc3339_utc(&d.created_at),
+            d.approved_at.as_deref().map(parse_rfc3339_utc),
+        ) {
+            if let Ok(dur) = a.duration_since(c) {
+                approval_latencies.push(dur.as_secs() as i64);
+            }
+        }
+    }
+    approval_latencies.sort_unstable();
+    let median_approval_latency_secs = percentile(&approval_latencies, 50);
+
+    AssistantReplayMetrics {
+        inputs_total,
+        operator_inputs,
+        automated_inputs,
+        uncertain_inputs,
+        turns_total,
+        fast_path_turns,
+        fast_path_hit_rate,
+        median_turn_latency_ms,
+        p95_turn_latency_ms,
+        total_input_tokens,
+        total_output_tokens,
+        avg_tokens_per_model_turn,
+        p95_tokens_per_model_turn,
+        drafts_total,
+        drafts_approved_or_sent,
+        drafts_rejected,
+        drafts_expired,
+        drafts_pending,
+        draft_approval_rate,
+        approval_friction_rate,
+        median_approval_latency_secs,
+        watches_triggered: input.watches_triggered,
+        memory_proposals_total: input.memory_proposals_total,
+        memory_proposals_approved: input.memory_proposals_approved,
+    }
+}
+
+/// Evaluates both the task corpus and assistant telemetry/turn/draft replay metrics.
+pub fn evaluate_replay_corpus_with_assistant(
+    inputs: &[TaskTraceInput],
+    assistant: Option<&AssistantReplayInput>,
+    generated_at: SystemTime,
+) -> ReplayEvalReport {
+    let mut report = evaluate_replay_corpus(inputs, generated_at);
+    if let Some(a) = assistant {
+        report.assistant_metrics = Some(evaluate_assistant_replay(a));
+    }
+    report
 }
 
 /// Replays one task's event/review/verdict/artifact/telemetry bundle into
@@ -1303,6 +2105,7 @@ pub fn evaluate_replay_corpus(
         by_agent_model,
         by_repo,
         tasks,
+        assistant_metrics: None,
     }
 }
 
@@ -1578,5 +2381,220 @@ mod tests {
         assert!((report.by_agent_model[0].roi_score - 1.0).abs() < 1e-6);
         assert_eq!(report.by_agent_model[1].agent_kind, "codex");
         assert!((report.by_agent_model[1].roi_score - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn causal_trace_redacts_secrets_across_json_otel_and_jsonl() {
+        let bearer_inp = "Bearer inp_secret_tok_987654321";
+        let sess_inp = format!("qm_sess_{}", "aa".repeat(32));
+        let bearer_dec = "Bearer dec_secret_tok_123456789";
+        let sess_dec = format!("qm_sess_{}", "bb".repeat(32));
+        let bearer_ev = "Bearer ev_secret_tok_555666777";
+        let sess_ev = format!("qm_sess_{}", "cc".repeat(32));
+        let bearer_draft = "Bearer drf_secret_tok_111222333";
+        let bearer_watch = "Bearer wtc_secret_tok_444555666";
+        let bearer_art = "Bearer art_secret_tok_777888999";
+
+        // Place a Bearer token crossing char 120 so truncation-before-redaction would leak its prefix.
+        let padded_input = format!("{} {bearer_inp} {sess_inp}", "x".repeat(108));
+
+        let input = CausalTraceInput {
+            root_correlation_id: "corr-redact-01".to_string(),
+            inputs: vec![DeskInput {
+                input_id: "inp-redact-01".to_string(),
+                thread_id: "thr-01".to_string(),
+                client_id: "test".to_string(),
+                source: InputSource::Operator,
+                mode: crate::assistant::InputMode::Normal,
+                lane: "main".to_string(),
+                state: crate::assistant::InputState::Completed,
+                text_body: padded_input,
+                reply_to: None,
+                attachment_ids: Vec::new(),
+                payload_sha256: "0".repeat(64),
+                turn_id: Some("trn-redact-01".to_string()),
+                reconcile_note: String::new(),
+                causation_event_id: None,
+                root_correlation_id: "corr-redact-01".to_string(),
+                causal_depth: 0,
+                admitted_at: "2026-12-26T10:00:00Z".to_string(),
+                started_at: Some("2026-12-26T10:00:01Z".to_string()),
+                ended_at: Some("2026-12-26T10:00:02Z".to_string()),
+                updated_at: "2026-12-26T10:00:02Z".to_string(),
+            }],
+            turns: vec![DeskTurn {
+                turn_id: "trn-redact-01".to_string(),
+                thread_id: "thr-01".to_string(),
+                lane: "main".to_string(),
+                lane_epoch: 1,
+                runner_kind: RunnerKind::Agy,
+                model: "test-model".to_string(),
+                runner_session_id: String::new(),
+                state: TurnState::Completed,
+                assistant_text: "done".to_string(),
+                tool_summary: json!([]),
+                input_tokens: 450,
+                output_tokens: 120,
+                causation_event_id: None,
+                root_correlation_id: "corr-redact-01".to_string(),
+                causal_depth: 0,
+                started_at: "2026-12-26T10:00:01Z".to_string(),
+                ended_at: Some("2026-12-26T10:00:02Z".to_string()),
+            }],
+            drafts: vec![DraftAction {
+                draft_id: "drf-000000000001".to_string(),
+                connector: crate::drafts::DraftConnector::Slack,
+                action_kind: "post_message".to_string(),
+                risk_class: crate::drafts::PolicyClass::Class5,
+                state: DraftState::PendingReview,
+                revision: 1,
+                target_summary: format!("#sec {bearer_draft}"),
+                payload_json: json!({}),
+                payload_sha256: "0".repeat(64),
+                rationale: "test".to_string(),
+                source_turn_id: Some("trn-redact-01".to_string()),
+                task_id: None,
+                approved_by: String::new(),
+                approved_via: String::new(),
+                approved_digest: String::new(),
+                approved_at: None,
+                webauthn_challenge_id: String::new(),
+                send_fencing: 0,
+                attempt_started_at: None,
+                delivery_artifact_id: None,
+                error_detail: String::new(),
+                expires_at: "2026-12-27T10:00:00Z".to_string(),
+                created_at: "2026-12-26T10:00:02Z".to_string(),
+                updated_at: "2026-12-26T10:00:02Z".to_string(),
+            }],
+            watches: vec![WatchRecord {
+                watch_id: "wtc-000000000001".to_string(),
+                label: format!("watch {bearer_watch}"),
+                probe_kind: crate::watches::WatchProbeKind::Http,
+                probe_spec_json: json!({}),
+                on_trigger: crate::watches::WatchOnTrigger::NotifyOnly,
+                state: crate::watches::WatchState::Armed,
+                interval_secs: 60,
+                max_triggers: Some(1),
+                trigger_count: 0,
+                consecutive_failures: 0,
+                last_error: String::new(),
+                wake_window: None,
+                cursor_json: json!({}),
+                eval_fencing: 0,
+                last_checked_at: None,
+                last_triggered_at: None,
+                next_check_at: "2026-12-26T10:01:00Z".to_string(),
+                snoozed_until: None,
+                expires_at: None,
+                task_id: None,
+                source_turn_id: Some("trn-redact-01".to_string()),
+                root_correlation_id: "corr-redact-01".to_string(),
+                causal_depth: 1,
+                created_at: "2026-12-26T10:00:02Z".to_string(),
+                updated_at: "2026-12-26T10:00:02Z".to_string(),
+            }],
+            watch_evaluations: Vec::new(),
+            decisions: vec![Decision {
+                id: "dec-000000000001".to_string(),
+                kind: "needs_me".to_string(),
+                task_id: None,
+                task_status: None,
+                subject: "auth check".to_string(),
+                class: 1,
+                question: "proceed?".to_string(),
+                state: crate::state::DecisionState::Answered,
+                answer: format!("use {bearer_dec} and {sess_dec}"),
+                answered_by: "operator".to_string(),
+                via: "desk".to_string(),
+                opened_at: "2026-12-26T10:00:02Z".to_string(),
+                resolved_at: Some("2026-12-26T10:00:03Z".to_string()),
+                deadline_fired_at: None,
+                deadline_outcome: String::new(),
+                deadline_canceled_at: None,
+                deadline_canceled_by: String::new(),
+            }],
+            tasks: Vec::new(),
+            artifacts: vec![EvidenceArtifact {
+                artifact_id: "art-000000000001".to_string(),
+                task_id: String::new(),
+                kind: EvidenceArtifactKind::WatchProbe,
+                gate_name: String::new(),
+                head_sha: String::new(),
+                command: format!("curl -H 'Authorization: {bearer_art}' https://example.com"),
+                argv: Vec::new(),
+                exit_code: 0,
+                passed: true,
+                stdout_sha256: "0".repeat(64),
+                stderr_sha256: "0".repeat(64),
+                output_snippet: String::new(),
+                duration_ms: 10,
+                actor: "watch".to_string(),
+                review_round: None,
+                cwd: String::new(),
+                receipt_sha256: "1".repeat(64),
+                event_id: "evt-000000000001".to_string(),
+                recorded_at: "2026-12-26T10:00:03Z".to_string(),
+            }],
+            events: vec![Event {
+                seq: 1,
+                event_id: "evt-000000000002".to_string(),
+                schema_v: 1,
+                kind: "skill.loaded".to_string(),
+                entity_type: "skill".to_string(),
+                entity_id: "pr-review".to_string(),
+                actor: "operator".to_string(),
+                payload: json!({
+                    "source_turn_id": "trn-redact-01",
+                    "api_key": "raw-api-key-value",
+                    "nested": {
+                        "header": format!("auth={bearer_ev}"),
+                        "list": [format!("session={sess_ev}")]
+                    }
+                }),
+                created_at: "2026-12-26T10:00:03Z".to_string(),
+            }],
+        };
+
+        let trace = build_causal_trace(&input);
+        let json_str = serde_json::to_string(&trace).unwrap();
+        let otel_str = serde_json::to_string(&render_causal_trace_otel_json(&trace)).unwrap();
+        let jsonl_str = render_causal_trace_jsonl(&trace);
+
+        let forbidden = [
+            "inp_secret_tok_987654321",
+            "inp_secret",
+            &sess_inp,
+            "dec_secret_tok_123456789",
+            &sess_dec,
+            "ev_secret_tok_555666777",
+            &sess_ev,
+            "drf_secret_tok_111222333",
+            "wtc_secret_tok_444555666",
+            "art_secret_tok_777888999",
+            "raw-api-key-value",
+        ];
+
+        for (label, body) in [
+            ("json", &json_str),
+            ("otel", &otel_str),
+            ("jsonl", &jsonl_str),
+        ] {
+            for secret in &forbidden {
+                assert!(
+                    !body.contains(secret),
+                    "{label} trace leaked secret {secret}: {body}"
+                );
+            }
+        }
+
+        // Numeric LLM token counts must be preserved on desk_turn spans.
+        let turn_span = trace
+            .spans
+            .iter()
+            .find(|s| s.kind == "desk_turn")
+            .expect("desk_turn span");
+        assert_eq!(turn_span.attributes.get("input_tokens"), Some(&json!(450)));
+        assert_eq!(turn_span.attributes.get("output_tokens"), Some(&json!(120)));
     }
 }

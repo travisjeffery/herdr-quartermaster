@@ -49,4 +49,4 @@ pub use telemetry::{
     record_hook_tool_telemetry, save_telemetry_state_atomic, telemetry_file_path,
     telemetry_recently_active,
 };
-pub use trace::{load_enriched_task_trace, run_offline_replay_eval};
+pub use trace::{load_enriched_causal_trace, load_enriched_task_trace, run_offline_replay_eval};

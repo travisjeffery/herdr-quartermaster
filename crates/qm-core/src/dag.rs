@@ -356,6 +356,12 @@ impl TaskDag {
         self.nodes.is_empty()
     }
 
+    /// Looks up the indexed [`DagTaskNode`] for `task_id`.
+    pub fn node(&self, task_id: &str) -> Option<&DagTaskNode> {
+        let &idx = self.id_to_idx.get(task_id)?;
+        self.nodes.get(idx as usize)
+    }
+
     /// Returns whether `task_id` is currently ready to work.
     pub fn is_ready(&self, task_id: &str) -> bool {
         let Some(&idx) = self.id_to_idx.get(task_id) else {

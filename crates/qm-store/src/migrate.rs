@@ -59,6 +59,11 @@ pub const MIGRATIONS: &[EmbeddedMigration] = &[
         name: "0009_watches_notifications",
         sql: include_str!("../migrations/0009_watches_notifications.sql"),
     },
+    EmbeddedMigration {
+        version: 10,
+        name: "0010_memory_graph",
+        sql: include_str!("../migrations/0010_memory_graph.sql"),
+    },
 ];
 
 /// Applies any unapplied Rust-owned migrations to the target database, verifying

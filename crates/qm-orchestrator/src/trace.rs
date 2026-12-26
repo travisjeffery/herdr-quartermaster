@@ -1,12 +1,14 @@
-//! Orchestration helpers for T3.3 structured OTel/JSONL task traces and
-//! offline replay evaluation, merging Postgres canonical event history with
-//! local `$QM_STATE_DIR/telemetry/<task_id>.json` hook telemetry.
+//! Orchestration helpers for T3.3 / Sprint 4 structured OTel/JSONL task &
+//! causal provenance traces and offline replay evaluation, merging Postgres
+//! canonical event history with local `$QM_STATE_DIR/telemetry/<task_id>.json`
+//! hook telemetry and assistant replay metrics.
 
 use std::path::Path;
 use std::time::SystemTime;
 
 use qm_store::{
-    build_task_trace, evaluate_replay_corpus, ReplayEvalReport, Store, StoreError, TaskTrace,
+    build_causal_trace, build_task_trace, evaluate_replay_corpus_with_assistant, CausalTrace,
+    ReplayEvalReport, Store, StoreError, TaskTrace,
 };
 
 use crate::telemetry::{load_telemetry_state, telemetry_file_path};
@@ -32,8 +34,31 @@ pub async fn load_enriched_task_trace(
     Ok(build_task_trace(&input))
 }
 
+/// Builds a unified [`CausalTrace`] rooted at `correlation_id` unifying
+/// `desk_inputs`, `desk_turns`, `draft_actions`, `watches`, `decisions`,
+/// `tasks`, and `evidence_artifacts`, enriched with local hook telemetry.
+pub async fn load_enriched_causal_trace(
+    store: &Store,
+    state_dir: Option<&Path>,
+    correlation_id: &str,
+) -> Result<CausalTrace, StoreError> {
+    let mut input = store.load_causal_trace_input(correlation_id).await?;
+    if let Some(dir) = state_dir {
+        let now = SystemTime::now();
+        for task_in in &mut input.tasks {
+            if let Some(path) = telemetry_file_path(dir, &task_in.task.id) {
+                if path.is_file() {
+                    task_in.hook_telemetry = Some(load_telemetry_state(dir, &task_in.task.id, now));
+                }
+            }
+        }
+    }
+    Ok(build_causal_trace(&input))
+}
+
 /// Runs the read-only offline replay evaluation harness across historical tasks
-/// in Postgres, enriching each task with local hook telemetry when present.
+/// AND assistant turns/inputs/drafts in Postgres, enriching each task with
+/// local hook telemetry when present.
 pub async fn run_offline_replay_eval(
     store: &Store,
     state_dir: &Path,
@@ -50,5 +75,10 @@ pub async fn run_offline_replay_eval(
             }
         }
     }
-    Ok(evaluate_replay_corpus(&corpus, now))
+    let assistant_input = store.load_assistant_eval_inputs(since, limit).await.ok();
+    Ok(evaluate_replay_corpus_with_assistant(
+        &corpus,
+        assistant_input.as_ref(),
+        now,
+    ))
 }

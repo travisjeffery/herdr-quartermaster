@@ -10,6 +10,7 @@ mod dispatch;
 mod draft;
 mod frontier;
 mod herdr_metadata;
+mod memory;
 mod messages;
 mod reconcile;
 mod render;
@@ -601,6 +602,11 @@ enum Command {
     Watch {
         #[command(subcommand)]
         action: watch::WatchCommand,
+    },
+    /// Manage the bi-temporal memory graph and pending memory proposals via qm-desk
+    Memory {
+        #[command(subcommand)]
+        action: memory::MemoryCommand,
     },
 }
 
@@ -3819,6 +3825,13 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
 
         Command::Watch { action } => {
             watch::execute_watch_command(action, as_json)
+                .await
+                .map_err(|e| DomainError::InvalidInput(e.to_string()))?;
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Command::Memory { action } => {
+            memory::execute_memory_command(action, as_json)
                 .await
                 .map_err(|e| DomainError::InvalidInput(e.to_string()))?;
             Ok(ExitCode::SUCCESS)

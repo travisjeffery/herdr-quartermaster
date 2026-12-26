@@ -23,6 +23,14 @@
         showWatchesPanel();
         return;
       }
+      if (tab === "memory") {
+        showMemoryPanel();
+        return;
+      }
+      if (tab === "traces") {
+        showTracesPanel();
+        return;
+      }
       document.querySelector(".layout").setAttribute("data-active-tab", tab);
       document.querySelectorAll(".mobile-tabs .tab").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
@@ -261,8 +269,60 @@
     } catch (_) {}
   }
 
+  function renderMemoryProposalsList(proposals) {
+    const items = proposals || [];
+    const countEl = $("memory-proposals-count");
+    const listEl = $("memory-proposals-list");
+    if (!countEl || !listEl) return;
+    countEl.textContent = String(items.length);
+    listEl.innerHTML = items
+      .map(
+        (p) =>
+          '<li data-proposal="' + M.escapeHtml(p.proposal_id) + '">' +
+          '<div class="badge-row">' +
+          '<span class="badge target">' + M.escapeHtml(p.kind) + "</span>" +
+          (p.supersedes_id ? '<span class="badge risk-high">supersedes</span>' : "") +
+          (p.source_untrusted ? '<span class="badge state-uncertain">external</span>' : "") +
+          "</div>" +
+          "<strong>" + M.escapeHtml(p.summary) + "</strong>" +
+          '<div class="item-meta">' + M.escapeHtml(p.proposal_id) + (p.canonical_key ? " · " + M.escapeHtml(p.canonical_key) : "") + "</div>" +
+          "</li>"
+      )
+      .join("");
+    listEl.querySelectorAll("li").forEach((li) => {
+      li.addEventListener("click", () => showMemoryPanel());
+    });
+  }
+
+  function renderCandidateRunsList(runs) {
+    const items = runs || [];
+    const countEl = $("candidates-count");
+    const listEl = $("candidates-list");
+    if (!countEl || !listEl) return;
+    countEl.textContent = String(items.length);
+    listEl.innerHTML = items
+      .map(
+        (r) =>
+          '<li data-run="' + M.escapeHtml(r.run_id) + '">' +
+          '<div class="badge-row">' +
+          '<span class="badge target">' + M.escapeHtml(r.task_id) + "</span>" +
+          '<span class="badge">' + M.escapeHtml(r.state) + "</span>" +
+          '<span class="badge">N=' + r.candidate_count + "</span>" +
+          "</div>" +
+          "<strong>" + M.escapeHtml(r.run_id) + "</strong>" +
+          '<div class="item-meta">' + (r.winner_candidate_id ? "winner " + M.escapeHtml(r.winner_candidate_id) : "awaiting selection") + "</div>" +
+          "</li>"
+      )
+      .join("");
+    listEl.querySelectorAll("li").forEach((li) => {
+      li.addEventListener("click", () => loadCandidateRunDetail(li.getAttribute("data-run")));
+    });
+  }
+
   function renderQueue(snap) {
     renderDraftsList(snap.pending_drafts || []);
+    renderMemoryProposalsList(snap.pending_memory_proposals || []);
+    renderCandidateRunsList(snap.active_candidate_runs || []);
     renderWatchesList(snap.active_watches || []);
 
     const decs = snap.open_decisions || [];
@@ -1022,6 +1082,442 @@
     }
   }
 
+  // -------------------------------------------------------------------------
+  // Sprint 4: Memory & Preferences, Skills Catalog, Causal Trace, Candidates
+  // -------------------------------------------------------------------------
+
+  async function showMemoryPanel(initialQuery) {
+    document.querySelector(".layout").setAttribute("data-active-tab", "detail");
+    const box = $("detail-body");
+    box.innerHTML = '<p class="muted">Loading memory graph, proposals &amp; skills…</p>';
+    const q = initialQuery || "";
+    try {
+      const [searchRes, proposals, skillsRes] = await Promise.all([
+        apiJson("/v1/memory/search?q=" + encodeURIComponent(q) + "&limit=25"),
+        apiJson("/v1/memory/proposals?state=pending&limit=25"),
+        apiJson("/v1/skills")
+      ]);
+      renderMemoryProposalsList(proposals);
+      const hits = searchRes.hits || [];
+      const skills = skillsRes.skills || [];
+
+      const propsHtml = proposals.length === 0
+        ? '<p class="muted">No pending memory proposals.</p>'
+        : proposals
+            .map((p) =>
+              '<div class="note-item">' +
+              '<div class="badge-row"><span class="badge target">' + M.escapeHtml(p.kind) + "</span>" +
+              (p.canonical_key ? '<span class="badge">' + M.escapeHtml(p.canonical_key) + "</span>" : "") +
+              (p.supersedes_id ? '<span class="badge risk-high">supersedes ' + M.escapeHtml(p.supersedes_id) + "</span>" : "") +
+              (p.source_untrusted ? '<span class="badge state-uncertain">untrusted source</span>' : "") + "</div>" +
+              "<strong>" + M.escapeHtml(p.summary) + "</strong>" +
+              (p.body ? '<div class="item-meta">' + M.escapeHtml(p.body) + "</div>" : "") +
+              '<div class="approve-bar">' +
+              '<button type="button" class="btn small ok mp-approve" data-id="' + M.escapeHtml(p.proposal_id) + '">Approve</button>' +
+              '<button type="button" class="btn small danger mp-dismiss" data-id="' + M.escapeHtml(p.proposal_id) + '">Dismiss</button>' +
+              "</div></div>"
+            )
+            .join("");
+
+      const hitsHtml = hits.length === 0
+        ? '<p class="muted">No matching active memory nodes.</p>'
+        : hits
+            .map((h) => {
+              const n = h.node;
+              return (
+                '<div class="note-item">' +
+                '<div class="badge-row">' +
+                '<span class="badge target">' + M.escapeHtml(n.kind) + "</span>" +
+                (n.pinned ? '<span class="badge receipt">pinned</span>' : "") +
+                (n.canonical_key ? '<span class="badge">' + M.escapeHtml(n.canonical_key) + "</span>" : "") +
+                '<span class="badge">score ' + Number(h.score || 0).toFixed(2) + "</span>" +
+                (h.hop_distance > 0 ? '<span class="badge">' + h.hop_distance + "-hop</span>" : "") +
+                "</div>" +
+                '<div><a href="#" class="watch-open-link mem-open" data-id="' + M.escapeHtml(n.node_id) + '"><strong>' + M.escapeHtml(n.summary) + "</strong></a></div>" +
+                '<div class="item-meta">' + M.escapeHtml(n.node_id) + " · " + M.escapeHtml((h.matched_via || []).join(", ")) + "</div>" +
+                "</div>"
+              );
+            })
+            .join("");
+
+      const skillsHtml = skills.length === 0
+        ? '<p class="muted">No skills indexed in configured skills directory.</p>'
+        : skills
+            .slice(0, 30)
+            .map((s) =>
+              '<div class="note-item">' +
+              '<strong>' + M.escapeHtml(s.name) + '</strong> ' +
+              '<button type="button" class="btn tiny secondary skill-load-btn" data-name="' + M.escapeHtml(s.name) + '">Load Body</button>' +
+              '<div class="item-meta">' + M.escapeHtml(s.description) + " (" + s.body_bytes + " B)</div></div>"
+            )
+            .join("");
+
+      box.innerHTML =
+        '<div class="detail-card">' +
+        "<h3>Memory &amp; Preferences</h3>" +
+        '<div class="search-bar">' +
+        '<input id="mem-search-input" type="text" placeholder="Hybrid FTS + trigram + 2-hop search…" value="' + M.escapeHtml(q) + '">' +
+        '<button type="button" id="mem-search-btn" class="btn small primary">Search</button>' +
+        "</div>" +
+        '<div class="item-meta">pg_trgm=' + (searchRes.pg_trgm_enabled ? "on" : "fallback") + " · " + Number(searchRes.elapsed_ms || 0).toFixed(2) + " ms</div>" +
+        hitsHtml +
+        "</div>" +
+        '<div class="detail-card"><h3>Pending Memory Proposals (' + proposals.length + ")</h3>" + propsHtml + "</div>" +
+        '<div class="detail-card"><h3>Add Active Memory</h3>' +
+        '<div class="watch-form">' +
+        '<select id="mem-add-kind" class="draft-editor"><option value="preference">preference</option><option value="fact">fact</option><option value="person">person</option><option value="project">project</option><option value="repo">repo</option><option value="service">service</option><option value="workstream">workstream</option><option value="decision_precedent">decision_precedent</option><option value="playbook_note">playbook_note</option></select>' +
+        '<input id="mem-add-key" class="draft-editor" placeholder="Canonical key (optional, e.g. pref:pr_style)">' +
+        '<input id="mem-add-summary" class="draft-editor" placeholder="Summary (required, <= 280 chars)">' +
+        '<textarea id="mem-add-body" rows="2" class="draft-editor" placeholder="Detailed body (optional)"></textarea>' +
+        '<div class="approve-bar"><label class="toggle"><input type="checkbox" id="mem-add-pin"><span>Pin to Tier 0</span></label>' +
+        '<button type="button" id="mem-add-btn" class="btn small primary">Save Memory</button></div>' +
+        "</div></div>" +
+        '<div class="detail-card"><h3>Progressive Skills Catalog (' + skills.length + ")</h3>" + skillsHtml +
+        '<pre id="skill-body-preview" class="draft-editor hidden"></pre></div>';
+
+      $("mem-search-btn").addEventListener("click", () => showMemoryPanel($("mem-search-input").value.trim()));
+      $("mem-search-input").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") { e.preventDefault(); showMemoryPanel($("mem-search-input").value.trim()); }
+      });
+      $("mem-add-btn").addEventListener("click", async () => {
+        try {
+          await apiJson("/v1/memory/nodes", {
+            method: "POST",
+            body: JSON.stringify({
+              kind: $("mem-add-kind").value,
+              canonical_key: $("mem-add-key").value.trim() || null,
+              summary: $("mem-add-summary").value.trim(),
+              body: $("mem-add-body").value.trim(),
+              pinned: $("mem-add-pin").checked
+            })
+          });
+          showMemoryPanel(q);
+        } catch (err) { alert("Add memory failed: " + err.message); }
+      });
+      box.querySelectorAll(".mp-approve").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            await apiJson("/v1/memory/proposals/" + encodeURIComponent(btn.getAttribute("data-id")) + "/approve", { method: "POST", body: "{}" });
+            showMemoryPanel(q);
+          } catch (err) { alert("Approve failed: " + err.message); }
+        });
+      });
+      box.querySelectorAll(".mp-dismiss").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            await apiJson("/v1/memory/proposals/" + encodeURIComponent(btn.getAttribute("data-id")) + "/dismiss", { method: "POST", body: "{}" });
+            showMemoryPanel(q);
+          } catch (err) { alert("Dismiss failed: " + err.message); }
+        });
+      });
+      box.querySelectorAll(".mem-open").forEach((a) => {
+        a.addEventListener("click", (e) => { e.preventDefault(); loadMemoryNodeDetail(a.getAttribute("data-id")); });
+      });
+      box.querySelectorAll(".skill-load-btn").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            const res = await apiJson("/v1/skills/" + encodeURIComponent(btn.getAttribute("data-name")));
+            const pre = $("skill-body-preview");
+            pre.classList.remove("hidden");
+            pre.textContent = "// Traced load event: " + res.trace_event_id + "\n\n" + (res.skill ? res.skill.body : "");
+          } catch (err) { alert("Load skill failed: " + err.message); }
+        });
+      });
+    } catch (e) {
+      box.innerHTML = '<div class="detail-card"><p class="muted">Error: ' + M.escapeHtml(e.message) + "</p></div>";
+    }
+  }
+
+  async function loadMemoryNodeDetail(nodeId) {
+    document.querySelector(".layout").setAttribute("data-active-tab", "detail");
+    const box = $("detail-body");
+    box.innerHTML = '<p class="muted">Loading memory ' + M.escapeHtml(nodeId) + "…</p>";
+    try {
+      const detail = await apiJson("/v1/memory/nodes/" + encodeURIComponent(nodeId));
+      const n = detail.node;
+      const hist = detail.supersession_history || [];
+      const histHtml = hist
+        .map((h) =>
+          '<div class="note-item"><span class="badge">' + M.escapeHtml(h.status) + "</span> " +
+          '<a href="#" class="watch-open-link mem-open" data-id="' + M.escapeHtml(h.node_id) + '"><strong>' + M.escapeHtml(h.summary) + "</strong></a>" +
+          '<div class="item-meta">' + M.escapeHtml(h.node_id) + " · valid_from=" + M.escapeHtml(h.valid_from) +
+          (h.valid_until ? " · valid_until=" + M.escapeHtml(h.valid_until) : "") + "</div></div>"
+        )
+        .join("");
+      box.innerHTML =
+        '<div class="detail-card">' +
+        '<div class="badge-row"><span class="badge target">' + M.escapeHtml(n.kind) + "</span>" +
+        '<span class="badge">' + M.escapeHtml(n.status) + "</span>" +
+        (n.pinned ? '<span class="badge receipt">pinned</span>' : "") +
+        (n.canonical_key ? '<span class="badge">' + M.escapeHtml(n.canonical_key) + "</span>" : "") + "</div>" +
+        "<h3>" + M.escapeHtml(n.summary) + "</h3>" +
+        (n.body ? '<pre class="draft-editor">' + M.escapeHtml(n.body) + "</pre>" : "") +
+        '<div class="item-meta">' + M.escapeHtml(n.node_id) + " · by " + M.escapeHtml(n.created_by) + "</div>" +
+        (n.status === "active"
+          ? '<div class="approve-bar">' +
+            '<button type="button" id="mem-pin-btn" class="btn small secondary">' + (n.pinned ? "Unpin" : "Pin to Tier 0") + "</button>" +
+            '<button type="button" id="mem-back-btn" class="btn small secondary">Back to Memory</button></div>' +
+            '<div class="watch-form">' +
+            '<input id="mem-sup-summary" class="draft-editor" placeholder="Replacement summary to atomically supersede this memory">' +
+            '<textarea id="mem-sup-body" rows="2" class="draft-editor" placeholder="Replacement body (optional)"></textarea>' +
+            '<div class="approve-bar"><button type="button" id="mem-sup-btn" class="btn small warn">Supersede Atomically</button></div></div>'
+          : '<div class="approve-bar"><button type="button" id="mem-back-btn" class="btn small secondary">Back to Memory</button></div>') +
+        "</div>" +
+        '<div class="detail-card"><h3>Supersession History (' + hist.length + ")</h3>" + histHtml + "</div>";
+
+      $("mem-back-btn").addEventListener("click", () => showMemoryPanel());
+      if ($("mem-pin-btn")) {
+        $("mem-pin-btn").addEventListener("click", async () => {
+          await apiJson("/v1/memory/nodes/" + encodeURIComponent(n.node_id) + "/pin", {
+            method: "POST",
+            body: JSON.stringify({ pinned: !n.pinned })
+          });
+          loadMemoryNodeDetail(n.node_id);
+        });
+      }
+      if ($("mem-sup-btn")) {
+        $("mem-sup-btn").addEventListener("click", async () => {
+          try {
+            const res = await apiJson("/v1/memory/nodes/" + encodeURIComponent(n.node_id) + "/supersede", {
+              method: "POST",
+              body: JSON.stringify({
+                summary: $("mem-sup-summary").value.trim(),
+                body: $("mem-sup-body").value.trim()
+              })
+            });
+            loadMemoryNodeDetail(res.new_node.node_id);
+          } catch (err) { alert("Supersede failed: " + err.message); }
+        });
+      }
+      box.querySelectorAll(".mem-open").forEach((a) => {
+        a.addEventListener("click", (e) => { e.preventDefault(); loadMemoryNodeDetail(a.getAttribute("data-id")); });
+      });
+    } catch (e) {
+      box.innerHTML = '<div class="detail-card"><p class="muted">Error: ' + M.escapeHtml(e.message) + "</p></div>";
+    }
+  }
+
+  async function showTracesPanel(initialCorrId) {
+    document.querySelector(".layout").setAttribute("data-active-tab", "detail");
+    const box = $("detail-body");
+    box.innerHTML = '<p class="muted">Loading causal traces…</p>';
+    try {
+      const recent = await apiJson("/v1/traces?limit=25");
+      const listHtml = recent.length === 0
+        ? '<p class="muted">No causal correlation roots recorded yet.</p>'
+        : recent
+            .map((r) =>
+              '<div class="note-item">' +
+              '<a href="#" class="watch-open-link trace-open" data-corr="' + M.escapeHtml(r.root_correlation_id) + '"><strong>' + M.escapeHtml(r.root_correlation_id) + "</strong></a> " +
+              '<span class="badge">turns ' + r.turn_count + "</span> " +
+              '<span class="badge">drafts ' + r.draft_count + "</span> " +
+              '<span class="badge">watches ' + r.watch_count + "</span> " +
+              '<span class="badge">tasks ' + r.task_count + "</span>" +
+              '<div class="item-meta">' + M.escapeHtml(r.preview || "") + " · " + M.escapeHtml(r.last_activity_at) + "</div></div>"
+            )
+            .join("");
+      box.innerHTML =
+        '<div class="detail-card"><h3>Causal Trace Explorer</h3>' +
+        '<div class="search-bar">' +
+        '<input id="trace-lookup-input" type="text" placeholder="root_correlation_id, turn_id, task_id, draft_id, or watch_id" value="' + M.escapeHtml(initialCorrId || "") + '">' +
+        '<button type="button" id="trace-lookup-btn" class="btn small primary">Inspect</button>' +
+        "</div>" +
+        '<div id="trace-waterfall-mount"></div>' +
+        "</div>" +
+        '<div class="detail-card"><h3>Recent Correlation Roots</h3>' + listHtml + "</div>";
+
+      $("trace-lookup-btn").addEventListener("click", () => {
+        const id = $("trace-lookup-input").value.trim();
+        if (id) loadCausalTrace(id);
+      });
+      box.querySelectorAll(".trace-open").forEach((a) => {
+        a.addEventListener("click", (e) => {
+          e.preventDefault();
+          const id = a.getAttribute("data-corr");
+          $("trace-lookup-input").value = id;
+          loadCausalTrace(id);
+        });
+      });
+      if (initialCorrId) loadCausalTrace(initialCorrId);
+    } catch (e) {
+      box.innerHTML = '<div class="detail-card"><p class="muted">Error: ' + M.escapeHtml(e.message) + "</p></div>";
+    }
+  }
+
+  async function loadCausalTrace(correlationId) {
+    const mount = $("trace-waterfall-mount");
+    if (!mount) return;
+    mount.innerHTML = '<p class="muted">Loading waterfall for ' + M.escapeHtml(correlationId) + "…</p>";
+    try {
+      const tr = await apiJson("/v1/traces/" + encodeURIComponent(correlationId));
+      const spans = tr.spans || [];
+      let minStart = Infinity;
+      let maxEnd = 0;
+      spans.forEach((s) => {
+        if (s.start_time_unix_nano > 0) {
+          minStart = Math.min(minStart, s.start_time_unix_nano);
+          maxEnd = Math.max(maxEnd, s.end_time_unix_nano);
+        }
+      });
+      const totalNs = Math.max(1, maxEnd - (Number.isFinite(minStart) ? minStart : 0));
+      const rows = spans
+        .map((s) => {
+          const leftPct = Number.isFinite(minStart) && s.start_time_unix_nano >= minStart
+            ? ((s.start_time_unix_nano - minStart) / totalNs) * 100
+            : 0;
+          const widthPct = Math.max(2, ((Math.max(0, s.end_time_unix_nano - s.start_time_unix_nano)) / totalNs) * 100);
+          const cls = s.status === "ok" ? "status-ok" : (s.status === "error" ? "status-error" : "");
+          return (
+            '<div class="waterfall-row">' +
+            '<div title="' + M.escapeHtml(s.kind + " · " + s.span_id) + '"><code>' + M.escapeHtml(s.name) + "</code></div>" +
+            '<div class="waterfall-track"><div class="waterfall-bar ' + cls + '" style="left:' + leftPct.toFixed(1) + '%;width:' + Math.min(100 - leftPct, widthPct).toFixed(1) + '%"></div></div>' +
+            '<div class="muted">' + s.duration_ms + "ms</div>" +
+            "</div>"
+          );
+        })
+        .join("");
+      mount.innerHTML =
+        '<div class="badge-row" style="margin-top:8px">' +
+        '<span class="badge target">trace ' + M.escapeHtml(tr.trace_id) + "</span>" +
+        '<span class="badge">spans ' + tr.span_count + "</span>" +
+        '<span class="badge">depth ' + tr.max_causal_depth + "</span>" +
+        '<button type="button" id="trace-otel-btn" class="btn tiny secondary">OTel JSON</button>' +
+        "</div>" + rows +
+        '<pre id="trace-otel-pre" class="draft-editor hidden"></pre>';
+      $("trace-otel-btn").addEventListener("click", async () => {
+        const otel = await apiJson("/v1/traces/" + encodeURIComponent(correlationId) + "?format=otel");
+        const pre = $("trace-otel-pre");
+        pre.classList.remove("hidden");
+        pre.textContent = JSON.stringify(otel, null, 2);
+      });
+    } catch (e) {
+      mount.innerHTML = '<p class="muted">Trace error: ' + M.escapeHtml(e.message) + "</p>";
+    }
+  }
+
+  async function showCandidatesPanel() {
+    document.querySelector(".layout").setAttribute("data-active-tab", "detail");
+    const box = $("detail-body");
+    box.innerHTML = '<p class="muted">Loading candidate runs…</p>';
+    try {
+      const runs = await apiJson("/v1/candidates?limit=25");
+      renderCandidateRunsList(runs);
+      const listHtml = runs.length === 0
+        ? '<p class="muted">No multi-candidate runs yet. Dispatch via chat (`dispatch &lt;task-id&gt; --candidates 3`) or below.</p>'
+        : runs
+            .map((r) =>
+              '<div class="note-item"><a href="#" class="watch-open-link cand-open" data-run="' + M.escapeHtml(r.run_id) + '"><strong>' + M.escapeHtml(r.run_id) + "</strong></a> " +
+              '<span class="badge target">' + M.escapeHtml(r.task_id) + "</span> " +
+              '<span class="badge">' + M.escapeHtml(r.state) + "</span> " +
+              '<span class="badge">N=' + r.candidate_count + "</span>" +
+              (r.winner_candidate_id ? ' <span class="badge receipt">winner ' + M.escapeHtml(r.winner_candidate_id) + "</span>" : "") +
+              "</div>"
+            )
+            .join("");
+      box.innerHTML =
+        '<div class="detail-card"><h3>Multi-Candidate Workflows</h3>' +
+        '<div class="search-bar">' +
+        '<input id="cand-task-id" type="text" placeholder="Task ID (e.g. t-abc123)">' +
+        '<input id="cand-count" type="number" min="2" max="8" value="2" style="max-width:70px">' +
+        '<button type="button" id="cand-dispatch-btn" class="btn small primary">Dispatch</button>' +
+        "</div>" + listHtml + "</div>";
+      $("cand-dispatch-btn").addEventListener("click", async () => {
+        try {
+          const run = await apiJson("/v1/candidates/dispatch", {
+            method: "POST",
+            body: JSON.stringify({
+              task_id: $("cand-task-id").value.trim(),
+              candidate_count: Number($("cand-count").value || 2)
+            })
+          });
+          loadCandidateRunDetail(run.run_id);
+        } catch (err) { alert("Dispatch failed: " + err.message); }
+      });
+      box.querySelectorAll(".cand-open").forEach((a) => {
+        a.addEventListener("click", (e) => { e.preventDefault(); loadCandidateRunDetail(a.getAttribute("data-run")); });
+      });
+    } catch (e) {
+      box.innerHTML = '<div class="detail-card"><p class="muted">Error: ' + M.escapeHtml(e.message) + "</p></div>";
+    }
+  }
+
+  async function loadCandidateRunDetail(runId) {
+    document.querySelector(".layout").setAttribute("data-active-tab", "detail");
+    const box = $("detail-body");
+    box.innerHTML = '<p class="muted">Loading candidate run ' + M.escapeHtml(runId) + "…</p>";
+    try {
+      const data = await apiJson("/v1/candidates/" + encodeURIComponent(runId));
+      const run = data.run;
+      const cards = (run.candidates || [])
+        .map((c) => {
+          const gateBadge = c.gate_passed === true
+            ? '<span class="badge receipt">GATES PASS</span>'
+            : (c.gate_passed === false ? '<span class="badge state-uncertain">GATES FAIL</span>' : '<span class="badge">gates pending</span>');
+          const artBtns = (c.gate_artifact_ids || [])
+            .map((aid) => '<button type="button" class="badge receipt cand-art-btn" data-art="' + M.escapeHtml(aid) + '">' + M.escapeHtml(aid) + "</button>")
+            .join(" ");
+          const canSelect = run.state !== "selected" && c.state !== "failed" && c.state !== "cleaned";
+          return (
+            '<div class="candidate-card' + (c.state === "winner" ? " winner" : "") + '">' +
+            '<div class="badge-row"><span class="badge target">c' + c.candidate_index + "</span>" +
+            '<span class="badge">' + M.escapeHtml(c.state) + "</span>" + gateBadge + "</div>" +
+            "<strong>" + M.escapeHtml(c.agent_kind + (c.model ? " / " + c.model : "")) + "</strong>" +
+            '<div class="item-meta">' + M.escapeHtml(c.candidate_id) + "<br>branch: " + M.escapeHtml(c.branch || "-") +
+            (c.head_sha ? "<br>head: " + M.escapeHtml(c.head_sha.slice(0, 12)) : "") + "</div>" +
+            (c.gate_summary ? '<div class="item-meta">' + M.escapeHtml(c.gate_summary) + "</div>" : "") +
+            (artBtns ? '<div class="badge-row" style="margin-top:6px">' + artBtns + "</div>" : "") +
+            (canSelect
+              ? '<div class="approve-bar"><button type="button" class="btn small ok cand-select-btn" data-cid="' + M.escapeHtml(c.candidate_id) + '">Select Winner</button></div>'
+              : "") +
+            "</div>"
+          );
+        })
+        .join("");
+
+      box.innerHTML =
+        '<div class="detail-card">' +
+        '<div class="badge-row"><span class="badge target">' + M.escapeHtml(run.task_id) + "</span>" +
+        '<span class="badge">' + M.escapeHtml(run.state) + "</span>" +
+        (run.winner_candidate_id ? '<span class="badge receipt">winner ' + M.escapeHtml(run.winner_candidate_id) + "</span>" : "") + "</div>" +
+        "<h3>Candidate Run " + M.escapeHtml(run.run_id) + "</h3>" +
+        '<p class="muted">Operator winner selection records the winning candidate locally; it never merges or sends anything externally.</p>' +
+        '<input id="cand-select-reason" class="draft-editor" placeholder="Selection reason (optional)">' +
+        '<div class="candidate-grid">' + cards + "</div>" +
+        '<pre id="cand-receipt-pre" class="draft-editor hidden"></pre>' +
+        '<div class="approve-bar"><button type="button" id="cand-back-btn" class="btn small secondary">All Runs</button></div>' +
+        "</div>";
+
+      $("cand-back-btn").addEventListener("click", () => showCandidatesPanel());
+      box.querySelectorAll(".cand-select-btn").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            await apiJson("/v1/candidates/" + encodeURIComponent(run.run_id) + "/select", {
+              method: "POST",
+              body: JSON.stringify({
+                candidate_id: btn.getAttribute("data-cid"),
+                reason: $("cand-select-reason").value.trim()
+              })
+            });
+            loadCandidateRunDetail(run.run_id);
+          } catch (err) { alert("Select winner failed: " + err.message); }
+        });
+      });
+      box.querySelectorAll(".cand-art-btn").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const art = await apiJson("/v1/artifacts/" + encodeURIComponent(btn.getAttribute("data-art")));
+          const pre = $("cand-receipt-pre");
+          pre.classList.remove("hidden");
+          pre.textContent = JSON.stringify(art, null, 2);
+        });
+      });
+    } catch (e) {
+      box.innerHTML = '<div class="detail-card"><p class="muted">Error: ' + M.escapeHtml(e.message) + "</p></div>";
+    }
+  }
+
+  $("memory-tab-btn").addEventListener("click", () => showMemoryPanel());
+  $("traces-tab-btn").addEventListener("click", () => showTracesPanel());
+  $("candidates-tab-btn").addEventListener("click", () => showCandidatesPanel());
   $("watches-tab-btn").addEventListener("click", () => showWatchesPanel());
   $("settings-btn").addEventListener("click", () => showSettingsPanel());
   $("passkey-btn").addEventListener("click", () => showPasskeyPanel());

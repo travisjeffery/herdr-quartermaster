@@ -17,10 +17,12 @@ pub mod envelope;
 pub mod error;
 pub mod failure;
 pub mod ids;
+pub mod memory;
 pub mod messages;
 pub mod models;
 pub mod pane_metadata;
 pub mod prime;
+pub mod redact;
 pub mod review;
 pub mod runtime;
 pub mod schedules;
@@ -124,6 +126,23 @@ pub use ids::{
     mint_protocol_id, require_task_id, short_id_with_rng, valid_task_id, EXTERNAL_DEP_PREFIX,
     TASK_ID_ATTEMPTS, TASK_ID_PREFIX, TASK_SHORT_ID_LEN,
 };
+pub use memory::{
+    compute_hybrid_memory_score, expand_two_hop_graph, extract_seed_entities,
+    is_valid_memory_node_id, is_valid_memory_proposal_id, is_valid_skill_name,
+    normalize_memory_tags, parse_skill_frontmatter, require_memory_node_id,
+    require_memory_proposal_id, transition_memory_proposal, trigram_similarity,
+    validate_canonical_key, validate_edge_weight, validate_memory_body, validate_memory_confidence,
+    validate_memory_summary, MemoryEdge, MemoryEdgeRelation, MemoryEdgeSpec, MemoryNode,
+    MemoryNodeDetail, MemoryNodeKind, MemoryNodeStatus, MemoryProposal, MemoryProposalAggregate,
+    MemoryProposalCommand, MemoryProposalState, MemoryProposalTransition, MemorySearchHit,
+    MemorySearchResult, SkillDocument, SkillSummary, DEFAULT_MEMORY_SEARCH_LIMIT,
+    DEFAULT_TIER2_BUDGET_CHARS, EVENT_MEMORY_EDGE_ADDED, EVENT_MEMORY_NODE_CREATED,
+    EVENT_MEMORY_NODE_PINNED, EVENT_MEMORY_NODE_SUPERSEDED, EVENT_MEMORY_PROPOSAL_APPROVED,
+    EVENT_MEMORY_PROPOSAL_CREATED, EVENT_MEMORY_PROPOSAL_DISMISSED, EVENT_SKILL_LOADED,
+    MAX_MEMORY_BODY_BYTES, MAX_MEMORY_CANONICAL_KEY_BYTES, MAX_MEMORY_SEARCH_HOPS,
+    MAX_MEMORY_SUMMARY_BYTES, MAX_MEMORY_TAGS, MAX_SKILL_BODY_BYTES, MAX_SKILL_CATALOG_DESC_CHARS,
+    MAX_TIER2_FULL_BODY_HITS,
+};
 pub use messages::{
     file_claim_lease_fields, format_broadcast_note, format_doorbell_pointer,
     is_hook_steerable_agent_kind, is_valid_message_kind, normalize_file_claim_path,
@@ -186,6 +205,9 @@ pub use prime::{
     DISPATCH_NOTE_PREFIX, EVENT_TASK_DISPATCHED, EVENT_TASK_DISPATCH_ATTACHED,
     EVENT_TASK_DISPATCH_FAILED, PRIME_NOTE_SOFT_CAP_CHARS,
 };
+pub use redact::{
+    is_sensitive_json_key, redact_json_secrets, redact_secrets, redact_trace_attributes,
+};
 pub use review::{
     format_review_question_note, format_review_request_note, format_review_verdict_note,
     format_round_progress, require_head_sha, review_round_key, validate_distinct_reviewer_actor,
@@ -242,8 +264,11 @@ pub use time::{
     parse_timestamp_or_duration, truncate_to_micros,
 };
 pub use trace::{
-    build_task_trace, deterministic_span_id, deterministic_trace_id, evaluate_replay_corpus,
-    render_trace_jsonl, render_trace_otel_json, replay_task_metrics, AgentModelRoi,
+    build_causal_trace, build_task_trace, deterministic_span_id, deterministic_trace_id,
+    evaluate_assistant_replay, evaluate_replay_corpus, evaluate_replay_corpus_with_assistant,
+    render_causal_trace_jsonl, render_causal_trace_otel_json, render_trace_jsonl,
+    render_trace_otel_json, replay_task_metrics, AgentModelRoi, AssistantReplayInput,
+    AssistantReplayMetrics, CausalCorrelationSummary, CausalTrace, CausalTraceInput,
     ReplayEvalReport, RepoEvalSummary, SpanStatus, TaskReplayMetrics, TaskTrace, TaskTraceInput,
     TraceSpan, TraceTaskInfo,
 };

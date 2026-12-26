@@ -1554,12 +1554,31 @@ pub fn truncate_head_tail(input: &str, max_bytes: usize) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FastPathCommand {
     Status,
-    Ack { ids: Vec<String> },
-    Answer { target_id: String, answer: String },
-    Approve { draft_id: String },
-    Reject { draft_id: String, reason: String },
-    Close { task_id: String, reason: String },
+    Ack {
+        ids: Vec<String>,
+    },
+    Answer {
+        target_id: String,
+        answer: String,
+    },
+    Approve {
+        draft_id: String,
+    },
+    Reject {
+        draft_id: String,
+        reason: String,
+    },
+    Close {
+        task_id: String,
+        reason: String,
+    },
     WatchList,
+    DispatchCandidates {
+        task_id: String,
+        count: usize,
+        agents: Vec<String>,
+        models: Vec<String>,
+    },
 }
 
 impl FastPathCommand {
@@ -1636,6 +1655,68 @@ impl FastPathCommand {
                 Some(Self::Close {
                     task_id,
                     reason: reason.to_string(),
+                })
+            }
+            "dispatch" | "/candidates" => {
+                let task_id = parts.next()?.to_string();
+                if !crate::ids::valid_task_id(&task_id) {
+                    return None;
+                }
+                let tokens: Vec<&str> = parts.collect();
+                let mut count: Option<usize> = None;
+                let mut agents = Vec::new();
+                let mut models = Vec::new();
+                let mut i = 0;
+                if verb == "/candidates" && !tokens.is_empty() && !tokens[0].starts_with("--") {
+                    count = tokens[0].parse::<usize>().ok();
+                    i = 1;
+                }
+                while i < tokens.len() {
+                    match tokens[i] {
+                        "--candidates" | "-n" => {
+                            i += 1;
+                            if i >= tokens.len() {
+                                return None;
+                            }
+                            count = tokens[i].parse::<usize>().ok();
+                        }
+                        "--agent" | "--candidate-agent" => {
+                            i += 1;
+                            if i >= tokens.len() {
+                                return None;
+                            }
+                            for part in tokens[i].split(',') {
+                                let p = part.trim();
+                                if !p.is_empty() {
+                                    agents.push(p.to_string());
+                                }
+                            }
+                        }
+                        "--model" | "--candidate-model" => {
+                            i += 1;
+                            if i >= tokens.len() {
+                                return None;
+                            }
+                            for part in tokens[i].split(',') {
+                                let p = part.trim();
+                                if !p.is_empty() {
+                                    models.push(p.to_string());
+                                }
+                            }
+                        }
+                        _ => return None,
+                    }
+                    i += 1;
+                }
+                let count = count?;
+                if crate::candidates::validate_candidate_count(count).is_err() {
+                    return None;
+                }
+                Some(Self::DispatchCandidates {
+                    task_id,
+                    count,
+                    agents,
+                    models,
                 })
             }
             _ => None,
@@ -1781,6 +1862,14 @@ pub struct AssistantConfig {
     pub vapid_private_key_file: Option<String>,
     #[serde(default)]
     pub vapid_subject: Option<String>,
+    #[serde(default)]
+    pub skills_dir: Option<String>,
+    #[serde(default = "default_tier2_budget_chars")]
+    pub tier2_budget_chars: usize,
+}
+
+fn default_tier2_budget_chars() -> usize {
+    crate::memory::DEFAULT_TIER2_BUDGET_CHARS
 }
 
 fn default_passkey_threshold() -> u8 {
@@ -1857,6 +1946,8 @@ impl Default for AssistantConfig {
             vapid_public_key: None,
             vapid_private_key_file: None,
             vapid_subject: None,
+            skills_dir: None,
+            tier2_budget_chars: default_tier2_budget_chars(),
         }
     }
 }

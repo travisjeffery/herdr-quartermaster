@@ -135,6 +135,10 @@ pub struct AssistantSection {
     pub vapid_private_key_file: Option<String>,
     #[serde(default)]
     pub vapid_subject: Option<String>,
+    #[serde(default)]
+    pub skills_dir: Option<String>,
+    #[serde(default)]
+    pub tier2_budget_chars: Option<usize>,
 }
 
 /// One deterministic pre-review command gate configured under
@@ -700,6 +704,17 @@ impl QmConfig {
                 .filter(|s| !s.is_empty())
             {
                 cfg.vapid_subject = Some(vsub.to_string());
+            }
+            if let Some(sdir) = a
+                .skills_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cfg.skills_dir = Some(sdir.to_string());
+            }
+            if let Some(t2) = a.tier2_budget_chars {
+                cfg.tier2_budget_chars = t2.clamp(512, 32_000);
             }
         }
         if let Some(d) = &self.desk {

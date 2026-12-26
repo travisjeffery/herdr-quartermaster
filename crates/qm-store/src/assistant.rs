@@ -160,12 +160,12 @@ pub struct StreamSnapshotData {
 const SELECT_THREAD_COLS: &str = "\
     thread_id, title, stream_id, runner_kind, model, lane_epoch, created_at, updated_at";
 
-const SELECT_INPUT_COLS: &str = "\
+pub(crate) const SELECT_INPUT_COLS: &str = "\
     input_id, thread_id, client_id, source, mode, lane, state, text_body, payload_sha256, \
     reply_to_json::text, attachment_ids::text, turn_id, causation_event_id, root_correlation_id, \
     causal_depth, reconcile_note, admitted_at, started_at, ended_at, updated_at";
 
-const SELECT_TURN_COLS: &str = "\
+pub(crate) const SELECT_TURN_COLS: &str = "\
     turn_id, thread_id, lane, lane_epoch, runner_kind, model, runner_session_id, state, \
     assistant_text, tool_summary_json::text, causation_event_id, root_correlation_id, causal_depth, \
     input_tokens, output_tokens, started_at, ended_at";
@@ -189,7 +189,7 @@ fn scan_thread(row: &Row) -> Result<DeskThread, StoreError> {
     })
 }
 
-fn scan_input(row: &Row) -> Result<DeskInput, StoreError> {
+pub(crate) fn scan_input(row: &Row) -> Result<DeskInput, StoreError> {
     let source_raw: String = row.get(3);
     let mode_raw: String = row.get(4);
     let state_raw: String = row.get(6);
@@ -232,7 +232,7 @@ fn scan_input(row: &Row) -> Result<DeskInput, StoreError> {
     })
 }
 
-fn scan_turn(row: &Row) -> Result<DeskTurn, StoreError> {
+pub(crate) fn scan_turn(row: &Row) -> Result<DeskTurn, StoreError> {
     let runner_raw: String = row.get(4);
     let state_raw: String = row.get(7);
     let started_at: SystemTime = row.get(15);

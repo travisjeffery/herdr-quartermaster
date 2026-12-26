@@ -12,10 +12,11 @@ use clap::Parser;
 use qm_assistant::{
     AgyRunnerConfig, AgyStreamRunner, AssistantRunner, CommandHttpTransport, ConnectorRegistry,
     CronRoutineProbe, CurlWebPushTransport, DesktopNotifier, DraftExecutor, DryRunEmailAdapter,
-    EmailAdapter, GhPrProbe, GhReleaseProbe, GhRunProbe, GithubConnector, GithubConnectorConfig,
-    GmailConnector, GmailQueryProbe, GwsEmailAdapter, GwsEmailConfig, HttpProbe, LinearConnector,
-    LinearIssueProbe, McpMuxClient, McpMuxConfig, NotificationDispatcher,
-    NotificationDispatcherConfig, NotionConnector, PiRpcRunner, PiRunnerConfig, ProbeRegistry,
+    EmailAdapter, GhPrProbe, GhReleaseProbe, GhRunProbe, GitCandidateWorktreePreparer,
+    GithubConnector, GithubConnectorConfig, GmailConnector, GmailQueryProbe, GwsEmailAdapter,
+    GwsEmailConfig, HttpProbe, LinearConnector, LinearIssueProbe, McpMuxClient, McpMuxConfig,
+    NotificationDispatcher, NotificationDispatcherConfig, NotionConnector,
+    OrchestratorCandidateChatDispatcher, PiRpcRunner, PiRunnerConfig, ProbeRegistry,
     SlackConnector, SlackThreadProbe, TaskStateProbe, ToolPolicyInterceptor, TurnCoordinator,
     VapidKeyPair, WatchEngine, WatchEngineConfig, WebPushNotifier,
 };
@@ -24,7 +25,11 @@ use qm_desk_server::{
     build_router, default_desk_socket_path, AppState, AuthConfig, LocalUnixPeer, PasskeyManager,
     UnixTailscaleWhois, WebAuthnConfig,
 };
-use qm_store::{default_config_path, load_config_from_path, ConnectConfig, Store, WriteStore};
+use qm_herdr::SocketHerdrBackend;
+use qm_store::{
+    default_config_path, load_config_from_path, resolve_worktree_root, ConnectConfig, Store,
+    WriteStore,
+};
 use tokio::net::{TcpListener, UnixListener};
 
 #[derive(Debug, Parser)]
@@ -158,6 +163,26 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         policy_interceptor,
     )
     .await?;
+    match resolve_worktree_root(&qm_cfg) {
+        Ok(worktree_root) => {
+            let herdr = Arc::new(SocketHerdrBackend::from_env(qm_cfg.herdr_socket.as_deref()));
+            let worktrees = Arc::new(GitCandidateWorktreePreparer);
+            coordinator.set_candidate_dispatcher(Arc::new(
+                OrchestratorCandidateChatDispatcher::new(
+                    writer.clone(),
+                    qm_cfg.clone(),
+                    worktree_root,
+                    herdr,
+                    worktrees,
+                ),
+            ));
+        }
+        Err(err) => {
+            eprintln!(
+                "qm-desk: multi-candidate launcher disabled (could not resolve worktree root: {err})"
+            );
+        }
+    }
 
     // Build strictly allowlisted connector registry (refusing `admitter` at construction and call time).
     let mut registry = ConnectorRegistry::new();

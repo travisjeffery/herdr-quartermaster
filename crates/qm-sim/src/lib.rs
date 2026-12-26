@@ -13,6 +13,7 @@ pub mod draft_world;
 pub mod git;
 pub mod herdr;
 pub mod ids;
+pub mod memory_world;
 pub mod rng;
 pub mod store;
 pub mod watch_world;
@@ -24,6 +25,7 @@ pub use draft_world::{SimDraftAction, SimDraftChallenge, SimDraftWorld, SimExter
 pub use git::{FaultInjectingGit, RemovedWorktreeRecord, SimWorktree};
 pub use herdr::{FaultInjectingHerdr, InjectedHerdrFault, SimPane};
 pub use ids::SimIdSource;
+pub use memory_world::{SimMemoryAction, SimMemoryWorld};
 pub use rng::SeededRng;
 pub use store::{
     SimCleanupProj, SimDispatch, SimEvent, SimReviewLoop, SimReviewRound, SimStore, SimTask,

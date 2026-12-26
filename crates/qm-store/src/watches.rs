@@ -43,7 +43,7 @@ async fn append_minted_event_tx(
     Ok((event_id, seq))
 }
 
-const SELECT_WATCH_COLS: &str = "\
+pub(crate) const SELECT_WATCH_COLS: &str = "\
     watch_id, label, probe_kind, probe_spec_json::text, state, on_trigger, \
     interval_secs, max_triggers, trigger_count, wake_window_json::text, \
     cursor_json::text, eval_fencing, consecutive_failures, last_error, \
@@ -126,7 +126,7 @@ pub struct WakeSnoozedWatchResult {
     pub snoozed_payload: Option<Value>,
 }
 
-fn scan_watch(row: &Row) -> Result<(WatchRecord, WatchAggregate), StoreError> {
+pub(crate) fn scan_watch(row: &Row) -> Result<(WatchRecord, WatchAggregate), StoreError> {
     let probe_kind_str: String = row.get(2);
     let probe_kind = WatchProbeKind::parse(&probe_kind_str)?;
     let spec_text: String = row.get(3);
@@ -213,7 +213,7 @@ fn scan_watch(row: &Row) -> Result<(WatchRecord, WatchAggregate), StoreError> {
     Ok((record, agg))
 }
 
-fn scan_evaluation(row: &Row) -> Result<WatchEvaluationRecord, StoreError> {
+pub(crate) fn scan_evaluation(row: &Row) -> Result<WatchEvaluationRecord, StoreError> {
     let outcome_str: String = row.get(2);
     let outcome = WatchEvalOutcome::parse(&outcome_str)?;
     let evidence_text: String = row.get(3);

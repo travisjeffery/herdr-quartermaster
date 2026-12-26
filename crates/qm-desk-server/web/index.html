@@ -17,6 +17,9 @@
       <span class="pill" id="lane-pill">idle</span>
     </div>
     <div class="actions">
+      <button id="memory-tab-btn" type="button" class="btn secondary">Memory</button>
+      <button id="traces-tab-btn" type="button" class="btn secondary">Traces</button>
+      <button id="candidates-tab-btn" type="button" class="btn secondary">Candidates</button>
       <button id="watches-tab-btn" type="button" class="btn secondary">Watches &amp; Routines</button>
       <button id="settings-btn" type="button" class="btn secondary">Settings</button>
       <button id="passkey-btn" type="button" class="btn secondary">Passkeys</button>
@@ -27,6 +30,8 @@
   <nav class="mobile-tabs" aria-label="Views">
     <button type="button" class="tab active" data-tab="chat">Chat</button>
     <button type="button" class="tab" data-tab="queue">Queue</button>
+    <button type="button" class="tab" data-tab="memory">Memory</button>
+    <button type="button" class="tab" data-tab="traces">Traces</button>
     <button type="button" class="tab" data-tab="watches">Watches</button>
     <button type="button" class="tab" data-tab="detail">Detail</button>
   </nav>
@@ -39,6 +44,10 @@
       </div>
       <div class="section-label">Approvals &amp; Drafts (<span id="drafts-count">0</span>)</div>
       <ul class="item-list" id="drafts-list"></ul>
+      <div class="section-label">Memory Proposals (<span id="memory-proposals-count">0</span>)</div>
+      <ul class="item-list" id="memory-proposals-list"></ul>
+      <div class="section-label">Candidate Runs (<span id="candidates-count">0</span>)</div>
+      <ul class="item-list" id="candidates-list"></ul>
       <div class="section-label">Watches &amp; Routines (<span id="watches-count">0</span>)</div>
       <ul class="item-list" id="watches-list"></ul>
       <div class="section-label">Open Decisions (<span id="decisions-count">0</span>)</div>

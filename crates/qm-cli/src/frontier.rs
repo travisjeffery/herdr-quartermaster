@@ -550,6 +550,60 @@ pub fn render_replay_eval_report_text(rep: &ReplayEvalReport) -> String {
             );
         }
     }
+
+    if let Some(ref am) = rep.assistant_metrics {
+        let med_ms = am
+            .median_turn_latency_ms
+            .map(|v| format!("{v}ms"))
+            .unwrap_or_else(|| "-".to_string());
+        let p95_ms = am
+            .p95_turn_latency_ms
+            .map(|v| format!("{v}ms"))
+            .unwrap_or_else(|| "-".to_string());
+        let p95_tok = am
+            .p95_tokens_per_model_turn
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let med_app = am
+            .median_approval_latency_secs
+            .map(|v| format!("{v}s"))
+            .unwrap_or_else(|| "-".to_string());
+        let _ = writeln!(out, "\n## Assistant Replay Metrics");
+        let _ = writeln!(
+            out,
+            "Inputs: {} total (operator={}, automated={}, uncertain={})  |  Turns: {} (fast_path={} / {:.1}%)",
+            am.inputs_total,
+            am.operator_inputs,
+            am.automated_inputs,
+            am.uncertain_inputs,
+            am.turns_total,
+            am.fast_path_turns,
+            am.fast_path_hit_rate * 100.0
+        );
+        let _ = writeln!(
+            out,
+            "Turn latency: median={med_ms}, p95={p95_ms}  |  Tokens: in={} out={} (avg/model_turn={:.1}, p95={p95_tok})",
+            am.total_input_tokens,
+            am.total_output_tokens,
+            am.avg_tokens_per_model_turn
+        );
+        let _ = writeln!(
+            out,
+            "Drafts: {} total (approved/sent={}, rejected={}, expired={}, pending={})  |  Approval rate: {:.1}%  |  Friction: {:.1}%  |  Med approval latency: {med_app}",
+            am.drafts_total,
+            am.drafts_approved_or_sent,
+            am.drafts_rejected,
+            am.drafts_expired,
+            am.drafts_pending,
+            am.draft_approval_rate * 100.0,
+            am.approval_friction_rate * 100.0
+        );
+        let _ = writeln!(
+            out,
+            "Watches triggered: {}  |  Memory proposals: {}/{} approved",
+            am.watches_triggered, am.memory_proposals_approved, am.memory_proposals_total
+        );
+    }
     out
 }
 

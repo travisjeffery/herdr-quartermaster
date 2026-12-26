@@ -16,13 +16,17 @@ use qm_core::{
 };
 use qm_store::{CreateDraftInput, WriteStore};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::runner::redact_secrets;
 use crate::turn_loop::AssistantError;
 
 /// Fenced code-block info string for host-mediated coordinator draft proposals.
 pub const DRAFT_PROPOSAL_FENCE_TAG: &str = "quartermaster-draft";
+
+/// Fenced code-block info string for coordinator-proposed durable memory updates.
+/// Always persisted as `pending` in `qm.memory_proposals` (never active directly).
+pub const MEMORY_PROPOSAL_FENCE_TAG: &str = "quartermaster-memory";
 
 const MAX_MALFORMED_SNIPPET_BYTES: usize = 256;
 
@@ -72,6 +76,161 @@ pub struct MalformedDraftProposal {
 pub struct ParsedDraftProposals {
     pub proposals: Vec<DraftProposal>,
     pub malformed: Vec<MalformedDraftProposal>,
+}
+
+/// Structured memory proposal emitted by the coordinator inside a
+/// ```` ```quartermaster-memory ```` fenced JSON block. Always stored as
+/// `pending` in `qm.memory_proposals` awaiting explicit operator approval.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AssistantMemoryProposal {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_key: Option<String>,
+    pub summary: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub edges: Vec<qm_core::MemoryEdgeSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes_id: Option<String>,
+    #[serde(default)]
+    pub source_untrusted: bool,
+}
+
+/// Output of [`parse_memory_proposals`] over a settled assistant turn message.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ParsedMemoryProposals {
+    pub proposals: Vec<AssistantMemoryProposal>,
+    pub malformed: Vec<MalformedDraftProposal>,
+}
+
+/// Parses all ```` ```quartermaster-memory ```` fenced JSON blocks from a
+/// coordinator's assistant response.
+pub fn parse_memory_proposals(assistant_text: &str) -> ParsedMemoryProposals {
+    let mut out = ParsedMemoryProposals::default();
+    let mut in_mem_fence = false;
+    let mut in_other_fence = false;
+    let mut fence_marker: Option<(char, usize)> = None;
+    let mut buf = String::new();
+    let mut block_index = 0usize;
+
+    for raw_line in assistant_text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed_start = line.trim_start_matches(' ');
+        let leading_spaces = line.len().saturating_sub(trimmed_start.len());
+
+        if !in_mem_fence && !in_other_fence {
+            if leading_spaces <= 3 {
+                if let Some((ch, len, info)) = parse_opening_fence(trimmed_start) {
+                    let lang = info.split_whitespace().next().unwrap_or("");
+                    if lang.eq_ignore_ascii_case(MEMORY_PROPOSAL_FENCE_TAG) {
+                        in_mem_fence = true;
+                        fence_marker = Some((ch, len));
+                        buf.clear();
+                        block_index += 1;
+                    } else {
+                        in_other_fence = true;
+                        fence_marker = Some((ch, len));
+                    }
+                }
+            }
+            continue;
+        }
+
+        if let Some((ch, min_len)) = fence_marker {
+            if leading_spaces <= 3 && is_closing_fence(trimmed_start, ch, min_len) {
+                if in_mem_fence {
+                    parse_single_memory_block(block_index, &buf, &mut out);
+                    buf.clear();
+                }
+                in_mem_fence = false;
+                in_other_fence = false;
+                fence_marker = None;
+                continue;
+            }
+        }
+
+        if in_mem_fence {
+            if !buf.is_empty() {
+                buf.push('\n');
+            }
+            buf.push_str(line);
+        }
+    }
+
+    if in_mem_fence {
+        out.malformed.push(MalformedDraftProposal {
+            block_index,
+            error: "unclosed quartermaster-memory fenced block".to_string(),
+            snippet: bounded_redacted_snippet(&buf),
+        });
+    }
+
+    out
+}
+
+fn parse_single_memory_block(block_index: usize, raw: &str, out: &mut ParsedMemoryProposals) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        out.malformed.push(MalformedDraftProposal {
+            block_index,
+            error: "empty quartermaster-memory block".to_string(),
+            snippet: String::new(),
+        });
+        return;
+    }
+    let val: Value = match serde_json::from_str(trimmed) {
+        Ok(v) => v,
+        Err(err) => {
+            out.malformed.push(MalformedDraftProposal {
+                block_index,
+                error: format!("invalid JSON in quartermaster-memory block: {err}"),
+                snippet: bounded_redacted_snippet(trimmed),
+            });
+            return;
+        }
+    };
+    match val {
+        Value::Object(_) => validate_and_push_memory_proposal(block_index, val, trimmed, out),
+        Value::Array(items) => {
+            for item in items {
+                let raw_item = item.to_string();
+                validate_and_push_memory_proposal(block_index, item, &raw_item, out);
+            }
+        }
+        _ => out.malformed.push(MalformedDraftProposal {
+            block_index,
+            error: "quartermaster-memory payload must be a JSON object or array".to_string(),
+            snippet: bounded_redacted_snippet(trimmed),
+        }),
+    }
+}
+
+fn validate_and_push_memory_proposal(
+    block_index: usize,
+    val: Value,
+    raw_for_snippet: &str,
+    out: &mut ParsedMemoryProposals,
+) {
+    match serde_json::from_value::<AssistantMemoryProposal>(val) {
+        Ok(prop) => {
+            if prop.kind.trim().is_empty() || prop.summary.trim().is_empty() {
+                out.malformed.push(MalformedDraftProposal {
+                    block_index,
+                    error: "quartermaster-memory proposal requires non-empty `kind` and `summary`"
+                        .to_string(),
+                    snippet: bounded_redacted_snippet(raw_for_snippet),
+                });
+            } else {
+                out.proposals.push(prop);
+            }
+        }
+        Err(err) => out.malformed.push(MalformedDraftProposal {
+            block_index,
+            error: format!("invalid quartermaster-memory schema: {err}"),
+            snippet: bounded_redacted_snippet(raw_for_snippet),
+        }),
+    }
 }
 
 /// Parses all ```` ```quartermaster-draft ```` fenced JSON blocks from a
@@ -471,32 +630,7 @@ pub enum InterceptedToolCall {
 
 /// Recursively redacts secret/token patterns from any JSON value before
 /// persisting it into `qm.draft_actions`, `qm.events`, or `qm.evidence_artifacts`.
-pub fn redact_json_secrets(val: &Value) -> Value {
-    match val {
-        Value::String(s) => Value::String(redact_secrets(s)),
-        Value::Array(items) => Value::Array(items.iter().map(redact_json_secrets).collect()),
-        Value::Object(map) => {
-            let mut out = Map::with_capacity(map.len());
-            for (k, v) in map {
-                let lower = k.to_ascii_lowercase();
-                if lower.contains("token")
-                    || lower.contains("secret")
-                    || lower.contains("password")
-                    || lower.contains("authorization")
-                    || lower.contains("api_key")
-                    || lower.contains("apikey")
-                    || lower.contains("private_key")
-                {
-                    out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
-                } else {
-                    out.insert(k.clone(), redact_json_secrets(v));
-                }
-            }
-            Value::Object(out)
-        }
-        other => other.clone(),
-    }
-}
+pub use qm_core::redact_json_secrets;
 
 /// Runtime tool-call policy gate writing intercepted external mutations into
 /// `qm.draft_actions`.

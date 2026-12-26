@@ -265,6 +265,7 @@ where
 
     let mut launched = 0usize;
     let mut failed = 0usize;
+    let mut last_error: Option<String> = None;
 
     for slot in &slots {
         let agent_name = candidate_agent_name(&claim_res.task.id, slot.index);
@@ -281,8 +282,9 @@ where
             .await
         {
             Ok(p) => p,
-            Err(_) => {
+            Err(err) => {
                 failed += 1;
+                last_error = Some(err.to_string());
                 let _ = writer
                     .record_candidate(&RecordCandidateInput {
                         run_id: run.run_id.clone(),
@@ -360,8 +362,9 @@ where
             .await
         {
             Ok(o) => o,
-            Err(_) => {
+            Err(err) => {
                 failed += 1;
+                last_error = Some(err.to_string());
                 let _ = writer
                     .record_candidate(&RecordCandidateInput {
                         run_id: run.run_id.clone(),
@@ -453,8 +456,9 @@ where
                 });
                 let _ = herdr.report_pane_metadata(&opened.pane_id, &meta).await;
             }
-            Err(_) => {
+            Err(err) => {
                 failed += 1;
+                last_error = Some(err.error.to_string());
                 let _ = writer
                     .record_candidate(&RecordCandidateInput {
                         run_id: run.run_id.clone(),
@@ -480,13 +484,15 @@ where
     }
 
     if launched == 0 {
+        let reason = match last_error {
+            Some(err) => format!(
+                "all speculative candidate launches failed: {}",
+                qm_core::redact_secrets(&err)
+            ),
+            None => "all speculative candidate launches failed".to_string(),
+        };
         let failed_run = writer
-            .mark_candidate_run_failed(
-                &run.run_id,
-                "all speculative candidate launches failed",
-                &actor,
-                None,
-            )
+            .mark_candidate_run_failed(&run.run_id, &reason, &actor, None)
             .await?;
         if claim_res.acquired_new_claim {
             let _ = writer

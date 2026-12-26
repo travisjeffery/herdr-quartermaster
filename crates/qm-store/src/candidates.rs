@@ -128,6 +128,61 @@ impl WriteStore {
         Ok(run)
     }
 
+    /// Returns a candidate run by its `cnd-<12 hex>` ID.
+    pub async fn get_candidate_run(&self, run_id: &str) -> Result<CandidateRun, StoreError> {
+        let run_id = require_run_id(run_id)?;
+        let mut client = self.get_conn().await?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "begin get_candidate_run transaction",
+                source,
+            })?;
+        let run = load_candidate_run_by_id_tx(&tx, &run_id).await?;
+        tx.commit().await.map_err(|source| StoreError::Query {
+            context: "commit get_candidate_run transaction",
+            source,
+        })?;
+        run.ok_or_else(|| StoreError::NotFound(format!("candidate run {run_id}")))
+    }
+
+    /// Lists candidate runs (optionally filtered by task and/or active state).
+    pub async fn list_candidate_runs(
+        &self,
+        task_id: Option<&str>,
+        active_only: bool,
+        limit: i64,
+    ) -> Result<Vec<CandidateRun>, StoreError> {
+        if limit < 0 {
+            return Err(DomainError::InvalidInput("limit must be non-negative".to_string()).into());
+        }
+        let task_filter = match task_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(tid) => Some(require_task_id(tid, "task id")?),
+            None => None,
+        };
+        let mut client = self.get_conn().await?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await
+            .map_err(|source| StoreError::Query {
+                context: "begin list_candidate_runs transaction",
+                source,
+            })?;
+        let runs = load_candidate_runs_tx(&tx, task_filter.as_deref(), active_only, limit).await?;
+        tx.commit().await.map_err(|source| StoreError::Query {
+            context: "commit list_candidate_runs transaction",
+            source,
+        })?;
+        Ok(runs)
+    }
+
     /// Creates a new multi-candidate run in `qm.candidate_runs` (`state = 'running'`).
     /// Refuses closed tasks and tasks that already have an active candidate run.
     pub async fn create_candidate_run(
