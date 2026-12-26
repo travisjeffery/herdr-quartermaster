@@ -109,7 +109,10 @@ async fn setup_phase5_db(test_name: &str) -> Option<Phase5Harness> {
     let cfg = ConnectConfig::new(host, PHASE5_TEST_DB, user);
     let writer = WriteStore::connect_unchecked(cfg.clone()).await.unwrap();
     let status = writer.migrate().await.unwrap();
-    assert_eq!(status.versions, vec![1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(
+        status.versions,
+        (1..=CURRENT_SCHEMA_VERSION).collect::<Vec<_>>()
+    );
     assert_eq!(status.max_version, CURRENT_SCHEMA_VERSION);
 
     let store = Store::connect(cfg.clone()).await.unwrap();
@@ -193,10 +196,16 @@ async fn migration_0001_upgrades_cleanly_to_0002_with_checksums() {
 
     // Running migrate validates 0001 checksum and applies 0002..=0005 idempotently.
     let upgraded = h.writer.migrate().await.unwrap();
-    assert_eq!(upgraded.versions, vec![1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(
+        upgraded.versions,
+        (1..=CURRENT_SCHEMA_VERSION).collect::<Vec<_>>()
+    );
     assert_eq!(upgraded.max_version, CURRENT_SCHEMA_VERSION);
     let again = h.writer.migrate().await.unwrap();
-    assert_eq!(again.versions, vec![1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(
+        again.versions,
+        (1..=CURRENT_SCHEMA_VERSION).collect::<Vec<_>>()
+    );
 
     // Store::connect now succeeds and counts messages cleanly.
     let ro = Store::connect(h.cfg.clone()).await.unwrap();

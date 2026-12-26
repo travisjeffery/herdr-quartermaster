@@ -10,11 +10,15 @@ use std::sync::Arc;
 use axum::extract::Request;
 use clap::Parser;
 use qm_assistant::{
-    AgyRunnerConfig, AgyStreamRunner, AssistantRunner, PiRpcRunner, PiRunnerConfig, TurnCoordinator,
+    AgyRunnerConfig, AgyStreamRunner, AssistantRunner, ConnectorRegistry, DraftExecutor,
+    DryRunEmailAdapter, EmailAdapter, GithubConnector, GithubConnectorConfig, GmailConnector,
+    GwsEmailAdapter, GwsEmailConfig, LinearConnector, McpMuxClient, McpMuxConfig, NotionConnector,
+    PiRpcRunner, PiRunnerConfig, SlackConnector, TurnCoordinator,
 };
 use qm_core::{RunnerKind, DEFAULT_DESK_BIND};
 use qm_desk_server::{
-    build_router, default_desk_socket_path, AppState, AuthConfig, LocalUnixPeer, UnixTailscaleWhois,
+    build_router, default_desk_socket_path, AppState, AuthConfig, LocalUnixPeer, PasskeyManager,
+    UnixTailscaleWhois, WebAuthnConfig,
 };
 use qm_store::{default_config_path, load_config_from_path, ConnectConfig, Store, WriteStore};
 use tokio::net::{TcpListener, UnixListener};
@@ -143,6 +147,49 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
     let coordinator = TurnCoordinator::start(writer.clone(), runner, asst_cfg.clone()).await?;
 
+    // Build strictly allowlisted connector registry (refusing `admitter` at construction and call time).
+    let mut registry = ConnectorRegistry::new();
+    let mut mcp_cfg = McpMuxConfig {
+        base_url: asst_cfg.mcp_mux_url.clone(),
+        ..Default::default()
+    };
+    if let Some(env_path) = &asst_cfg.mcp_mux_env_file {
+        if let Ok(tok) = McpMuxConfig::load_token_from_env_file(&PathBuf::from(env_path)) {
+            mcp_cfg.bearer_token = tok;
+        }
+    }
+    let mcp_client = Arc::new(McpMuxClient::new(mcp_cfg)?);
+    registry.register(Arc::new(SlackConnector::new(Arc::clone(&mcp_client))));
+    registry.register(Arc::new(LinearConnector::new(Arc::clone(&mcp_client))));
+    registry.register(Arc::new(NotionConnector::new(Arc::clone(&mcp_client))));
+    registry.register(Arc::new(GithubConnector::new(GithubConnectorConfig {
+        gh_bin: asst_cfg.gh_bin.clone(),
+        ..Default::default()
+    })));
+    let email_adapter: Arc<dyn EmailAdapter> = if asst_cfg.email_adapter == "dry_run" {
+        Arc::new(DryRunEmailAdapter)
+    } else {
+        Arc::new(GwsEmailAdapter::new(GwsEmailConfig {
+            gws_bin: asst_cfg.gws_bin.clone(),
+            ..Default::default()
+        }))
+    };
+    registry.register(Arc::new(GmailConnector::new(email_adapter)));
+
+    let draft_executor = Arc::new(DraftExecutor::new(writer.clone(), Arc::new(registry)));
+    // Hard crash-recovery invariant I2: mark any in-flight `sending` drafts `send_uncertain`.
+    let _ = draft_executor.recover_on_startup().await?;
+
+    let passkeys = PasskeyManager::new(
+        writer.clone(),
+        WebAuthnConfig {
+            rp_id: asst_cfg.webauthn_rp_id.clone(),
+            rp_origin: asst_cfg.webauthn_rp_origin.clone(),
+            passkey_policy: asst_cfg.passkey_policy_config(),
+            ..Default::default()
+        },
+    )?;
+
     let verifier = Arc::new(UnixTailscaleWhois::new(asst_cfg.tailscaled_socket.clone()));
     let auth = Arc::new(
         AuthConfig::tailscale(verifier, asst_cfg.allowed_devices.clone())
@@ -152,6 +199,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
     let app = build_router(AppState {
         coordinator,
+        draft_executor,
+        passkeys,
         reader,
         writer,
         auth,

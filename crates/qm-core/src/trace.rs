@@ -461,6 +461,8 @@ pub fn build_task_trace(input: &TaskTraceInput) -> TaskTrace {
                 }
             }
             EvidenceArtifactKind::CommandReceipt => "evidence.command_receipt".to_string(),
+            EvidenceArtifactKind::ExternalDelivery => "evidence.external_delivery".to_string(),
+            EvidenceArtifactKind::WatchProbe => "evidence.watch_probe".to_string(),
         };
         children.push(TraceSpan {
             trace_id: trace_id.clone(),
@@ -951,6 +953,7 @@ pub fn replay_task_metrics(input: &TaskTraceInput) -> TaskReplayMetrics {
                 EvidenceArtifactKind::CommandReceipt => {
                     receipt_count += 1;
                 }
+                EvidenceArtifactKind::ExternalDelivery | EvidenceArtifactKind::WatchProbe => {}
             }
         }
     } else {

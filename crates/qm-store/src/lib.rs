@@ -15,6 +15,7 @@ pub mod close;
 pub mod config;
 pub mod decisions;
 pub mod dispatch;
+pub mod drafts;
 pub mod error;
 pub mod import;
 pub mod listen;
@@ -41,6 +42,10 @@ pub use config::{
     QM_STATE_DIR_ENV, QM_WORKTREES_DIR_ENV,
 };
 pub use dispatch::{DispatchClaimResult, DispatchPreflight};
+pub use drafts::{
+    ApproveDraftInput, BeginDraftExecuteResult, CreateDraftInput, DeskAuthSessionRecord,
+    DraftListFilter, EditDraftInput, ExternalDeliveryReceiptInput, WebAuthnCredentialRecord,
+};
 pub use error::{AlreadyClaimedInfo, ConfigError, LeaseHeldInfo, StoreError};
 pub use import::import_from_legacy;
 pub use listen::{

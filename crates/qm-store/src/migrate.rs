@@ -49,6 +49,11 @@ pub const MIGRATIONS: &[EmbeddedMigration] = &[
         name: "0007_assistant_core",
         sql: include_str!("../migrations/0007_assistant_core.sql"),
     },
+    EmbeddedMigration {
+        version: 8,
+        name: "0008_approvals_drafts",
+        sql: include_str!("../migrations/0008_approvals_drafts.sql"),
+    },
 ];
 
 /// Applies any unapplied Rust-owned migrations to the target database, verifying

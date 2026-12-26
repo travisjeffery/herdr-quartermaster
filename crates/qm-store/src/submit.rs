@@ -11,8 +11,8 @@ use qm_core::{
     require_task_id, truncate_snippet, truncate_to_micros, DispatchSession, DomainError,
     EvidenceArtifact, EvidenceArtifactKind, EvidencePointers, RecordEvidenceArtifactInput,
     SessionRole, SubmitTaskInput, TaskNote, TaskSubmission, EVENT_COMMAND_RECEIPT,
-    EVENT_REVIEW_GATE_FAILED, EVENT_REVIEW_GATE_PASSED, EVENT_TASK_SUBMITTED,
-    MAX_ARTIFACT_SNIPPET_BYTES,
+    EVENT_EXTERNAL_DELIVERY, EVENT_REVIEW_GATE_FAILED, EVENT_REVIEW_GATE_PASSED,
+    EVENT_TASK_SUBMITTED, EVENT_WATCH_PROBE, MAX_ARTIFACT_SNIPPET_BYTES,
 };
 use serde_json::json;
 use tokio_postgres::{IsolationLevel, Row, Transaction};
@@ -474,6 +474,8 @@ impl WriteStore {
                     EVENT_REVIEW_GATE_FAILED
                 }
             }
+            EvidenceArtifactKind::ExternalDelivery => EVENT_EXTERNAL_DELIVERY,
+            EvidenceArtifactKind::WatchProbe => EVENT_WATCH_PROBE,
         };
         let cwd = input.cwd.trim();
         let receipt_sha256 = compute_evidence_receipt_sha256(
@@ -821,9 +823,10 @@ fn scan_artifact_row(row: &Row) -> Result<EvidenceArtifact, StoreError> {
     let argv_raw: String = row.get(6);
     let argv: Vec<String> = serde_json::from_str(&argv_raw).unwrap_or_default();
     let recorded_at: SystemTime = row.get(18);
+    let task_id: Option<String> = row.get(1);
     Ok(EvidenceArtifact {
         artifact_id: row.get(0),
-        task_id: row.get(1),
+        task_id: task_id.unwrap_or_default(),
         kind,
         gate_name: row.get(3),
         head_sha: row.get(4),

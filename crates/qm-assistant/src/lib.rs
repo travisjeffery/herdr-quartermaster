@@ -1,4 +1,4 @@
-//! Core assistant runtime engine for Quartermaster Desk (Sprint 1).
+//! Core assistant runtime engine for Quartermaster Desk (Sprints 1–2).
 //!
 //! Provides:
 //! - [`AssistantRunner`] trait with [`AgyStreamRunner`] (default) and [`PiRpcRunner`]
@@ -7,15 +7,35 @@
 //! - [`TurnCoordinator`] (non-blocking idempotent turn loop with main lane,
 //!   bounded parallel lanes, steering vs FIFO queue, model-free fast-path router,
 //!   disposable between-turn rotation, and crash recovery to `Uncertain` with zero
-//!   auto-resend).
+//!   auto-resend)
+//! - [`ToolPolicyInterceptor`] (Sprint 2 policy gate rewriting mutating external
+//!   calls to `PendingReview` drafts and hard-denying `admitter` / secret paths)
+//! - [`connectors`] (`mcp-mux` allowlist client refusing `admitter`, Slack, Linear,
+//!   Notion, GitHub `gh` CLI, Email adapter trait + `gws` CLI implementation)
+//! - [`DraftExecutor`] (exclusive lease, write-ahead idempotency key, cryptographic
+//!   `external_delivery` receipts, `SendUncertain` never auto-retry + reconcile).
 
+pub mod connectors;
 pub mod context;
+pub mod draft_executor;
+pub mod policy;
 pub mod runner;
 pub mod runner_agy;
 pub mod runner_pi;
 pub mod turn_loop;
 
+pub use connectors::{
+    is_forbidden_upstream, validate_allowed_upstream, CommandOutput, CommandRunner,
+    ConnectorDeliveryOutcome, ConnectorError, ConnectorRegistry, ConnectorVerifyOutcome,
+    DryRunEmailAdapter, EmailAdapter, EmailMessage, ExternalConnector, GithubConnector,
+    GithubConnectorConfig, GmailConnector, GwsEmailAdapter, GwsEmailConfig, LinearConnector,
+    LoopbackHttpMcpTransport, McpMuxClient, McpMuxConfig, McpMuxTransport, NotionConnector,
+    SlackConnector, TokioCommandRunner, ZeroizedSecret, ALLOWED_MCP_UPSTREAMS,
+    FORBIDDEN_MCP_UPSTREAMS,
+};
 pub use context::{AssembledContext, ContextAssembler, ContextInputs, SettledDecisionSummary};
+pub use draft_executor::{DraftExecutionResult, DraftExecutor, DraftReconcileResult};
+pub use policy::{redact_json_secrets, InterceptedToolCall, ToolPolicyInterceptor};
 pub use runner::{
     read_proc_start_time_ticks, redact_secrets, AssistantRunner, RunnerError, RunnerEvent,
     RunnerSessionInfo, RunnerStateSnapshot, RunnerToolRecord, RunnerTurnOutcome, RunnerTurnRequest,

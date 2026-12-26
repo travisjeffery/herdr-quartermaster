@@ -471,9 +471,10 @@ async fn load_artifacts_for_tasks_tx(
         let kind_raw: String = r.get(2);
         let argv_raw: String = r.get(6);
         let recorded_at: SystemTime = r.get(18);
+        let task_id: Option<String> = r.get(1);
         let art = EvidenceArtifact {
             artifact_id: r.get(0),
-            task_id: r.get(1),
+            task_id: task_id.unwrap_or_default(),
             kind: EvidenceArtifactKind::parse(&kind_raw)?,
             gate_name: r.get(3),
             head_sha: r.get(4),

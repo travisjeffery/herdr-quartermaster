@@ -7,6 +7,7 @@
 mod cleanup;
 mod desk;
 mod dispatch;
+mod draft;
 mod frontier;
 mod herdr_metadata;
 mod messages;
@@ -589,6 +590,11 @@ enum Command {
     Desk {
         #[command(subcommand)]
         action: desk::DeskCommand,
+    },
+    /// Manage draft-before-send external action approvals via qm-desk
+    Draft {
+        #[command(subcommand)]
+        action: draft::DraftCommand,
     },
 }
 
@@ -3793,6 +3799,13 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
 
         Command::Desk { action } => {
             desk::execute_desk_command(action, as_json)
+                .await
+                .map_err(|e| DomainError::InvalidInput(e.to_string()))?;
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Command::Draft { action } => {
+            draft::execute_draft_command(action, as_json)
                 .await
                 .map_err(|e| DomainError::InvalidInput(e.to_string()))?;
             Ok(ExitCode::SUCCESS)

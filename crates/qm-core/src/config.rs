@@ -69,6 +69,29 @@ pub struct DeskSection {
     pub allowed_devices: Vec<String>,
     #[serde(default)]
     pub trust_loopback_proxy_headers: bool,
+    #[serde(default)]
+    pub auth: Option<DeskAuthSection>,
+}
+
+/// `[desk.auth]` section of `config.toml` configuring WebAuthn passkeys &
+/// Tailscale device allowlist.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DeskAuthSection {
+    /// Passkey enforcement policy: `"high_risk"` (default), `"every_send"`, or `"off"`.
+    #[serde(default)]
+    pub passkey_policy: Option<String>,
+    /// Minimum risk class (4..=8) requiring a passkey under `"high_risk"` (default: 7).
+    #[serde(default)]
+    pub passkey_threshold: Option<u8>,
+    /// WebAuthn Relying Party ID (e.g. `"desktop.shire-mizar.ts.net"` or `"localhost"`).
+    #[serde(default)]
+    pub rp_id: Option<String>,
+    /// WebAuthn Relying Party Origin URL (e.g. `"https://desktop.shire-mizar.ts.net:8642"`).
+    #[serde(default)]
+    pub rp_origin: Option<String>,
+    /// Optional device allowlist merged with `[desk].allowed_devices`.
+    #[serde(default)]
+    pub allowed_devices: Vec<String>,
 }
 
 /// `[assistant]` section of `config.toml` (lenient).
@@ -86,6 +109,16 @@ pub struct AssistantSection {
     pub rotate_threshold_tokens: Option<u64>,
     #[serde(default)]
     pub context_budget_chars: Option<usize>,
+    #[serde(default)]
+    pub mcp_mux_url: Option<String>,
+    #[serde(default)]
+    pub mcp_mux_env_file: Option<String>,
+    #[serde(default)]
+    pub email_adapter: Option<String>,
+    #[serde(default)]
+    pub gws_bin: Option<String>,
+    #[serde(default)]
+    pub gh_bin: Option<String>,
 }
 
 /// One deterministic pre-review command gate configured under
@@ -571,6 +604,41 @@ impl QmConfig {
             if let Some(budget) = a.context_budget_chars {
                 cfg.context_budget_chars = budget.max(2_000);
             }
+            if let Some(url) = a
+                .mcp_mux_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cfg.mcp_mux_url = url.to_string();
+            }
+            if let Some(env_file) = a
+                .mcp_mux_env_file
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cfg.mcp_mux_env_file = Some(env_file.to_string());
+            }
+            if let Some(adapter) = a
+                .email_adapter
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cfg.email_adapter = adapter.to_ascii_lowercase();
+            }
+            if let Some(gws) = a
+                .gws_bin
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cfg.gws_bin = gws.to_string();
+            }
+            if let Some(gh) = a.gh_bin.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                cfg.gh_bin = gh.to_string();
+            }
         }
         if let Some(d) = &self.desk {
             if let Some(bind) = d.bind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -593,6 +661,41 @@ impl QmConfig {
                     .collect();
             }
             cfg.trust_loopback_proxy_headers = d.trust_loopback_proxy_headers;
+            if let Some(auth) = &d.auth {
+                if let Some(raw_policy) = auth
+                    .passkey_policy
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    cfg.passkey_policy = crate::drafts::PasskeyPolicy::parse(raw_policy)?;
+                }
+                if let Some(thresh) = auth.passkey_threshold {
+                    cfg.passkey_high_risk_threshold = thresh.clamp(4, 8);
+                }
+                if let Some(rp_id) = auth
+                    .rp_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    cfg.webauthn_rp_id = rp_id.to_string();
+                }
+                if let Some(rp_origin) = auth
+                    .rp_origin
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    cfg.webauthn_rp_origin = rp_origin.to_string();
+                }
+                for dev in &auth.allowed_devices {
+                    let trimmed = dev.trim();
+                    if !trimmed.is_empty() && !cfg.allowed_devices.iter().any(|d| d == trimmed) {
+                        cfg.allowed_devices.push(trimmed.to_string());
+                    }
+                }
+            }
         }
         Ok(cfg)
     }

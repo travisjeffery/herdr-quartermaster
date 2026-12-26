@@ -119,7 +119,94 @@
     } catch (_) {}
   }
 
+  function b64urlToBuf(b64) {
+    const pad = "=".repeat((4 - (b64.length % 4)) % 4);
+    const std = (b64 + pad).replace(/-/g, "+").replace(/_/g, "/");
+    const bin = atob(std);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out.buffer;
+  }
+
+  function bufToB64url(buf) {
+    const bytes = new Uint8Array(buf);
+    let bin = "";
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+
+  function decodeCreationOptions(opts) {
+    const pk = Object.assign({}, opts.publicKey || opts);
+    pk.challenge = b64urlToBuf(pk.challenge);
+    pk.user = Object.assign({}, pk.user, { id: b64urlToBuf(pk.user.id) });
+    if (pk.excludeCredentials) {
+      pk.excludeCredentials = pk.excludeCredentials.map((c) => Object.assign({}, c, { id: b64urlToBuf(c.id) }));
+    }
+    return { publicKey: pk };
+  }
+
+  function decodeRequestOptions(opts) {
+    const pk = Object.assign({}, opts.publicKey || opts);
+    pk.challenge = b64urlToBuf(pk.challenge);
+    if (pk.allowCredentials) {
+      pk.allowCredentials = pk.allowCredentials.map((c) => Object.assign({}, c, { id: b64urlToBuf(c.id) }));
+    }
+    return { publicKey: pk };
+  }
+
+  function encodeRegistrationCred(cred) {
+    return {
+      id: cred.id,
+      rawId: bufToB64url(cred.rawId),
+      type: cred.type,
+      response: {
+        attestationObject: bufToB64url(cred.response.attestationObject),
+        clientDataJSON: bufToB64url(cred.response.clientDataJSON)
+      },
+      extensions: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {}
+    };
+  }
+
+  function encodeAssertionCred(cred) {
+    return {
+      id: cred.id,
+      rawId: bufToB64url(cred.rawId),
+      type: cred.type,
+      response: {
+        authenticatorData: bufToB64url(cred.response.authenticatorData),
+        clientDataJSON: bufToB64url(cred.response.clientDataJSON),
+        signature: bufToB64url(cred.response.signature),
+        userHandle: cred.response.userHandle ? bufToB64url(cred.response.userHandle) : null
+      },
+      extensions: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {}
+    };
+  }
+
   function renderQueue(snap) {
+    const drafts = snap.pending_drafts || [];
+    $("drafts-count").textContent = String(drafts.length);
+    $("drafts-list").innerHTML = drafts
+      .map((d) => {
+        const stateCls = d.state === "send_uncertain" ? " state-uncertain" : "";
+        const riskCls = d.risk_class >= 7 ? " risk-high" : "";
+        const keyTag = d.requires_passkey ? " · Passkey" : "";
+        return (
+          '<li data-draft="' + M.escapeHtml(d.draft_id) + '">' +
+          '<div class="badge-row">' +
+          '<span class="badge target">' + M.escapeHtml(d.connector) + ":" + M.escapeHtml(d.action_kind) + "</span>" +
+          '<span class="badge' + riskCls + '">C' + M.escapeHtml(String(d.risk_class)) + "</span>" +
+          '<span class="badge' + stateCls + '">' + M.escapeHtml(d.state) + "</span>" +
+          "</div>" +
+          "<strong>" + M.escapeHtml(d.target_summary) + "</strong>" +
+          '<div class="item-meta">' + M.escapeHtml(d.draft_id) + " · r" + d.revision + keyTag + "</div>" +
+          "</li>"
+        );
+      })
+      .join("");
+    $("drafts-list").querySelectorAll("li").forEach((li) => {
+      li.addEventListener("click", () => loadDraftDetail(li.getAttribute("data-draft")));
+    });
+
     const decs = snap.open_decisions || [];
     $("decisions-count").textContent = String(decs.length);
     $("decisions-list").innerHTML = decs
@@ -146,6 +233,261 @@
     $("ready-list").querySelectorAll("li").forEach((li) => {
       li.addEventListener("click", () => loadTaskDetail(li.getAttribute("data-task")));
     });
+  }
+
+  async function loadDraftDetail(draftId) {
+    document.querySelector(".layout").setAttribute("data-active-tab", "detail");
+    const box = $("detail-body");
+    box.innerHTML = '<p class="muted">Loading draft ' + M.escapeHtml(draftId) + "…</p>";
+    try {
+      const data = await apiJson("/v1/drafts/" + encodeURIComponent(draftId));
+      const d = data.draft;
+      const reqKey = !!data.requires_passkey;
+      const art = data.delivery_artifact;
+      const receiptHtml = d.delivery_artifact_id
+        ? '<div class="badge-row"><button type="button" id="receipt-btn" class="badge receipt" data-art="' +
+          M.escapeHtml(d.delivery_artifact_id) + '">Delivery Receipt ' + M.escapeHtml(d.delivery_artifact_id) +
+          "</button></div>" +
+          '<pre id="receipt-detail" class="draft-editor">' +
+          M.escapeHtml(art ? JSON.stringify({ artifact_id: art.artifact_id, kind: art.kind, receipt_sha256: art.receipt_sha256, recorded_at: art.recorded_at }, null, 2) : "Click Delivery Receipt to inspect.") +
+          "</pre>"
+        : "";
+
+      const editorDisabled = d.state !== "pending_review" ? " disabled" : "";
+      const approveSection = d.state === "pending_review"
+        ? '<div class="approve-bar">' +
+          '<button type="button" id="draft-save-btn" class="btn secondary">Save Edit</button>' +
+          '<button type="button" id="draft-approve-btn" class="btn ok">' + (reqKey ? "Approve &amp; Send (Passkey)" : "Approve &amp; Send") + "</button>" +
+          '<button type="button" id="draft-reject-btn" class="btn danger">Reject</button>' +
+          "</div>" +
+          (reqKey && data.passkey_enrolled_count === 0
+            ? '<p class="muted" style="color:var(--warn)">Passkey required under policy (' + M.escapeHtml(data.passkey_policy) + '), but none enrolled. Enroll a passkey from the top bar first.</p>'
+            : "")
+        : "";
+
+      const reconcileSection = d.state === "send_uncertain"
+        ? '<div class="reconcile-card">' +
+          "<strong>Verify &amp; Reconcile (SendUncertain — never auto-retried)</strong>" +
+          '<div class="muted">' + M.escapeHtml(d.error_detail || "Delivery outcome unknown; verify externally before retrying.") + "</div>" +
+          '<div class="approve-bar">' +
+          '<button type="button" id="rec-probe-btn" class="btn primary">Verify via Connector (Read-Only)</button>' +
+          '<button type="button" id="rec-sent-btn" class="btn secondary">Confirm Sent</button>' +
+          '<button type="button" id="rec-notsent-btn" class="btn warn">Confirm Not Sent (Re-open)</button>' +
+          "</div></div>"
+        : "";
+
+      box.innerHTML =
+        '<div class="detail-card">' +
+        '<div class="badge-row">' +
+        '<span class="badge target">' + M.escapeHtml(d.connector) + ":" + M.escapeHtml(d.action_kind) + "</span>" +
+        '<span class="badge">' + M.escapeHtml(d.state) + "</span>" +
+        '<span class="badge">rev ' + d.revision + "</span>" +
+        '<span class="badge">sha256:' + M.escapeHtml((d.payload_sha256 || "").slice(0, 12)) + "</span>" +
+        "</div>" +
+        "<h3>" + M.escapeHtml(d.target_summary) + "</h3>" +
+        (d.rationale ? '<p class="muted">Rationale: ' + M.escapeHtml(d.rationale) + "</p>" : "") +
+        receiptHtml +
+        '<label class="muted">Target</label>' +
+        '<input id="draft-target-input" class="draft-editor" value="' + M.escapeHtml(d.target_summary) + '"' + editorDisabled + ">" +
+        '<label class="muted">Payload JSON</label>' +
+        '<textarea id="draft-payload-input" rows="8" class="draft-editor"' + editorDisabled + ">" +
+        M.escapeHtml(JSON.stringify(d.payload_json, null, 2)) + "</textarea>" +
+        approveSection +
+        reconcileSection +
+        "</div>";
+
+      const receiptBtn = $("receipt-btn");
+      if (receiptBtn) {
+        receiptBtn.addEventListener("click", async () => {
+          try {
+            const artId = receiptBtn.getAttribute("data-art");
+            const fullArt = await apiJson("/v1/artifacts/" + encodeURIComponent(artId));
+            const pre = $("receipt-detail");
+            if (pre) pre.textContent = JSON.stringify(fullArt, null, 2);
+          } catch (e) {
+            alert("Load receipt failed: " + e.message);
+          }
+        });
+      }
+
+      const saveBtn = $("draft-save-btn");
+      if (saveBtn) {
+        saveBtn.addEventListener("click", async () => {
+          try {
+            const parsed = JSON.parse($("draft-payload-input").value);
+            await apiJson("/v1/drafts/" + encodeURIComponent(d.draft_id), {
+              method: "PATCH",
+              body: JSON.stringify({
+                expected_revision: d.revision,
+                target_summary: $("draft-target-input").value,
+                payload_json: parsed
+              })
+            });
+            await loadDraftDetail(d.draft_id);
+            loadSnapshot();
+          } catch (e) {
+            alert("Save edit failed: " + e.message);
+          }
+        });
+      }
+
+      const approveBtn = $("draft-approve-btn");
+      if (approveBtn) {
+        approveBtn.addEventListener("click", async () => {
+          try {
+            const body = {
+              expected_revision: d.revision,
+              expected_digest: d.payload_sha256
+            };
+            if (reqKey) {
+              const opts = await apiJson("/v1/drafts/" + encodeURIComponent(d.draft_id) + "/assertion/options", {
+                method: "POST",
+                body: "{}"
+              });
+              const cred = await navigator.credentials.get(decodeRequestOptions(opts.public_key_options));
+              body.challenge_id = opts.challenge_id;
+              body.credential = encodeAssertionCred(cred);
+            }
+            await apiJson("/v1/drafts/" + encodeURIComponent(d.draft_id) + "/approve", {
+              method: "POST",
+              body: JSON.stringify(body)
+            });
+            await loadDraftDetail(d.draft_id);
+            loadSnapshot();
+          } catch (e) {
+            alert("Approve failed: " + e.message);
+          }
+        });
+      }
+
+      const rejectBtn = $("draft-reject-btn");
+      if (rejectBtn) {
+        rejectBtn.addEventListener("click", async () => {
+          const reason = prompt("Rejection reason (optional):") || "";
+          try {
+            await apiJson("/v1/drafts/" + encodeURIComponent(d.draft_id) + "/reject", {
+              method: "POST",
+              body: JSON.stringify({ reason })
+            });
+            await loadDraftDetail(d.draft_id);
+            loadSnapshot();
+          } catch (e) {
+            alert("Reject failed: " + e.message);
+          }
+        });
+      }
+
+      const recProbe = $("rec-probe-btn");
+      if (recProbe) {
+        recProbe.addEventListener("click", async () => {
+          try {
+            await apiJson("/v1/drafts/" + encodeURIComponent(d.draft_id) + "/reconcile", {
+              method: "POST",
+              body: JSON.stringify({})
+            });
+            await loadDraftDetail(d.draft_id);
+            loadSnapshot();
+          } catch (e) {
+            alert("Reconcile probe failed: " + e.message);
+          }
+        });
+      }
+      const recSent = $("rec-sent-btn");
+      if (recSent) {
+        recSent.addEventListener("click", async () => {
+          try {
+            await apiJson("/v1/drafts/" + encodeURIComponent(d.draft_id) + "/reconcile", {
+              method: "POST",
+              body: JSON.stringify({ outcome: "confirmed_sent", note: "verified by operator" })
+            });
+            await loadDraftDetail(d.draft_id);
+            loadSnapshot();
+          } catch (e) {
+            alert("Reconcile failed: " + e.message);
+          }
+        });
+      }
+      const recNotSent = $("rec-notsent-btn");
+      if (recNotSent) {
+        recNotSent.addEventListener("click", async () => {
+          try {
+            await apiJson("/v1/drafts/" + encodeURIComponent(d.draft_id) + "/reconcile", {
+              method: "POST",
+              body: JSON.stringify({ outcome: "confirmed_not_sent", note: "verified absent by operator" })
+            });
+            await loadDraftDetail(d.draft_id);
+            loadSnapshot();
+          } catch (e) {
+            alert("Reconcile failed: " + e.message);
+          }
+        });
+      }
+    } catch (e) {
+      box.innerHTML = '<p class="muted">Error: ' + M.escapeHtml(e.message) + "</p>";
+    }
+  }
+
+  async function showPasskeyPanel() {
+    document.querySelector(".layout").setAttribute("data-active-tab", "detail");
+    const box = $("detail-body");
+    try {
+      const st = await apiJson("/desk/auth/status");
+      const list = (st.credentials || [])
+        .map((c) => "<li><code>" + M.escapeHtml(c.label) + "</code> · " + M.escapeHtml(c.created_at) + "</li>")
+        .join("");
+      box.innerHTML =
+        '<div class="detail-card">' +
+        "<h3>WebAuthn Passkeys &amp; Approval Policy</h3>" +
+        '<div class="muted">Policy: <strong>' + M.escapeHtml(st.passkey_policy) + "</strong> (threshold C" + st.high_risk_threshold + ") · RP: " + M.escapeHtml(st.rp_id) + "</div>" +
+        '<div class="muted">Session: ' + (st.session_active ? "Active" : "Not logged in") + " · Enrolled: " + st.enrolled_count + "</div>" +
+        (list ? "<ul>" + list + "</ul>" : '<p class="muted">No passkeys enrolled yet.</p>') +
+        '<input id="pk-label" class="draft-editor" placeholder="Passkey label (e.g. Desktop YubiKey)">' +
+        '<div class="approve-bar">' +
+        '<button type="button" id="pk-enroll-btn" class="btn primary">Enroll Passkey</button>' +
+        '<button type="button" id="pk-login-btn" class="btn secondary">Passkey Login</button>' +
+        '<button type="button" id="pk-logout-btn" class="btn secondary">Logout</button>' +
+        "</div></div>";
+
+      $("pk-enroll-btn").addEventListener("click", async () => {
+        try {
+          const label = $("pk-label").value.trim() || "Operator Passkey";
+          const opts = await apiJson("/desk/auth/enroll/options", { method: "POST", body: JSON.stringify({ label }) });
+          const cred = await navigator.credentials.create(decodeCreationOptions(opts.public_key_options));
+          await apiJson("/desk/auth/enroll/finish", {
+            method: "POST",
+            body: JSON.stringify({ challenge_id: opts.challenge_id, credential: encodeRegistrationCred(cred) })
+          });
+          showPasskeyPanel();
+        } catch (e) {
+          alert("Enroll failed: " + e.message);
+        }
+      });
+
+      $("pk-login-btn").addEventListener("click", async () => {
+        try {
+          const opts = await apiJson("/desk/auth/login/options", { method: "POST", body: "{}" });
+          const cred = await navigator.credentials.get(decodeRequestOptions(opts.public_key_options));
+          await apiJson("/desk/auth/login/finish", {
+            method: "POST",
+            body: JSON.stringify({ challenge_id: opts.challenge_id, credential: encodeAssertionCred(cred) })
+          });
+          showPasskeyPanel();
+        } catch (e) {
+          alert("Login failed: " + e.message);
+        }
+      });
+
+      $("pk-logout-btn").addEventListener("click", async () => {
+        try {
+          await apiJson("/desk/auth/logout", { method: "POST", body: "{}" });
+          showPasskeyPanel();
+        } catch (e) {
+          alert("Logout failed: " + e.message);
+        }
+      });
+    } catch (e) {
+      box.innerHTML = '<p class="muted">Error: ' + M.escapeHtml(e.message) + "</p>";
+    }
   }
 
   async function loadTaskDetail(taskId) {
@@ -306,6 +648,7 @@
       submitChat();
     }
   });
+  $("passkey-btn").addEventListener("click", () => showPasskeyPanel());
   $("rotate-btn").addEventListener("click", async () => {
     try {
       await apiJson("/desk/rotate", { method: "POST", body: "{}" });

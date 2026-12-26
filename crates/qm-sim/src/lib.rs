@@ -9,6 +9,7 @@
 
 pub mod assistant_world;
 pub mod clock;
+pub mod draft_world;
 pub mod git;
 pub mod herdr;
 pub mod ids;
@@ -18,6 +19,7 @@ pub mod world;
 
 pub use assistant_world::{SimAssistantAction, SimAssistantWorld};
 pub use clock::{SimClock, DEFAULT_SIM_EPOCH_SECS};
+pub use draft_world::{SimDraftAction, SimDraftChallenge, SimDraftWorld, SimExternalDelivery};
 pub use git::{FaultInjectingGit, RemovedWorktreeRecord, SimWorktree};
 pub use herdr::{FaultInjectingHerdr, InjectedHerdrFault, SimPane};
 pub use ids::SimIdSource;

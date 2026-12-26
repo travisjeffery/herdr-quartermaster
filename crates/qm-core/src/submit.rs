@@ -21,6 +21,8 @@ pub const EVENT_TASK_SUBMITTED: &str = "task.submitted";
 pub const EVENT_REVIEW_GATE_PASSED: &str = "review.gate_passed";
 pub const EVENT_REVIEW_GATE_FAILED: &str = "review.gate_failed";
 pub const EVENT_COMMAND_RECEIPT: &str = "task.command_receipt";
+pub const EVENT_EXTERNAL_DELIVERY: &str = "draft.external_delivery";
+pub const EVENT_WATCH_PROBE: &str = "watch.probe_receipt";
 
 /// Maximum size in bytes stored in `qm.evidence_artifacts.output_snippet`.
 pub const MAX_ARTIFACT_SNIPPET_BYTES: usize = 4096;
@@ -31,6 +33,8 @@ pub const MAX_ARTIFACT_SNIPPET_BYTES: usize = 4096;
 pub enum EvidenceArtifactKind {
     ReviewGate,
     CommandReceipt,
+    ExternalDelivery,
+    WatchProbe,
 }
 
 impl EvidenceArtifactKind {
@@ -38,6 +42,8 @@ impl EvidenceArtifactKind {
         match self {
             Self::ReviewGate => "review_gate",
             Self::CommandReceipt => "command_receipt",
+            Self::ExternalDelivery => "external_delivery",
+            Self::WatchProbe => "watch_probe",
         }
     }
 
@@ -45,6 +51,8 @@ impl EvidenceArtifactKind {
         match raw.trim().to_ascii_lowercase().as_str() {
             "review_gate" => Ok(Self::ReviewGate),
             "command_receipt" => Ok(Self::CommandReceipt),
+            "external_delivery" => Ok(Self::ExternalDelivery),
+            "watch_probe" => Ok(Self::WatchProbe),
             other => Err(DomainError::InvalidInput(format!(
                 "invalid evidence artifact kind {other:?}"
             ))),

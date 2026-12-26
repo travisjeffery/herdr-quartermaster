@@ -222,7 +222,7 @@ pub async fn execute_desk_command(
     }
 }
 
-fn ensure_ok(status: u16, body: &Value) -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) fn ensure_ok(status: u16, body: &Value) -> Result<(), Box<dyn std::error::Error>> {
     if (200..300).contains(&status) {
         return Ok(());
     }
@@ -233,7 +233,7 @@ fn ensure_ok(status: u16, body: &Value) -> Result<(), Box<dyn std::error::Error>
     Err(format!("qm-desk returned HTTP {status}: {msg}").into())
 }
 
-async fn unix_http_json(
+pub(crate) async fn unix_http_json(
     socket_path: &Path,
     method: &str,
     path: &str,
