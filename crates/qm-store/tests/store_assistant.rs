@@ -679,3 +679,92 @@ async fn assistant_store_idempotency_conflict_turns_carry_foldbacks_and_uncertai
     assert!(!tail.is_empty());
     assert!(tail.iter().all(|e| e.seq > ev1.seq));
 }
+
+#[tokio::test]
+async fn desk_supervisor_advisory_lock_enforces_single_supervisor() {
+    let Some(pg) = EphemeralPgCluster::start(
+        "supervisor-lock",
+        "desk_supervisor_advisory_lock_enforces_single_supervisor",
+    ) else {
+        return;
+    };
+
+    let cfg = pg.connect_config();
+    WriteStore::connect_unchecked(cfg.clone())
+        .await
+        .expect("connect unchecked")
+        .migrate()
+        .await
+        .expect("migrate");
+
+    let writer1 = WriteStore::connect(cfg.clone())
+        .await
+        .expect("connect writer1");
+    let writer2 = WriteStore::connect(cfg).await.expect("connect writer2");
+
+    // 1. First acquisition succeeds and uses a key distinct from other global locks.
+    let lock1 = writer1
+        .try_acquire_desk_supervisor_lock()
+        .await
+        .expect("try acquire lock1")
+        .expect("first supervisor lock acquisition should succeed");
+    assert_ne!(
+        lock1.lock_id(),
+        qm_store::advisory_lock_id("reconcile_engine", "global")
+    );
+    assert_ne!(
+        lock1.lock_id(),
+        qm_store::advisory_lock_id("schedule_reconcile", "global")
+    );
+    assert_ne!(
+        lock1.lock_id(),
+        qm_store::advisory_lock_id("cleanup_sweep", "global")
+    );
+
+    // 2. Second concurrent acquisition from another connection fails while held.
+    let second = writer2
+        .try_acquire_desk_supervisor_lock()
+        .await
+        .expect("try acquire concurrent lock2");
+    assert!(
+        second.is_none(),
+        "second supervisor must not acquire lock while first holds it"
+    );
+
+    // 3. Explicit release unlocks immediately so another supervisor can acquire.
+    lock1.release().await;
+
+    let lock2 = writer2
+        .try_acquire_desk_supervisor_lock()
+        .await
+        .expect("try acquire lock2 after release")
+        .expect("acquisition should succeed after first supervisor released");
+
+    // Still blocked while lock2 is held.
+    assert!(
+        writer1
+            .try_acquire_desk_supervisor_lock()
+            .await
+            .expect("try acquire while lock2 held")
+            .is_none(),
+        "concurrent acquisition must fail while lock2 is held"
+    );
+
+    // 4. Abrupt drop/disconnect closes the dedicated session so Postgres releases the lock.
+    drop(lock2);
+
+    let mut lock3 = None;
+    for _ in 0..50 {
+        if let Some(acquired) = writer1
+            .try_acquire_desk_supervisor_lock()
+            .await
+            .expect("try acquire after drop")
+        {
+            lock3 = Some(acquired);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let lock3 = lock3.expect("supervisor lock must be acquirable after holder disconnects");
+    lock3.release().await;
+}

@@ -135,6 +135,12 @@ pub fn parse_whois_json(body: &str, ip: IpAddr) -> Result<TailscalePeer, String>
 pub struct AuthConfig {
     pub verifier: Arc<dyn TailscaleWhoisVerifier>,
     pub allowed_devices: Vec<String>,
+    /// When `true`, loopback peers (e.g. `tailscale serve` proxying to
+    /// `127.0.0.1`) must supply a valid `X-Forwarded-For` header whose IP is
+    /// still authenticated via Tailscale `whois` (and optional
+    /// `Tailscale-User-Login` must match the `whois` `login_name`).
+    /// Defaults to `false` (fail-closed against loopback header spoofing).
+    pub trust_loopback_proxy_headers: bool,
     #[cfg(test)]
     pub test_bypass_localhost: bool,
 }
@@ -147,9 +153,15 @@ impl AuthConfig {
         Self {
             verifier,
             allowed_devices,
+            trust_loopback_proxy_headers: false,
             #[cfg(test)]
             test_bypass_localhost: false,
         }
+    }
+
+    pub fn with_trust_loopback_proxy_headers(mut self, trust: bool) -> Self {
+        self.trust_loopback_proxy_headers = trust;
+        self
     }
 
     #[cfg(test)]
@@ -157,6 +169,7 @@ impl AuthConfig {
         Self {
             verifier: Arc::new(UnixTailscaleWhois::new("/nonexistent")),
             allowed_devices: Vec::new(),
+            trust_loopback_proxy_headers: false,
             test_bypass_localhost: true,
         }
     }
@@ -225,27 +238,75 @@ pub fn check_same_origin_csrf(headers: &axum::http::HeaderMap) -> Result<(), &'s
     Err("missing Origin or X-Desk-CSRF header on mutating request")
 }
 
-fn extract_client_ip(req: &Request) -> Option<IpAddr> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResolvedClientIp {
+    ip: IpAddr,
+    via_loopback_proxy: bool,
+}
+
+fn extract_forwarded_ip(headers: &axum::http::HeaderMap) -> Result<IpAddr, &'static str> {
+    let mut last_value: Option<&str> = None;
+    for val in headers.get_all("x-forwarded-for") {
+        let s = val
+            .to_str()
+            .map_err(|_| "invalid non-UTF-8 X-Forwarded-For header")?;
+        last_value = Some(s);
+    }
+    let raw = last_value.ok_or("missing X-Forwarded-For header on loopback proxy request")?;
+    // Use the rightmost entry appended by the trusted local reverse proxy
+    // (`tailscale serve`) so a remote client cannot prepend a spoofed IP.
+    let candidate = raw
+        .rsplit(',')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("invalid empty X-Forwarded-For header on loopback proxy request")?;
+    candidate
+        .parse::<IpAddr>()
+        .map_err(|_| "invalid IP in X-Forwarded-For header on loopback proxy request")
+}
+
+fn extract_client_ip(req: &Request, auth: &AuthConfig) -> Result<ResolvedClientIp, &'static str> {
     let peer_ip = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip());
+        .map(|ci| ci.0.ip())
+        .ok_or("missing peer IP for Tailscale whois")?;
 
-    // When proxied by `tailscale serve` over loopback, trust the first X-Forwarded-For IP.
-    if peer_ip.map(|ip| ip.is_loopback()).unwrap_or(true) {
-        if let Some(xff) = req
-            .headers()
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
+    // Only honor X-Forwarded-For when the actual socket peer is loopback AND
+    // loopback reverse-proxy headers are explicitly trusted via config.
+    if peer_ip.is_loopback() && auth.trust_loopback_proxy_headers {
+        let ip = extract_forwarded_ip(req.headers())?;
+        return Ok(ResolvedClientIp {
+            ip,
+            via_loopback_proxy: true,
+        });
+    }
+
+    Ok(ResolvedClientIp {
+        ip: peer_ip,
+        via_loopback_proxy: false,
+    })
+}
+
+fn verify_proxy_user_login(
+    headers: &axum::http::HeaderMap,
+    peer: &TailscalePeer,
+) -> Result<(), &'static str> {
+    for val in headers.get_all("tailscale-user-login") {
+        let header_login = val
+            .to_str()
+            .map_err(|_| "invalid non-UTF-8 Tailscale-User-Login header")?
+            .trim();
+        let peer_login = peer.login_name.trim();
+        if header_login.is_empty()
+            || peer_login.is_empty()
+            || !header_login.eq_ignore_ascii_case(peer_login)
         {
-            if let Some(first) = xff.split(',').next().map(str::trim) {
-                if let Ok(ip) = first.parse::<IpAddr>() {
-                    return Some(ip);
-                }
-            }
+            return Err("Tailscale-User-Login header does not match whois identity");
         }
     }
-    peer_ip
+    Ok(())
 }
 
 /// Axum middleware enforcing Tailscale `whois`, device allowlist, and same-origin CSRF.
@@ -283,15 +344,18 @@ pub async fn tailscale_auth_middleware(
     }
 
     // 4. Fail-closed Tailscale `whois` + device allowlist verification.
-    let Some(client_ip) = extract_client_ip(&req) else {
-        return (
-            StatusCode::FORBIDDEN,
-            axum::Json(serde_json::json!({ "error": "missing peer IP for Tailscale whois" })),
-        )
-            .into_response();
+    let resolved = match extract_client_ip(&req, &auth) {
+        Ok(r) => r,
+        Err(reason) => {
+            return (
+                StatusCode::FORBIDDEN,
+                axum::Json(serde_json::json!({ "error": reason })),
+            )
+                .into_response();
+        }
     };
 
-    let peer = match auth.verifier.whois(client_ip).await {
+    let peer = match auth.verifier.whois(resolved.ip).await {
         Ok(p) => p,
         Err(reason) => {
             return (
@@ -304,6 +368,19 @@ pub async fn tailscale_auth_middleware(
                 .into_response();
         }
     };
+
+    if resolved.via_loopback_proxy {
+        if let Err(reason) = verify_proxy_user_login(req.headers(), &peer) {
+            return (
+                StatusCode::FORBIDDEN,
+                axum::Json(serde_json::json!({
+                    "error": "tailscale_user_login_mismatch",
+                    "detail": reason,
+                })),
+            )
+                .into_response();
+        }
+    }
 
     if !auth.is_device_allowed(&peer) {
         return (
@@ -322,9 +399,52 @@ pub async fn tailscale_auth_middleware(
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use axum::body::Body;
+    use axum::middleware;
+    use axum::routing::get;
+    use axum::Router;
+    use tower::ServiceExt;
 
     use super::*;
+
+    struct MockWhois {
+        allowed_ip: IpAddr,
+        device_name: String,
+        login_name: String,
+    }
+
+    #[async_trait]
+    impl TailscaleWhoisVerifier for MockWhois {
+        async fn whois(&self, ip: IpAddr) -> Result<TailscalePeer, String> {
+            if ip == self.allowed_ip {
+                Ok(TailscalePeer {
+                    device_name: self.device_name.clone(),
+                    dns_name: format!("{}.shire-mizar.ts.net", self.device_name),
+                    login_name: self.login_name.clone(),
+                    tailscale_ip: ip.to_string(),
+                })
+            } else {
+                Err(format!("unknown tailnet peer {ip}"))
+            }
+        }
+    }
+
+    fn test_router(auth: AuthConfig) -> Router {
+        Router::new()
+            .route("/ping", get(|| async { StatusCode::OK }))
+            .layer(middleware::from_fn_with_state(
+                Arc::new(auth),
+                tailscale_auth_middleware,
+            ))
+    }
+
+    fn with_peer(mut req: axum::http::Request<Body>, ip: IpAddr) -> axum::http::Request<Body> {
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(ip, 50000)));
+        req
+    }
 
     #[test]
     fn parses_tailscale_whois_payload() {
@@ -361,5 +481,209 @@ mod tests {
 
         h.insert("sec-fetch-site", "cross-site".parse().unwrap());
         assert!(check_same_origin_csrf(&h).is_err());
+    }
+
+    #[tokio::test]
+    async fn missing_peer_address_fails_closed_even_with_xff() {
+        let allowed_ip = IpAddr::V4(Ipv4Addr::new(100, 78, 70, 17));
+        let verifier = Arc::new(MockWhois {
+            allowed_ip,
+            device_name: "desktop".to_string(),
+            login_name: "travis@example.com".to_string(),
+        });
+
+        for trust_proxy in [false, true] {
+            let app = test_router(
+                AuthConfig::tailscale(verifier.clone(), vec!["desktop".to_string()])
+                    .with_trust_loopback_proxy_headers(trust_proxy),
+            );
+            let req = axum::http::Request::builder()
+                .uri("/ping")
+                .header("x-forwarded-for", "100.78.70.17")
+                .header("tailscale-user-login", "travis@example.com")
+                .body(Body::empty())
+                .unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::FORBIDDEN,
+                "missing ConnectInfo must fail closed (trust_proxy={trust_proxy})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn spoofed_xff_from_loopback_rejected_when_proxy_trust_is_off() {
+        let allowed_ip = IpAddr::V4(Ipv4Addr::new(100, 78, 70, 17));
+        let auth = AuthConfig::tailscale(
+            Arc::new(MockWhois {
+                allowed_ip,
+                device_name: "desktop".to_string(),
+                login_name: "travis@example.com".to_string(),
+            }),
+            vec!["desktop".to_string()],
+        );
+        assert!(!auth.trust_loopback_proxy_headers);
+        let app = test_router(auth);
+
+        for loopback in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ] {
+            let req = with_peer(
+                axum::http::Request::builder()
+                    .uri("/ping")
+                    .header("x-forwarded-for", "100.78.70.17")
+                    .header("tailscale-user-login", "travis@example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+                loopback,
+            );
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::FORBIDDEN,
+                "loopback XFF must be ignored when trust_loopback_proxy_headers is false ({loopback})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn trusted_loopback_proxy_requires_valid_xff_whois_and_matching_login() {
+        let allowed_ip = IpAddr::V4(Ipv4Addr::new(100, 78, 70, 17));
+        let auth = AuthConfig::tailscale(
+            Arc::new(MockWhois {
+                allowed_ip,
+                device_name: "desktop".to_string(),
+                login_name: "travis@example.com".to_string(),
+            }),
+            vec!["desktop".to_string()],
+        )
+        .with_trust_loopback_proxy_headers(true);
+        let app = test_router(auth);
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+        // 1. Valid XFF without Tailscale-User-Login -> allowed after whois succeeds.
+        let req = with_peer(
+            axum::http::Request::builder()
+                .uri("/ping")
+                .header("x-forwarded-for", "100.78.70.17")
+                .body(Body::empty())
+                .unwrap(),
+            loopback,
+        );
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // 2. Valid XFF + case-insensitive matching Tailscale-User-Login -> allowed.
+        let req = with_peer(
+            axum::http::Request::builder()
+                .uri("/ping")
+                .header("x-forwarded-for", "100.78.70.17")
+                .header("tailscale-user-login", "TRAVIS@Example.COM")
+                .body(Body::empty())
+                .unwrap(),
+            loopback,
+        );
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // 3. Valid XFF + mismatched Tailscale-User-Login -> rejected.
+        let req = with_peer(
+            axum::http::Request::builder()
+                .uri("/ping")
+                .header("x-forwarded-for", "100.78.70.17")
+                .header("tailscale-user-login", "intruder@example.com")
+                .body(Body::empty())
+                .unwrap(),
+            loopback,
+        );
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 4. Loopback proxy request missing XFF -> rejected.
+        let req = with_peer(
+            axum::http::Request::builder()
+                .uri("/ping")
+                .body(Body::empty())
+                .unwrap(),
+            loopback,
+        );
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 5. Loopback proxy request with invalid XFF -> rejected.
+        let req = with_peer(
+            axum::http::Request::builder()
+                .uri("/ping")
+                .header("x-forwarded-for", "not-an-ip")
+                .body(Body::empty())
+                .unwrap(),
+            loopback,
+        );
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 6. Multi-hop XFF where remote client prepended allowed IP before real peer -> rejected.
+        let req = with_peer(
+            axum::http::Request::builder()
+                .uri("/ping")
+                .header("x-forwarded-for", "100.78.70.17, 100.78.70.99")
+                .body(Body::empty())
+                .unwrap(),
+            loopback,
+        );
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 7. Non-loopback peer spoofing XFF even with proxy trust enabled -> rejected.
+        let untrusted_peer = IpAddr::V4(Ipv4Addr::new(100, 78, 70, 99));
+        let req = with_peer(
+            axum::http::Request::builder()
+                .uri("/ping")
+                .header("x-forwarded-for", "100.78.70.17")
+                .body(Body::empty())
+                .unwrap(),
+            untrusted_peer,
+        );
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_valid_tailscale_peer_allowed() {
+        let allowed_ip = IpAddr::V4(Ipv4Addr::new(100, 78, 70, 17));
+        let auth = AuthConfig::tailscale(
+            Arc::new(MockWhois {
+                allowed_ip,
+                device_name: "desktop".to_string(),
+                login_name: "travis@example.com".to_string(),
+            }),
+            vec!["desktop".to_string()],
+        );
+        let app = test_router(auth);
+
+        let req = with_peer(
+            axum::http::Request::builder()
+                .uri("/ping")
+                .body(Body::empty())
+                .unwrap(),
+            allowed_ip,
+        );
+        assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::OK);
     }
 }

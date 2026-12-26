@@ -1745,6 +1745,8 @@ pub struct AssistantConfig {
     pub bind_addr: String,
     pub tailscaled_socket: String,
     pub allowed_devices: Vec<String>,
+    #[serde(default)]
+    pub trust_loopback_proxy_headers: bool,
 }
 
 impl Default for AssistantConfig {
@@ -1759,6 +1761,7 @@ impl Default for AssistantConfig {
             bind_addr: DEFAULT_DESK_BIND.to_string(),
             tailscaled_socket: DEFAULT_TAILSCALED_SOCKET.to_string(),
             allowed_devices: Vec::new(),
+            trust_loopback_proxy_headers: false,
         }
     }
 }

@@ -45,6 +45,10 @@ struct Cli {
     /// Optional config.toml path
     #[arg(long)]
     config: Option<PathBuf>,
+
+    /// Trust X-Forwarded-For / Tailscale-User-Login headers from loopback reverse proxies (e.g. `tailscale serve`)
+    #[arg(long)]
+    trust_loopback_proxy_headers: bool,
 }
 
 #[tokio::main]
@@ -94,6 +98,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     {
         asst_cfg.model = m.to_string();
     }
+    if cli.trust_loopback_proxy_headers {
+        asst_cfg.trust_loopback_proxy_headers = true;
+    }
 
     let socket_path = cli
         .socket
@@ -108,6 +115,18 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
     let pg_cfg = ConnectConfig::from_env();
     let writer = WriteStore::connect(pg_cfg.clone()).await?;
+
+    // Acquire the single-supervisor PostgreSQL session advisory lock BEFORE
+    // starting TurnCoordinator so two qm-desk supervisors cannot run concurrently
+    // against the same database.
+    let Some(supervisor_lock) = writer.try_acquire_desk_supervisor_lock().await? else {
+        return Err(format!(
+            "supervisor lock conflict: another qm-desk supervisor already holds the session advisory lock on database {:?} ({})",
+            pg_cfg.dbname, pg_cfg.host
+        )
+        .into());
+    };
+
     let reader = Store::connect(pg_cfg).await?;
 
     let runner: Arc<dyn AssistantRunner> = match asst_cfg.runner {
@@ -125,10 +144,10 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let coordinator = TurnCoordinator::start(writer.clone(), runner, asst_cfg.clone()).await?;
 
     let verifier = Arc::new(UnixTailscaleWhois::new(asst_cfg.tailscaled_socket.clone()));
-    let auth = Arc::new(AuthConfig::tailscale(
-        verifier,
-        asst_cfg.allowed_devices.clone(),
-    ));
+    let auth = Arc::new(
+        AuthConfig::tailscale(verifier, asst_cfg.allowed_devices.clone())
+            .with_trust_loopback_proxy_headers(asst_cfg.trust_loopback_proxy_headers),
+    );
     let herdr_socket_path = qm_cfg.herdr_socket.as_deref().map(PathBuf::from);
 
     let app = build_router(AppState {
@@ -177,6 +196,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
     unix_handle.abort();
     let _ = std::fs::remove_file(&socket_path);
+    supervisor_lock.release().await;
 
     tcp_res?;
     Ok(())

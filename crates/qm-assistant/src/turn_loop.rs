@@ -8,7 +8,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use qm_core::{
@@ -154,6 +154,7 @@ pub struct TurnCoordinator {
     parallel_running: AtomicUsize,
     parallel_queued: AtomicUsize,
     parallel_seq: AtomicU64,
+    startup_recovered: AtomicBool,
     stream_tx: broadcast::Sender<DeskStreamEvent>,
 }
 
@@ -161,7 +162,8 @@ impl TurnCoordinator {
     /// Initializes a [`TurnCoordinator`] against `store` and `runner`, ensuring
     /// the default thread exists and immediately performing crash recovery
     /// (marking any previously in-flight `running`/`steering` inputs `Uncertain`
-    /// without ever re-sending them).
+    /// without ever re-sending them, and resuming any stranded `admitted`/`queued`
+    /// inputs in admission order).
     pub async fn start(
         store: WriteStore,
         runner: Arc<dyn AssistantRunner>,
@@ -197,10 +199,12 @@ impl TurnCoordinator {
             parallel_running: AtomicUsize::new(0),
             parallel_queued: AtomicUsize::new(0),
             parallel_seq: AtomicU64::new(1),
+            startup_recovered: AtomicBool::new(false),
             stream_tx,
         });
 
-        // Hard crash-recovery invariant: mark any prior in-flight inputs Uncertain, NEVER resend.
+        // Hard crash-recovery invariant: mark any prior in-flight inputs Uncertain, NEVER resend;
+        // then re-enqueue any stranded admitted/queued inputs in admission order.
         coord.recover_in_flight_on_startup().await?;
 
         // Spawn background main-lane worker loop.
@@ -234,7 +238,13 @@ impl TurnCoordinator {
         }
     }
 
-    async fn recover_in_flight_on_startup(&self) -> Result<(), AssistantError> {
+    async fn recover_in_flight_on_startup(self: &Arc<Self>) -> Result<(), AssistantError> {
+        if self.startup_recovered.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+
+        // 1. Mark any previously in-flight (`running`/`steering`) inputs Uncertain.
+        //    NEVER auto-resend them.
         let (_uncertain, events) = self
             .store
             .mark_in_flight_inputs_uncertain(
@@ -243,6 +253,107 @@ impl TurnCoordinator {
             )
             .await?;
         self.broadcast_events(events);
+
+        // 2. Resume any stranded `admitted`/`queued` inputs in admission order so a restart
+        //    never drops queued user messages.
+        let pending = self
+            .store
+            .list_desk_inputs_in_states(
+                &self.thread.thread_id,
+                &[InputState::Admitted, InputState::Queued],
+            )
+            .await?;
+
+        let mut main_to_enqueue: Vec<DeskInput> = Vec::new();
+        let mut parallel_to_spawn: Vec<(DeskInput, String)> = Vec::new();
+
+        for input in pending {
+            let is_parallel =
+                input.mode == InputMode::Parallel || input.lane.starts_with("parallel-");
+            if is_parallel {
+                let lane_name = if let Some(suffix) = input
+                    .lane
+                    .strip_prefix("parallel-")
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Ok(n) = suffix.parse::<u64>() {
+                        self.parallel_seq
+                            .fetch_max(n.saturating_add(1), Ordering::Relaxed);
+                    }
+                    input.lane.clone()
+                } else {
+                    let lane_num = self.parallel_seq.fetch_add(1, Ordering::Relaxed);
+                    format!("parallel-{lane_num}")
+                };
+
+                let queued = if input.state == InputState::Admitted || input.lane != lane_name {
+                    let (q, ev) = self
+                        .store
+                        .set_desk_input_state(
+                            &input.input_id,
+                            InputState::Queued,
+                            Some(&lane_name),
+                            None,
+                            None,
+                        )
+                        .await?;
+                    let _ = self.stream_tx.send(ev);
+                    q
+                } else {
+                    input
+                };
+                parallel_to_spawn.push((queued, lane_name));
+            } else {
+                let queued = if input.state == InputState::Admitted || input.lane != "main" {
+                    let (q, ev) = self
+                        .store
+                        .set_desk_input_state(
+                            &input.input_id,
+                            InputState::Queued,
+                            Some("main"),
+                            None,
+                            None,
+                        )
+                        .await?;
+                    let _ = self.stream_tx.send(ev);
+                    q
+                } else {
+                    input
+                };
+                main_to_enqueue.push(queued);
+            }
+        }
+
+        if !main_to_enqueue.is_empty() {
+            let mut enqueued_any = false;
+            {
+                let mut main = self.main.lock().await;
+                for queued in main_to_enqueue {
+                    let already_queued = main
+                        .queue
+                        .iter()
+                        .any(|existing| existing.input_id == queued.input_id);
+                    let already_active =
+                        main.lane.active_input_id.as_deref() == Some(queued.input_id.as_str());
+                    if !already_queued && !already_active {
+                        main.queue.push_back(queued);
+                        enqueued_any = true;
+                    }
+                }
+            }
+            if enqueued_any {
+                self.main_notify.notify_one();
+            }
+        }
+
+        for (queued, lane_name) in parallel_to_spawn {
+            self.parallel_queued.fetch_add(1, Ordering::Relaxed);
+            let coord = Arc::clone(self);
+            tokio::spawn(async move {
+                coord.run_parallel_lane(queued, lane_name).await;
+            });
+        }
+
         Ok(())
     }
 

@@ -67,6 +67,8 @@ pub struct DeskSection {
     pub tailscaled_socket: Option<String>,
     #[serde(default)]
     pub allowed_devices: Vec<String>,
+    #[serde(default)]
+    pub trust_loopback_proxy_headers: bool,
 }
 
 /// `[assistant]` section of `config.toml` (lenient).
@@ -590,6 +592,7 @@ impl QmConfig {
                     .filter(|s| !s.is_empty())
                     .collect();
             }
+            cfg.trust_loopback_proxy_headers = d.trust_loopback_proxy_headers;
         }
         Ok(cfg)
     }
@@ -1224,5 +1227,30 @@ idle_grace = "30m"
 
         let bad = QmConfig::parse_str("[cleanup]\nidle_grace = \"bogus\"\n").unwrap();
         assert!(bad.cleanup_idle_grace().is_err());
+    }
+
+    #[test]
+    fn desk_trust_loopback_proxy_headers_defaults_false_and_parses_true() {
+        let default_cfg = QmConfig::parse_str("").unwrap();
+        assert!(
+            !default_cfg
+                .assistant_config()
+                .unwrap()
+                .trust_loopback_proxy_headers
+        );
+
+        let enabled = QmConfig::parse_str(
+            r#"
+[desk]
+trust_loopback_proxy_headers = true
+"#,
+        )
+        .unwrap();
+        assert!(
+            enabled
+                .assistant_config()
+                .unwrap()
+                .trust_loopback_proxy_headers
+        );
     }
 }

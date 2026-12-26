@@ -30,7 +30,8 @@ pub mod write;
 
 pub use assistant::{
     AdmitDeskInputRequest, AdmitDeskInputResult, CompleteDeskTurnRequest, CompleteDeskTurnResult,
-    ReconcileDeskInputResult, StartDeskTurnRequest, StartDeskTurnResult, StreamSnapshotData,
+    DeskSupervisorLock, ReconcileDeskInputResult, StartDeskTurnRequest, StartDeskTurnResult,
+    StreamSnapshotData, DESK_SUPERVISOR_LOCK_NAMESPACE,
 };
 pub use cleanup::CleanupSweepLock;
 pub use config::{

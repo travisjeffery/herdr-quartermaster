@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -369,6 +369,7 @@ impl TailscaleWhoisVerifier for MockWhois {
 /// Controllable mock runner recording every delivery count and supporting mid-turn crash injection.
 struct MockRunner {
     deliveries: AtomicUsize,
+    delivered_log: Arc<StdMutex<Vec<(String, String)>>>,
     crash_next: AtomicBool,
     hold_turn: AtomicBool,
     turn_started: Notify,
@@ -379,6 +380,7 @@ impl MockRunner {
     fn new() -> Self {
         Self {
             deliveries: AtomicUsize::new(0),
+            delivered_log: Arc::new(StdMutex::new(Vec::new())),
             crash_next: AtomicBool::new(false),
             hold_turn: AtomicBool::new(false),
             turn_started: Notify::new(),
@@ -388,6 +390,10 @@ impl MockRunner {
 
     fn deliveries(&self) -> usize {
         self.deliveries.load(Ordering::SeqCst)
+    }
+
+    fn delivered_log(&self) -> Vec<(String, String)> {
+        self.delivered_log.lock().unwrap().clone()
     }
 }
 
@@ -417,6 +423,10 @@ impl AssistantRunner for MockRunner {
         event_tx: mpsc::UnboundedSender<RunnerEvent>,
     ) -> Result<RunnerTurnOutcome, RunnerError> {
         self.deliveries.fetch_add(1, Ordering::SeqCst);
+        self.delivered_log
+            .lock()
+            .unwrap()
+            .push((req.input_id.clone(), req.lane.clone()));
         self.turn_started.notify_waiters();
 
         let _ = event_tx.send(RunnerEvent::TextDelta("Hello ".to_string()));
@@ -458,7 +468,14 @@ impl AssistantRunner for MockRunner {
     }
 
     async fn spawn_ephemeral(&self) -> Result<Arc<dyn AssistantRunner>, RunnerError> {
-        Ok(Arc::new(MockRunner::new()))
+        Ok(Arc::new(MockRunner {
+            deliveries: AtomicUsize::new(0),
+            delivered_log: Arc::clone(&self.delivered_log),
+            crash_next: AtomicBool::new(false),
+            hold_turn: AtomicBool::new(false),
+            turn_started: Notify::new(),
+            release_turn: Notify::new(),
+        }))
     }
 }
 
@@ -842,4 +859,301 @@ async fn e2e_sse_resume_last_event_id_and_mock_runner_crash_uncertain_zero_resen
 
     let _ = addr;
     server_task.abort();
+}
+
+#[tokio::test]
+async fn startup_recovery_resumes_admitted_and_queued_inputs_and_never_resends_running() {
+    let Some(pg) = EphemeralPg::start(
+        "recover",
+        "startup_recovery_resumes_admitted_and_queued_inputs_and_never_resends_running",
+    ) else {
+        return;
+    };
+    let cfg = pg.connect_config();
+    WriteStore::connect_unchecked(cfg.clone())
+        .await
+        .unwrap()
+        .migrate()
+        .await
+        .unwrap();
+    let writer = WriteStore::connect(cfg.clone()).await.unwrap();
+    let reader = Store::connect(cfg).await.unwrap();
+
+    let asst_cfg = AssistantConfig::default();
+    let thread = writer
+        .ensure_default_desk_thread(asst_cfg.runner, &asst_cfg.model)
+        .await
+        .unwrap();
+
+    // Seed pre-crash database state simulating an abrupt daemon crash mid-turn:
+    // 1) A `running` input with an active turn -> MUST become Uncertain, ZERO auto-resend.
+    writer
+        .admit_desk_input(&qm_store::AdmitDeskInputRequest {
+            input_id: "inp-rec-running".to_string(),
+            thread_id: thread.thread_id.clone(),
+            client_id: "test".to_string(),
+            source: qm_core::InputSource::Operator,
+            mode: qm_core::InputMode::Normal,
+            text_body: "was running when daemon died".to_string(),
+            reply_to: None,
+            attachment_ids: Vec::new(),
+            causation_event_id: None,
+            root_correlation_id: "inp-rec-running".to_string(),
+            causal_depth: 0,
+        })
+        .await
+        .unwrap();
+    let started = writer
+        .start_desk_turn(&qm_store::StartDeskTurnRequest {
+            thread_id: thread.thread_id.clone(),
+            input_id: "inp-rec-running".to_string(),
+            lane: "main".to_string(),
+            runner_kind: RunnerKind::Agy,
+            model: asst_cfg.model.clone(),
+            runner_session_id: "sess-old".to_string(),
+            causation_event_id: None,
+            root_correlation_id: "inp-rec-running".to_string(),
+            causal_depth: 0,
+        })
+        .await
+        .unwrap();
+
+    // 2) A `steering` input bound to that turn -> MUST become Uncertain, ZERO auto-resend.
+    writer
+        .admit_desk_input(&qm_store::AdmitDeskInputRequest {
+            input_id: "inp-rec-steering".to_string(),
+            thread_id: thread.thread_id.clone(),
+            client_id: "test".to_string(),
+            source: qm_core::InputSource::Operator,
+            mode: qm_core::InputMode::Normal,
+            text_body: "was steering when daemon died".to_string(),
+            reply_to: None,
+            attachment_ids: Vec::new(),
+            causation_event_id: None,
+            root_correlation_id: "inp-rec-steering".to_string(),
+            causal_depth: 0,
+        })
+        .await
+        .unwrap();
+    writer
+        .set_desk_input_state(
+            "inp-rec-steering",
+            InputState::Steering,
+            Some("main"),
+            Some(&started.turn.turn_id),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 3) Two `queued` main-lane inputs waiting in FIFO order.
+    for id in ["inp-rec-q1", "inp-rec-q2"] {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        writer
+            .admit_desk_input(&qm_store::AdmitDeskInputRequest {
+                input_id: id.to_string(),
+                thread_id: thread.thread_id.clone(),
+                client_id: "test".to_string(),
+                source: qm_core::InputSource::Operator,
+                mode: qm_core::InputMode::Queue,
+                text_body: format!("queued message {id}"),
+                reply_to: None,
+                attachment_ids: Vec::new(),
+                causation_event_id: None,
+                root_correlation_id: id.to_string(),
+                causal_depth: 0,
+            })
+            .await
+            .unwrap();
+        writer
+            .set_desk_input_state(id, InputState::Queued, Some("main"), None, None)
+            .await
+            .unwrap();
+    }
+
+    // 4) An `admitted` main-lane input that never moved to `queued` before crash.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    writer
+        .admit_desk_input(&qm_store::AdmitDeskInputRequest {
+            input_id: "inp-rec-admitted".to_string(),
+            thread_id: thread.thread_id.clone(),
+            client_id: "test".to_string(),
+            source: qm_core::InputSource::Operator,
+            mode: qm_core::InputMode::Normal,
+            text_body: "admitted right before crash".to_string(),
+            reply_to: None,
+            attachment_ids: Vec::new(),
+            causation_event_id: None,
+            root_correlation_id: "inp-rec-admitted".to_string(),
+            causal_depth: 0,
+        })
+        .await
+        .unwrap();
+
+    // 5) A `queued` parallel-lane input and an `admitted` parallel-lane input.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    writer
+        .admit_desk_input(&qm_store::AdmitDeskInputRequest {
+            input_id: "inp-rec-par-q".to_string(),
+            thread_id: thread.thread_id.clone(),
+            client_id: "test".to_string(),
+            source: qm_core::InputSource::Operator,
+            mode: qm_core::InputMode::Parallel,
+            text_body: "parallel queued before crash".to_string(),
+            reply_to: None,
+            attachment_ids: Vec::new(),
+            causation_event_id: None,
+            root_correlation_id: "inp-rec-par-q".to_string(),
+            causal_depth: 0,
+        })
+        .await
+        .unwrap();
+    writer
+        .set_desk_input_state(
+            "inp-rec-par-q",
+            InputState::Queued,
+            Some("parallel-4"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    writer
+        .admit_desk_input(&qm_store::AdmitDeskInputRequest {
+            input_id: "inp-rec-par-adm".to_string(),
+            thread_id: thread.thread_id.clone(),
+            client_id: "test".to_string(),
+            source: qm_core::InputSource::Operator,
+            mode: qm_core::InputMode::Parallel,
+            text_body: "parallel admitted before crash".to_string(),
+            reply_to: None,
+            attachment_ids: Vec::new(),
+            causation_event_id: None,
+            root_correlation_id: "inp-rec-par-adm".to_string(),
+            causal_depth: 0,
+        })
+        .await
+        .unwrap();
+
+    // Start a brand-new TurnCoordinator against the existing DB state.
+    let runner = Arc::new(MockRunner::new());
+    let _coord = TurnCoordinator::start(writer.clone(), runner.clone(), asst_cfg)
+        .await
+        .unwrap();
+
+    let expected_resumed = [
+        "inp-rec-q1",
+        "inp-rec-q2",
+        "inp-rec-admitted",
+        "inp-rec-par-q",
+        "inp-rec-par-adm",
+    ];
+    for _ in 0..150 {
+        let mut all_done = true;
+        for id in expected_resumed {
+            if writer.get_desk_input(id).await.unwrap().state != InputState::Completed {
+                all_done = false;
+                break;
+            }
+        }
+        if all_done {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 1. Running and steering inputs MUST be Uncertain with ZERO deliveries.
+    assert_eq!(
+        writer
+            .get_desk_input("inp-rec-running")
+            .await
+            .unwrap()
+            .state,
+        InputState::Uncertain
+    );
+    assert_eq!(
+        writer
+            .get_desk_input("inp-rec-steering")
+            .await
+            .unwrap()
+            .state,
+        InputState::Uncertain
+    );
+
+    // 2. All queued & admitted inputs MUST have completed.
+    for id in expected_resumed {
+        assert_eq!(
+            writer.get_desk_input(id).await.unwrap().state,
+            InputState::Completed,
+            "expected recovered input {id} to complete"
+        );
+    }
+
+    // 3. Verify runner delivery log: zero auto-resend for running/steering,
+    // exact FIFO order for main lane, and parallel lanes dispatched on parallel-*.
+    let log = runner.delivered_log();
+    assert!(
+        !log.iter()
+            .any(|(id, _)| id == "inp-rec-running" || id == "inp-rec-steering"),
+        "running/steering inputs must NEVER be auto-resent, log={log:?}"
+    );
+
+    let main_deliveries: Vec<&str> = log
+        .iter()
+        .filter(|(_, lane)| lane == "main")
+        .map(|(id, _)| id.as_str())
+        .collect();
+    assert_eq!(
+        main_deliveries,
+        vec!["inp-rec-q1", "inp-rec-q2", "inp-rec-admitted"],
+        "main-lane recovered inputs must run in exact admission order without duplicates"
+    );
+
+    let par_deliveries: Vec<(&str, &str)> = log
+        .iter()
+        .filter(|(_, lane)| lane.starts_with("parallel-"))
+        .map(|(id, lane)| (id.as_str(), lane.as_str()))
+        .collect();
+    assert_eq!(
+        par_deliveries.len(),
+        2,
+        "expected exactly 2 parallel deliveries, got {par_deliveries:?}"
+    );
+    let par_q_lane = par_deliveries
+        .iter()
+        .find(|(id, _)| *id == "inp-rec-par-q")
+        .map(|(_, lane)| *lane);
+    let par_adm_lane = par_deliveries
+        .iter()
+        .find(|(id, _)| *id == "inp-rec-par-adm")
+        .map(|(_, lane)| *lane);
+    assert_eq!(par_q_lane, Some("parallel-4"));
+    assert!(
+        matches!(par_adm_lane, Some(lane) if lane.starts_with("parallel-") && lane != "parallel-4"),
+        "expected recovered admitted parallel input on a distinct parallel-* lane, got {par_adm_lane:?}"
+    );
+
+    // 4. Verify `admitted` inputs transitioned through `queued` before running.
+    let snap = reader
+        .desk_stream_snapshot(&thread.thread_id, 200)
+        .await
+        .unwrap();
+    for admitted_id in ["inp-rec-admitted", "inp-rec-par-adm"] {
+        let states: Vec<&str> = snap
+            .events
+            .iter()
+            .filter(|e| {
+                e.kind == qm_core::StreamEventKind::InputState
+                    && e.input_id.as_deref() == Some(admitted_id)
+            })
+            .filter_map(|e| e.payload.get("state").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            states,
+            vec!["queued", "running", "completed"],
+            "expected valid FSM transition Admitted -> Queued -> Running -> Completed for {admitted_id}"
+        );
+    }
 }

@@ -13,13 +13,58 @@ use qm_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio_postgres::{IsolationLevel, Row, Transaction};
+use tokio_postgres::{Client, Config as PgConfig, IsolationLevel, NoTls, Row, Transaction};
 
 use crate::error::StoreError;
 use crate::store::Store;
 use crate::write::WriteStore;
 
 const DESK_INPUT_IDEM_FAMILY: &str = "desk_input_admit";
+
+/// Namespace for the single-supervisor PostgreSQL session advisory lock held
+/// for the lifetime of a `qm-desk` process.
+pub const DESK_SUPERVISOR_LOCK_NAMESPACE: &str = "qm_desk_supervisor";
+
+/// Dedicated session-level PostgreSQL advisory lock ensuring only one `qm-desk`
+/// supervisor runs against a given database at a time.
+///
+/// The session lock is held on a dedicated Postgres connection outside the
+/// shared pool; dropping the guard closes the connection and releases the lock
+/// automatically, or callers can call [`Self::release`] on clean shutdown.
+pub struct DeskSupervisorLock {
+    client: Option<Client>,
+    lock_id: i64,
+    conn_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl DeskSupervisorLock {
+    /// Returns the PostgreSQL advisory lock key held by this guard.
+    pub fn lock_id(&self) -> i64 {
+        self.lock_id
+    }
+
+    /// Explicitly unlocks the advisory lock and closes the dedicated session.
+    pub async fn release(mut self) {
+        if let Some(client) = self.client.take() {
+            let _ = client
+                .execute("SELECT pg_advisory_unlock($1)", &[&self.lock_id])
+                .await;
+            drop(client);
+        }
+        if let Some(handle) = self.conn_handle.take() {
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for DeskSupervisorLock {
+    fn drop(&mut self) {
+        drop(self.client.take());
+        if let Some(handle) = self.conn_handle.take() {
+            handle.abort();
+        }
+    }
+}
 
 /// Input request for transactional admission into `qm.desk_inputs`.
 #[derive(Debug, Clone)]
@@ -987,7 +1032,7 @@ impl WriteStore {
                 &format!(
                     "SELECT {SELECT_INPUT_COLS} FROM qm.desk_inputs \
                      WHERE thread_id = $1 AND state = ANY($2) \
-                     ORDER BY admitted_at ASC"
+                     ORDER BY admitted_at ASC, input_id ASC"
                 ),
                 &[&thread_id, &state_strs],
             )
@@ -2016,5 +2061,60 @@ impl WriteStore {
                 source,
             })?;
         rows.iter().map(scan_turn).collect()
+    }
+
+    /// Tries to acquire the single-supervisor PostgreSQL session advisory lock
+    /// for `qm-desk` on a dedicated connection outside the shared pool.
+    ///
+    /// Returns `Ok(None)` immediately when another `qm-desk` supervisor already
+    /// holds the lock on this database.
+    pub async fn try_acquire_desk_supervisor_lock(
+        &self,
+    ) -> Result<Option<DeskSupervisorLock>, StoreError> {
+        let cfg = self.config();
+        let mut pg_cfg = PgConfig::new();
+        pg_cfg.host(&cfg.host);
+        pg_cfg.dbname(&cfg.dbname);
+        pg_cfg.user(&cfg.user);
+
+        let (client, connection) =
+            pg_cfg
+                .connect(NoTls)
+                .await
+                .map_err(|err| StoreError::CannotConnect {
+                    host: cfg.host.clone(),
+                    dbname: cfg.dbname.clone(),
+                    user: cfg.user.clone(),
+                    detail: err.to_string(),
+                })?;
+
+        let conn_handle = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+
+        let lock_id = qm_core::advisory_lock_id(DESK_SUPERVISOR_LOCK_NAMESPACE, "global");
+        let acquired: bool = client
+            .query_one("SELECT pg_try_advisory_lock($1)", &[&lock_id])
+            .await
+            .map_err(|source| {
+                conn_handle.abort();
+                StoreError::Query {
+                    context: "acquire qm_desk_supervisor advisory lock",
+                    source,
+                }
+            })?
+            .get(0);
+
+        if !acquired {
+            drop(client);
+            let _ = conn_handle.await;
+            return Ok(None);
+        }
+
+        Ok(Some(DeskSupervisorLock {
+            client: Some(client),
+            lock_id,
+            conn_handle: Some(conn_handle),
+        }))
     }
 }
