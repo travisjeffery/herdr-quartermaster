@@ -164,7 +164,8 @@ impl Drop for ReconcileEngineLock {
     }
 }
 
-/// Kind of upcoming deadline tracked in `ReconcileEngine`'s min-heap scheduler.
+/// Kind of upcoming deadline tracked in `ReconcileEngine`'s and `WatchEngine`'s
+/// unified min-heap scheduler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeadlineKind {
@@ -173,6 +174,13 @@ pub enum DeadlineKind {
     CleanupIdleGrace,
     HoldExpiry,
     ClaimExpiry,
+    WatchPoll,
+    WatchExpiry,
+    RoutineDue,
+    DraftExpiry,
+    NotificationRetry,
+    QuietHoursEnd,
+    WakeWindowOpen,
 }
 
 /// One scheduled future (or overdue) deadline observed in Postgres for
@@ -225,6 +233,25 @@ impl WriteStore {
     pub async fn try_acquire_reconcile_engine_lock(
         &self,
     ) -> Result<Option<ReconcileEngineLock>, StoreError> {
+        self.try_acquire_named_engine_lock("reconcile_engine", "global")
+            .await
+    }
+
+    /// Attempts to acquire the non-blocking global session advisory lock for the
+    /// unified `WatchEngine` control loop so slow external probes never contend
+    /// with local task/cleanup reconciliation.
+    pub async fn try_acquire_watch_engine_lock(
+        &self,
+    ) -> Result<Option<ReconcileEngineLock>, StoreError> {
+        self.try_acquire_named_engine_lock("watch_engine", "global")
+            .await
+    }
+
+    async fn try_acquire_named_engine_lock(
+        &self,
+        namespace: &str,
+        key: &str,
+    ) -> Result<Option<ReconcileEngineLock>, StoreError> {
         let cfg = self.config();
         let mut pg_cfg = PgConfig::new();
         pg_cfg.host(&cfg.host);
@@ -246,12 +273,12 @@ impl WriteStore {
             let _ = connection.await;
         });
 
-        let lock_id = advisory_lock_id("reconcile_engine", "global");
+        let lock_id = advisory_lock_id(namespace, key);
         let row = client
             .query_one("SELECT pg_try_advisory_lock($1)", &[&lock_id])
             .await
             .map_err(|source| StoreError::Query {
-                context: "acquire reconcile_engine advisory lock",
+                context: "acquire engine advisory lock",
                 source,
             })?;
         let acquired: bool = row.get(0);
@@ -410,6 +437,145 @@ async fn fetch_upcoming_deadlines(
             due_at: truncate_to_micros(due_at),
             kind: DeadlineKind::ClaimExpiry,
             entity_id: task_id,
+        });
+    }
+
+    // 6. Earliest pending draft action expiry.
+    if let Some(row) = tx
+        .query_opt(
+            "SELECT draft_id, expires_at \
+             FROM qm.draft_actions \
+             WHERE state = 'pending_review' \
+             ORDER BY expires_at ASC \
+             LIMIT 1",
+            &[],
+        )
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "query next draft expiry",
+            source,
+        })?
+    {
+        let draft_id: String = row.get(0);
+        let due_at: SystemTime = row.get(1);
+        out.push(ScheduledDeadline {
+            due_at: truncate_to_micros(due_at),
+            kind: DeadlineKind::DraftExpiry,
+            entity_id: draft_id,
+        });
+    }
+
+    // 7. Earliest due watch poll or cron routine check.
+    if let Some(row) = tx
+        .query_opt(
+            "SELECT watch_id, probe_kind, next_check_at \
+             FROM qm.watches \
+             WHERE state IN ('armed', 'cooling_down', 'failed_backoff') \
+             ORDER BY next_check_at ASC \
+             LIMIT 1",
+            &[],
+        )
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "query next watch poll deadline",
+            source,
+        })?
+    {
+        let watch_id: String = row.get(0);
+        let probe_kind: String = row.get(1);
+        let due_at: SystemTime = row.get(2);
+        let kind = if probe_kind == "cron_routine" {
+            DeadlineKind::RoutineDue
+        } else {
+            DeadlineKind::WatchPoll
+        };
+        out.push(ScheduledDeadline {
+            due_at: truncate_to_micros(due_at),
+            kind,
+            entity_id: watch_id,
+        });
+    }
+
+    // 8. Earliest snoozed watch wake-window open.
+    if let Some(row) = tx
+        .query_opt(
+            "SELECT watch_id, snoozed_until \
+             FROM qm.watches \
+             WHERE state = 'snoozed' AND snoozed_until IS NOT NULL \
+             ORDER BY snoozed_until ASC \
+             LIMIT 1",
+            &[],
+        )
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "query next snoozed watch wakeup",
+            source,
+        })?
+    {
+        let watch_id: String = row.get(0);
+        let due_at: SystemTime = row.get(1);
+        out.push(ScheduledDeadline {
+            due_at: truncate_to_micros(due_at),
+            kind: DeadlineKind::WakeWindowOpen,
+            entity_id: watch_id,
+        });
+    }
+
+    // 9. Earliest active watch TTL expiry.
+    if let Some(row) = tx
+        .query_opt(
+            "SELECT watch_id, expires_at \
+             FROM qm.watches \
+             WHERE expires_at IS NOT NULL \
+               AND state IN ('armed', 'cooling_down', 'snoozed', 'failed_backoff', 'paused') \
+             ORDER BY expires_at ASC \
+             LIMIT 1",
+            &[],
+        )
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "query next watch expiry",
+            source,
+        })?
+    {
+        let watch_id: String = row.get(0);
+        let due_at: SystemTime = row.get(1);
+        out.push(ScheduledDeadline {
+            due_at: truncate_to_micros(due_at),
+            kind: DeadlineKind::WatchExpiry,
+            entity_id: watch_id,
+        });
+    }
+
+    // 10. Earliest notification retry or quiet-hours wake deadline.
+    if let Some(row) = tx
+        .query_opt(
+            "SELECT episode_id, state, next_retry_at \
+             FROM qm.notification_episodes \
+             WHERE state IN ('detected', 'held_quiet', 'failed') \
+               AND next_retry_at IS NOT NULL \
+             ORDER BY next_retry_at ASC \
+             LIMIT 1",
+            &[],
+        )
+        .await
+        .map_err(|source| StoreError::Query {
+            context: "query next notification deadline",
+            source,
+        })?
+    {
+        let episode_id: String = row.get(0);
+        let state: String = row.get(1);
+        let due_at: SystemTime = row.get(2);
+        let kind = if state == "held_quiet" {
+            DeadlineKind::QuietHoursEnd
+        } else {
+            DeadlineKind::NotificationRetry
+        };
+        out.push(ScheduledDeadline {
+            due_at: truncate_to_micros(due_at),
+            kind,
+            entity_id: episode_id,
         });
     }
 

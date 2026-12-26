@@ -16,6 +16,7 @@ mod render;
 mod review;
 mod schedules;
 mod store_ops;
+mod watch;
 
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write as _};
@@ -595,6 +596,11 @@ enum Command {
     Draft {
         #[command(subcommand)]
         action: draft::DraftCommand,
+    },
+    /// Manage read-only watches and cron routines via qm-desk
+    Watch {
+        #[command(subcommand)]
+        action: watch::WatchCommand,
     },
 }
 
@@ -3806,6 +3812,13 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
 
         Command::Draft { action } => {
             draft::execute_draft_command(action, as_json)
+                .await
+                .map_err(|e| DomainError::InvalidInput(e.to_string()))?;
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Command::Watch { action } => {
+            watch::execute_watch_command(action, as_json)
                 .await
                 .map_err(|e| DomainError::InvalidInput(e.to_string()))?;
             Ok(ExitCode::SUCCESS)

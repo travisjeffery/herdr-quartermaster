@@ -21,12 +21,14 @@ pub mod import;
 pub mod listen;
 pub mod messages;
 pub mod migrate;
+pub mod notifications;
 pub mod projections;
 pub mod review;
 pub mod schedules;
 pub mod store;
 pub mod submit;
 pub mod trace;
+pub mod watches;
 pub mod write;
 
 pub use assistant::{
@@ -53,6 +55,9 @@ pub use listen::{
     QM_EVENTS_CHANNEL,
 };
 pub use migrate::{run_migrations, validate_schema_status, EmbeddedMigration, MIGRATIONS};
+pub use notifications::{
+    EnqueueNotificationInput, EnqueueNotificationResult, UpsertPushSubscriptionInput,
+};
 pub use qm_core::*;
 pub use schedules::{
     discover_configured_schedules, merge_schedules, merge_schedules_with_stuck, ActiveScheduleTask,
@@ -64,5 +69,9 @@ pub use schedules::{
 pub use store::{
     ConnectConfig, Store, DEFAULT_PG_DB, DEFAULT_PG_SOCKET, DEFAULT_PG_USER, QM_PG_DB_ENV,
     QM_PG_SOCKET_ENV, QM_PG_USER_ENV,
+};
+pub use watches::{
+    CompleteWatchEvalInput, CompleteWatchEvalResult, CreateWatchInput, WakeSnoozedWatchResult,
+    WatchListFilter, WatchProbeReceiptInput,
 };
 pub use write::{lease_acquire_request_digest, WriteStore};

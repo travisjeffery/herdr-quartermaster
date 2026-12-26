@@ -365,23 +365,25 @@ async fn migration_0008_upgrades_v7_to_v8_and_enforces_i1_check_constraints() {
             .unwrap();
     }
 
-    // Store::connect refuses v7 when CURRENT_SCHEMA_VERSION == 8.
+    // Store::connect refuses v7 when CURRENT_SCHEMA_VERSION > 7.
     let err = Store::connect(cfg.clone()).await.err().unwrap();
     assert!(matches!(
         err,
         StoreError::UnsupportedSchema {
             found: 7,
-            expected: 8,
+            expected,
             ..
-        }
+        } if expected == CURRENT_SCHEMA_VERSION
     ));
 
-    // Upgrade v7 -> v8.
+    // Upgrade v7 -> CURRENT_SCHEMA_VERSION.
     let unchecked = WriteStore::connect_unchecked(cfg.clone()).await.unwrap();
     let status = unchecked.migrate().await.unwrap();
     assert_eq!(status.max_version, CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 8);
-    assert_eq!(status.versions, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(
+        status.versions,
+        (1..=CURRENT_SCHEMA_VERSION).collect::<Vec<_>>()
+    );
 
     // 2. Verify DB CHECK constraints directly:
     // (a) `admitter` connector is structurally forbidden at SQL level.

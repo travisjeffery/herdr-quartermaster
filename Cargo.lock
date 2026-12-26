@@ -1987,16 +1987,23 @@ dependencies = [
 name = "qm-assistant"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "async-trait",
  "base64 0.22.1",
  "futures-util",
+ "getrandom",
+ "hex",
+ "hkdf",
+ "p256",
  "qm-core",
  "qm-herdr",
  "qm-orchestrator",
  "qm-store",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tokio",
+ "url",
  "zeroize",
 ]
 
@@ -2054,9 +2061,11 @@ dependencies = [
  "futures-util",
  "getrandom",
  "hex",
+ "p256",
  "qm-assistant",
  "qm-core",
  "qm-herdr",
+ "qm-orchestrator",
  "qm-store",
  "serde",
  "serde_json",
