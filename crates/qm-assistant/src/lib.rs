@@ -64,6 +64,7 @@ pub use probes::{
     HttpTransport, LinearIssueProbe, ProbeRegistry, ProbeResult, SlackThreadProbe,
     SystemHostResolver, TaskStateProbe, ValidatedPublicUrl, WatchProbe,
 };
+pub use qm_orchestrator::{CandidateWorktreePreparer, GitCandidateWorktreePreparer};
 pub use runner::{
     read_proc_start_time_ticks, redact_secrets, AssistantRunner, RunnerError, RunnerEvent,
     RunnerSessionInfo, RunnerStateSnapshot, RunnerToolRecord, RunnerTurnOutcome, RunnerTurnRequest,
@@ -73,7 +74,7 @@ pub use runner_pi::{PiRpcRunner, PiRunnerConfig, DEFAULT_PI_EXCLUDED_TOOLS};
 pub use skills::{default_skills_dir, SkillError, SkillLoader};
 pub use turn_loop::{
     AdmitMessageRequest, AdmitMessageResult, AssistantError, CandidateChatDispatcher,
-    ChatCandidateDispatchRequest, DeskStatus, StoreCandidateChatDispatcher, TurnCoordinator,
+    ChatCandidateDispatchRequest, DeskStatus, OrchestratorCandidateChatDispatcher, TurnCoordinator,
 };
 pub use watch_engine::{
     WatchControlHandle, WatchControlHint, WatchEngine, WatchEngineConfig, WatchPassReport,

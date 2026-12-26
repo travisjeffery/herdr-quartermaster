@@ -173,6 +173,7 @@ fn map_assistant_err(err: AssistantError) -> Response {
         AssistantError::Conflict(msg) => error_response(StatusCode::CONFLICT, msg),
         AssistantError::InvalidInput(msg) => error_response(StatusCode::BAD_REQUEST, msg),
         AssistantError::NotFound(msg) => error_response(StatusCode::NOT_FOUND, msg),
+        AssistantError::Unavailable(msg) => error_response(StatusCode::SERVICE_UNAVAILABLE, msg),
         other => error_response(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
     }
 }

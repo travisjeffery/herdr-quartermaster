@@ -29,6 +29,7 @@ use crate::models::{CloseVerdict, Event};
 use crate::prime::{
     DispatchRecord, EVENT_TASK_DISPATCHED, EVENT_TASK_DISPATCH_ATTACHED, EVENT_TASK_DISPATCH_FAILED,
 };
+use crate::redact::{redact_json_secrets, redact_secrets, redact_trace_attributes};
 use crate::review::{
     ReviewRound, EVENT_REVIEW_ESCALATED, EVENT_REVIEW_REQUESTED, EVENT_REVIEW_VERDICT,
     REVIEW_VERDICT_CAN_MERGE,
@@ -445,7 +446,7 @@ pub fn build_task_trace(input: &TaskTraceInput) -> TaskTrace {
         if !art.head_sha.is_empty() {
             attrs.insert("head_sha".into(), json!(art.head_sha));
         }
-        attrs.insert("command".into(), json!(art.command));
+        attrs.insert("command".into(), json!(redact_secrets(&art.command)));
         attrs.insert("exit_code".into(), json!(art.exit_code));
         attrs.insert("passed".into(), json!(art.passed));
         attrs.insert("stdout_sha256".into(), json!(art.stdout_sha256));
@@ -646,6 +647,9 @@ pub fn build_task_trace(input: &TaskTraceInput) -> TaskTrace {
     let mut spans = Vec::with_capacity(children.len() + 1);
     spans.push(root);
     spans.extend(children);
+    for span in &mut spans {
+        redact_trace_attributes(&mut span.attributes);
+    }
     let span_count = spans.len();
 
     TaskTrace {
@@ -1009,7 +1013,10 @@ pub fn build_causal_trace(input: &CausalTraceInput) -> CausalTrace {
         }
         attrs.insert(
             "preview".into(),
-            json!(inp.text_body.chars().take(120).collect::<String>()),
+            json!(redact_secrets(&inp.text_body)
+                .chars()
+                .take(120)
+                .collect::<String>()),
         );
 
         let status = match inp.state.as_str() {
@@ -1107,7 +1114,10 @@ pub fn build_causal_trace(input: &CausalTraceInput) -> CausalTrace {
         attrs.insert("risk_class".into(), json!(draft.risk_class.as_u8()));
         attrs.insert("state".into(), json!(draft.state.as_str()));
         attrs.insert("revision".into(), json!(draft.revision));
-        attrs.insert("target_summary".into(), json!(draft.target_summary));
+        attrs.insert(
+            "target_summary".into(),
+            json!(redact_secrets(&draft.target_summary)),
+        );
         if let Some(ref art) = draft.delivery_artifact_id {
             attrs.insert("delivery_artifact_id".into(), json!(art));
         }
@@ -1167,7 +1177,7 @@ pub fn build_causal_trace(input: &CausalTraceInput) -> CausalTrace {
 
         let mut attrs = BTreeMap::new();
         attrs.insert("watch_id".into(), json!(watch.watch_id));
-        attrs.insert("label".into(), json!(watch.label));
+        attrs.insert("label".into(), json!(redact_secrets(&watch.label)));
         attrs.insert("probe_kind".into(), json!(watch.probe_kind.as_str()));
         attrs.insert("state".into(), json!(watch.state.as_str()));
         attrs.insert("trigger_count".into(), json!(watch.trigger_count));
@@ -1255,7 +1265,7 @@ pub fn build_causal_trace(input: &CausalTraceInput) -> CausalTrace {
             attrs.insert("task_id".into(), json!(tid));
         }
         if !dec.answer.is_empty() {
-            attrs.insert("answer".into(), json!(dec.answer));
+            attrs.insert("answer".into(), json!(redact_secrets(&dec.answer)));
         }
         children.push(TraceSpan {
             trace_id: trace_id.clone(),
@@ -1306,7 +1316,7 @@ pub fn build_causal_trace(input: &CausalTraceInput) -> CausalTrace {
         let mut attrs = BTreeMap::new();
         attrs.insert("artifact_id".into(), json!(art.artifact_id));
         attrs.insert("artifact_kind".into(), json!(art.kind.as_str()));
-        attrs.insert("command".into(), json!(art.command));
+        attrs.insert("command".into(), json!(redact_secrets(&art.command)));
         attrs.insert("passed".into(), json!(art.passed));
         attrs.insert("receipt_sha256".into(), json!(art.receipt_sha256));
         children.push(TraceSpan {
@@ -1336,7 +1346,7 @@ pub fn build_causal_trace(input: &CausalTraceInput) -> CausalTrace {
         attrs.insert("entity_type".into(), json!(ev.entity_type));
         attrs.insert("entity_id".into(), json!(ev.entity_id));
         attrs.insert("actor".into(), json!(ev.actor));
-        if let Some(obj) = ev.payload.as_object() {
+        if let Some(obj) = redact_json_secrets(&ev.payload).as_object() {
             for (k, v) in obj {
                 attrs.insert(k.clone(), v.clone());
             }
@@ -1396,6 +1406,9 @@ pub fn build_causal_trace(input: &CausalTraceInput) -> CausalTrace {
     let mut spans = Vec::with_capacity(children.len() + 1);
     spans.push(root);
     spans.extend(children);
+    for span in &mut spans {
+        redact_trace_attributes(&mut span.attributes);
+    }
     let span_count = spans.len();
 
     CausalTrace {
@@ -2368,5 +2381,220 @@ mod tests {
         assert!((report.by_agent_model[0].roi_score - 1.0).abs() < 1e-6);
         assert_eq!(report.by_agent_model[1].agent_kind, "codex");
         assert!((report.by_agent_model[1].roi_score - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn causal_trace_redacts_secrets_across_json_otel_and_jsonl() {
+        let bearer_inp = "Bearer inp_secret_tok_987654321";
+        let sess_inp = format!("qm_sess_{}", "aa".repeat(32));
+        let bearer_dec = "Bearer dec_secret_tok_123456789";
+        let sess_dec = format!("qm_sess_{}", "bb".repeat(32));
+        let bearer_ev = "Bearer ev_secret_tok_555666777";
+        let sess_ev = format!("qm_sess_{}", "cc".repeat(32));
+        let bearer_draft = "Bearer drf_secret_tok_111222333";
+        let bearer_watch = "Bearer wtc_secret_tok_444555666";
+        let bearer_art = "Bearer art_secret_tok_777888999";
+
+        // Place a Bearer token crossing char 120 so truncation-before-redaction would leak its prefix.
+        let padded_input = format!("{} {bearer_inp} {sess_inp}", "x".repeat(108));
+
+        let input = CausalTraceInput {
+            root_correlation_id: "corr-redact-01".to_string(),
+            inputs: vec![DeskInput {
+                input_id: "inp-redact-01".to_string(),
+                thread_id: "thr-01".to_string(),
+                client_id: "test".to_string(),
+                source: InputSource::Operator,
+                mode: crate::assistant::InputMode::Normal,
+                lane: "main".to_string(),
+                state: crate::assistant::InputState::Completed,
+                text_body: padded_input,
+                reply_to: None,
+                attachment_ids: Vec::new(),
+                payload_sha256: "0".repeat(64),
+                turn_id: Some("trn-redact-01".to_string()),
+                reconcile_note: String::new(),
+                causation_event_id: None,
+                root_correlation_id: "corr-redact-01".to_string(),
+                causal_depth: 0,
+                admitted_at: "2026-12-26T10:00:00Z".to_string(),
+                started_at: Some("2026-12-26T10:00:01Z".to_string()),
+                ended_at: Some("2026-12-26T10:00:02Z".to_string()),
+                updated_at: "2026-12-26T10:00:02Z".to_string(),
+            }],
+            turns: vec![DeskTurn {
+                turn_id: "trn-redact-01".to_string(),
+                thread_id: "thr-01".to_string(),
+                lane: "main".to_string(),
+                lane_epoch: 1,
+                runner_kind: RunnerKind::Agy,
+                model: "test-model".to_string(),
+                runner_session_id: String::new(),
+                state: TurnState::Completed,
+                assistant_text: "done".to_string(),
+                tool_summary: json!([]),
+                input_tokens: 450,
+                output_tokens: 120,
+                causation_event_id: None,
+                root_correlation_id: "corr-redact-01".to_string(),
+                causal_depth: 0,
+                started_at: "2026-12-26T10:00:01Z".to_string(),
+                ended_at: Some("2026-12-26T10:00:02Z".to_string()),
+            }],
+            drafts: vec![DraftAction {
+                draft_id: "drf-000000000001".to_string(),
+                connector: crate::drafts::DraftConnector::Slack,
+                action_kind: "post_message".to_string(),
+                risk_class: crate::drafts::PolicyClass::Class5,
+                state: DraftState::PendingReview,
+                revision: 1,
+                target_summary: format!("#sec {bearer_draft}"),
+                payload_json: json!({}),
+                payload_sha256: "0".repeat(64),
+                rationale: "test".to_string(),
+                source_turn_id: Some("trn-redact-01".to_string()),
+                task_id: None,
+                approved_by: String::new(),
+                approved_via: String::new(),
+                approved_digest: String::new(),
+                approved_at: None,
+                webauthn_challenge_id: String::new(),
+                send_fencing: 0,
+                attempt_started_at: None,
+                delivery_artifact_id: None,
+                error_detail: String::new(),
+                expires_at: "2026-12-27T10:00:00Z".to_string(),
+                created_at: "2026-12-26T10:00:02Z".to_string(),
+                updated_at: "2026-12-26T10:00:02Z".to_string(),
+            }],
+            watches: vec![WatchRecord {
+                watch_id: "wtc-000000000001".to_string(),
+                label: format!("watch {bearer_watch}"),
+                probe_kind: crate::watches::WatchProbeKind::Http,
+                probe_spec_json: json!({}),
+                on_trigger: crate::watches::WatchOnTrigger::NotifyOnly,
+                state: crate::watches::WatchState::Armed,
+                interval_secs: 60,
+                max_triggers: Some(1),
+                trigger_count: 0,
+                consecutive_failures: 0,
+                last_error: String::new(),
+                wake_window: None,
+                cursor_json: json!({}),
+                eval_fencing: 0,
+                last_checked_at: None,
+                last_triggered_at: None,
+                next_check_at: "2026-12-26T10:01:00Z".to_string(),
+                snoozed_until: None,
+                expires_at: None,
+                task_id: None,
+                source_turn_id: Some("trn-redact-01".to_string()),
+                root_correlation_id: "corr-redact-01".to_string(),
+                causal_depth: 1,
+                created_at: "2026-12-26T10:00:02Z".to_string(),
+                updated_at: "2026-12-26T10:00:02Z".to_string(),
+            }],
+            watch_evaluations: Vec::new(),
+            decisions: vec![Decision {
+                id: "dec-000000000001".to_string(),
+                kind: "needs_me".to_string(),
+                task_id: None,
+                task_status: None,
+                subject: "auth check".to_string(),
+                class: 1,
+                question: "proceed?".to_string(),
+                state: crate::state::DecisionState::Answered,
+                answer: format!("use {bearer_dec} and {sess_dec}"),
+                answered_by: "operator".to_string(),
+                via: "desk".to_string(),
+                opened_at: "2026-12-26T10:00:02Z".to_string(),
+                resolved_at: Some("2026-12-26T10:00:03Z".to_string()),
+                deadline_fired_at: None,
+                deadline_outcome: String::new(),
+                deadline_canceled_at: None,
+                deadline_canceled_by: String::new(),
+            }],
+            tasks: Vec::new(),
+            artifacts: vec![EvidenceArtifact {
+                artifact_id: "art-000000000001".to_string(),
+                task_id: String::new(),
+                kind: EvidenceArtifactKind::WatchProbe,
+                gate_name: String::new(),
+                head_sha: String::new(),
+                command: format!("curl -H 'Authorization: {bearer_art}' https://example.com"),
+                argv: Vec::new(),
+                exit_code: 0,
+                passed: true,
+                stdout_sha256: "0".repeat(64),
+                stderr_sha256: "0".repeat(64),
+                output_snippet: String::new(),
+                duration_ms: 10,
+                actor: "watch".to_string(),
+                review_round: None,
+                cwd: String::new(),
+                receipt_sha256: "1".repeat(64),
+                event_id: "evt-000000000001".to_string(),
+                recorded_at: "2026-12-26T10:00:03Z".to_string(),
+            }],
+            events: vec![Event {
+                seq: 1,
+                event_id: "evt-000000000002".to_string(),
+                schema_v: 1,
+                kind: "skill.loaded".to_string(),
+                entity_type: "skill".to_string(),
+                entity_id: "pr-review".to_string(),
+                actor: "operator".to_string(),
+                payload: json!({
+                    "source_turn_id": "trn-redact-01",
+                    "api_key": "raw-api-key-value",
+                    "nested": {
+                        "header": format!("auth={bearer_ev}"),
+                        "list": [format!("session={sess_ev}")]
+                    }
+                }),
+                created_at: "2026-12-26T10:00:03Z".to_string(),
+            }],
+        };
+
+        let trace = build_causal_trace(&input);
+        let json_str = serde_json::to_string(&trace).unwrap();
+        let otel_str = serde_json::to_string(&render_causal_trace_otel_json(&trace)).unwrap();
+        let jsonl_str = render_causal_trace_jsonl(&trace);
+
+        let forbidden = [
+            "inp_secret_tok_987654321",
+            "inp_secret",
+            &sess_inp,
+            "dec_secret_tok_123456789",
+            &sess_dec,
+            "ev_secret_tok_555666777",
+            &sess_ev,
+            "drf_secret_tok_111222333",
+            "wtc_secret_tok_444555666",
+            "art_secret_tok_777888999",
+            "raw-api-key-value",
+        ];
+
+        for (label, body) in [
+            ("json", &json_str),
+            ("otel", &otel_str),
+            ("jsonl", &jsonl_str),
+        ] {
+            for secret in &forbidden {
+                assert!(
+                    !body.contains(secret),
+                    "{label} trace leaked secret {secret}: {body}"
+                );
+            }
+        }
+
+        // Numeric LLM token counts must be preserved on desk_turn spans.
+        let turn_span = trace
+            .spans
+            .iter()
+            .find(|s| s.kind == "desk_turn")
+            .expect("desk_turn span");
+        assert_eq!(turn_span.attributes.get("input_tokens"), Some(&json!(450)));
+        assert_eq!(turn_span.attributes.get("output_tokens"), Some(&json!(120)));
     }
 }

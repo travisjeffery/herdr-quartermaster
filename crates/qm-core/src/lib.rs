@@ -22,6 +22,7 @@ pub mod messages;
 pub mod models;
 pub mod pane_metadata;
 pub mod prime;
+pub mod redact;
 pub mod review;
 pub mod runtime;
 pub mod schedules;
@@ -203,6 +204,9 @@ pub use prime::{
     DEFAULT_PRIME_CHILDREN_LIMIT, DEFAULT_PRIME_NOTES_LIMIT, DISPATCH_FAILED_NOTE_PREFIX,
     DISPATCH_NOTE_PREFIX, EVENT_TASK_DISPATCHED, EVENT_TASK_DISPATCH_ATTACHED,
     EVENT_TASK_DISPATCH_FAILED, PRIME_NOTE_SOFT_CAP_CHARS,
+};
+pub use redact::{
+    is_sensitive_json_key, redact_json_secrets, redact_secrets, redact_trace_attributes,
 };
 pub use review::{
     format_review_question_note, format_review_request_note, format_review_verdict_note,

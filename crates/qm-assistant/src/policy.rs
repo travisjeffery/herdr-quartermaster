@@ -16,7 +16,7 @@ use qm_core::{
 };
 use qm_store::{CreateDraftInput, WriteStore};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::runner::redact_secrets;
 use crate::turn_loop::AssistantError;
@@ -630,32 +630,7 @@ pub enum InterceptedToolCall {
 
 /// Recursively redacts secret/token patterns from any JSON value before
 /// persisting it into `qm.draft_actions`, `qm.events`, or `qm.evidence_artifacts`.
-pub fn redact_json_secrets(val: &Value) -> Value {
-    match val {
-        Value::String(s) => Value::String(redact_secrets(s)),
-        Value::Array(items) => Value::Array(items.iter().map(redact_json_secrets).collect()),
-        Value::Object(map) => {
-            let mut out = Map::with_capacity(map.len());
-            for (k, v) in map {
-                let lower = k.to_ascii_lowercase();
-                if lower.contains("token")
-                    || lower.contains("secret")
-                    || lower.contains("password")
-                    || lower.contains("authorization")
-                    || lower.contains("api_key")
-                    || lower.contains("apikey")
-                    || lower.contains("private_key")
-                {
-                    out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
-                } else {
-                    out.insert(k.clone(), redact_json_secrets(v));
-                }
-            }
-            Value::Object(out)
-        }
-        other => other.clone(),
-    }
-}
+pub use qm_core::redact_json_secrets;
 
 /// Runtime tool-call policy gate writing intercepted external mutations into
 /// `qm.draft_actions`.

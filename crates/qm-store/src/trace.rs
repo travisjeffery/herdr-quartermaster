@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::SystemTime;
 
 use qm_core::{
-    format_system_time_rfc3339, require_task_id, AssistantReplayInput, CandidateRun,
-    CausalCorrelationSummary, CausalTraceInput, CloseVerdict, Decision, DeskInput, DeskTurn,
-    DispatchMode, DispatchRecord, DispatchRetrySummary, DomainError, DraftAction, Event,
+    format_system_time_rfc3339, redact_secrets, require_task_id, AssistantReplayInput,
+    CandidateRun, CausalCorrelationSummary, CausalTraceInput, CloseVerdict, Decision, DeskInput,
+    DeskTurn, DispatchMode, DispatchRecord, DispatchRetrySummary, DomainError, DraftAction, Event,
     EvidenceArtifact, EvidenceArtifactKind, ReviewFinding, ReviewRound, ReviewVerdict, TaskStatus,
     TaskTraceInput, TraceTaskInfo, VerdictKind, WatchEvaluationRecord, WatchRecord,
 };
@@ -1066,7 +1066,7 @@ async fn fetch_recent_causal_correlations(
                  SELECT root_correlation_id, \
                         MIN(admitted_at) AS started_at, \
                         MAX(updated_at) AS last_activity_at, \
-                        (ARRAY_AGG(left(text_body, 120) ORDER BY admitted_at ASC))[1] AS preview \
+                        (ARRAY_AGG(left(text_body, 4096) ORDER BY admitted_at ASC))[1] AS preview \
                  FROM qm.desk_inputs \
                  WHERE root_correlation_id <> '' \
                  GROUP BY root_correlation_id \
@@ -1074,7 +1074,7 @@ async fn fetch_recent_causal_correlations(
                  SELECT root_correlation_id, \
                         MIN(created_at) AS started_at, \
                         MAX(updated_at) AS last_activity_at, \
-                        (ARRAY_AGG(left(label, 120) ORDER BY created_at ASC))[1] AS preview \
+                        (ARRAY_AGG(left(label, 4096) ORDER BY created_at ASC))[1] AS preview \
                  FROM qm.watches \
                  WHERE root_correlation_id <> '' \
                  GROUP BY root_correlation_id \
@@ -1120,11 +1120,13 @@ async fn fetch_recent_causal_correlations(
         let draft_count: i64 = r.get(5);
         let watch_count: i64 = r.get(6);
         let task_count: i64 = r.get(7);
+        let raw_preview: String = r.get(3);
+        let preview: String = redact_secrets(&raw_preview).chars().take(120).collect();
         out.push(CausalCorrelationSummary {
             root_correlation_id: r.get(0),
             started_at: format_system_time_rfc3339(started_at),
             last_activity_at: format_system_time_rfc3339(last_activity_at),
-            preview: r.get(3),
+            preview,
             turn_count: turn_count.max(0) as usize,
             draft_count: draft_count.max(0) as usize,
             watch_count: watch_count.max(0) as usize,

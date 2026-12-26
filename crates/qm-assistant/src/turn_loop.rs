@@ -8,18 +8,24 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use qm_core::{
-    candidate_agent_name, candidate_branch_name, extract_seed_entities, resolve_candidate_slots,
-    transition_turn_lane, AnswerDecisionInput, AssistantConfig, CandidateRun, CandidateState,
-    Clock, CreateCandidateRunInput, DeskInput, DeskStreamEvent, DeskThread, FastPathCommand,
-    InputMode, InputSource, InputState, MemoryNodeKind, MemoryProposalState, ReconcileAction,
-    RecordCandidateInput, ReplyToRef, RunnerKind, RunnerProcessFence, StreamEventKind, SystemClock,
-    ToolCallSpec, TurnLaneAggregate, TurnLaneCommand, TurnLaneState, TurnState,
-    CURRENT_SCHEMA_VERSION, DEFAULT_MEMORY_SEARCH_LIMIT, DEFAULT_WORKER_AGENT,
+    extract_seed_entities, transition_turn_lane, AnswerDecisionInput, AssistantConfig,
+    CandidateRun, CandidateRunState, CandidateSlotSpec, CandidateState, Clock, DeskInput,
+    DeskStreamEvent, DeskThread, FastPathCommand, InputMode, InputSource, InputState,
+    MemoryNodeKind, MemoryProposalState, PrimeData, QmConfig, ReconcileAction, ReplyToRef,
+    RunnerKind, RunnerProcessFence, StreamEventKind, SystemClock, ToolCallSpec, TurnLaneAggregate,
+    TurnLaneCommand, TurnLaneState, TurnState, CURRENT_SCHEMA_VERSION, DEFAULT_MEMORY_SEARCH_LIMIT,
+    QM_WORKER_TASK_ENV,
+};
+use qm_herdr::{AsyncClock, HerdrBackend, HerdrError, ReadinessPolicy, TokioClock};
+use qm_orchestrator::{
+    execute_multi_candidate_dispatch_with_clock, CandidateWorktreePreparer,
+    MultiCandidateDispatchRequest, OrchestratorError,
 };
 use qm_store::{
     AdmitDeskInputRequest, CompleteDeskTurnRequest, CreateMemoryProposalInput, MemorySearchRequest,
@@ -47,6 +53,7 @@ pub enum AssistantError {
     Conflict(String),
     InvalidInput(String),
     NotFound(String),
+    Unavailable(String),
 }
 
 impl fmt::Display for AssistantError {
@@ -57,6 +64,7 @@ impl fmt::Display for AssistantError {
             Self::Conflict(msg) => write!(f, "conflict: {msg}"),
             Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
+            Self::Unavailable(msg) => write!(f, "unavailable: {msg}"),
         }
     }
 }
@@ -163,11 +171,14 @@ pub struct ChatCandidateDispatchRequest {
     pub source_turn_id: Option<String>,
 }
 
-/// Pluggable dispatcher executing `--candidates N` workflows from assistant chat.
+/// Pluggable dispatcher executing `--candidates N` workflows from assistant chat
+/// and the Desk API.
 ///
-/// Defaults to [`StoreCandidateChatDispatcher`] which persists `qm.candidate_runs`
-/// and `qm.candidates` cleanly without touching live Herdr/git unless an
-/// orchestrator-backed dispatcher is installed.
+/// Production installs [`OrchestratorCandidateChatDispatcher`], which invokes
+/// [`qm_orchestrator::execute_multi_candidate_dispatch_with_clock`] to create
+/// isolated worktrees and launch real Herdr candidate panes. If no dispatcher is
+/// configured on [`TurnCoordinator`], multi-candidate dispatch fails closed
+/// without creating a phantom `running` run.
 #[async_trait]
 pub trait CandidateChatDispatcher: Send + Sync {
     async fn dispatch_candidates(
@@ -176,99 +187,182 @@ pub trait CandidateChatDispatcher: Send + Sync {
     ) -> Result<CandidateRun, AssistantError>;
 }
 
-/// Store-backed multi-candidate dispatcher that creates `qm.candidate_runs` and
-/// `qm.candidates` records in Postgres with deterministic slot assignments
-/// (`t-<id>-c1`..`cN`) without spawning external processes.
-pub struct StoreCandidateChatDispatcher {
+/// Orchestrator-backed multi-candidate dispatcher executing the same
+/// [`qm_orchestrator::execute_multi_candidate_dispatch_with_clock`] pipeline
+/// as `quartermaster-rs dispatch <task> --candidates N`, with injectable
+/// [`HerdrBackend`], [`CandidateWorktreePreparer`], [`QmConfig`], and
+/// `worktree_root`.
+///
+/// Never merges, pushes, or sends anything externally.
+pub struct OrchestratorCandidateChatDispatcher {
     store: WriteStore,
-    default_agent: String,
-    default_model: Option<String>,
-    branch_prefix: String,
+    qm_config: QmConfig,
+    worktree_root: PathBuf,
+    herdr: Arc<dyn HerdrBackend>,
+    worktrees: Arc<dyn CandidateWorktreePreparer>,
+    readiness: ReadinessPolicy,
+    clock: Arc<dyn AsyncClock>,
+    notes_limit: i64,
+    agy_settings_path: Option<PathBuf>,
 }
 
-impl StoreCandidateChatDispatcher {
-    pub fn new(store: WriteStore) -> Self {
+impl OrchestratorCandidateChatDispatcher {
+    pub fn new(
+        store: WriteStore,
+        qm_config: QmConfig,
+        worktree_root: PathBuf,
+        herdr: Arc<dyn HerdrBackend>,
+        worktrees: Arc<dyn CandidateWorktreePreparer>,
+    ) -> Self {
         Self {
             store,
-            default_agent: DEFAULT_WORKER_AGENT.to_string(),
-            default_model: None,
-            branch_prefix: "cand/".to_string(),
+            qm_config,
+            worktree_root,
+            herdr,
+            worktrees,
+            readiness: ReadinessPolicy::from_env(),
+            clock: Arc::new(TokioClock::default()),
+            notes_limit: 20,
+            agy_settings_path: None,
         }
     }
 
-    pub fn with_defaults(
-        mut self,
-        default_agent: impl Into<String>,
-        default_model: Option<String>,
-        branch_prefix: impl Into<String>,
-    ) -> Self {
-        self.default_agent = default_agent.into();
-        self.default_model = default_model;
-        self.branch_prefix = branch_prefix.into();
+    pub fn with_readiness(mut self, readiness: ReadinessPolicy) -> Self {
+        self.readiness = readiness;
+        self
+    }
+
+    pub fn with_clock(mut self, clock: Arc<dyn AsyncClock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    pub fn with_notes_limit(mut self, notes_limit: i64) -> Self {
+        self.notes_limit = notes_limit;
+        self
+    }
+
+    pub fn with_agy_settings_path(mut self, path: Option<PathBuf>) -> Self {
+        self.agy_settings_path = path;
         self
     }
 }
 
+fn render_chat_candidate_brief(
+    data: &PrimeData,
+    slot: &CandidateSlotSpec,
+    total_candidates: usize,
+    worktree_path: &str,
+    branch: &str,
+    fencing: i64,
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let model_note = slot
+        .model
+        .as_deref()
+        .map(|m| format!(" model={m}"))
+        .unwrap_or_default();
+    let _ = writeln!(
+        out,
+        "You are speculative candidate {}/{total_candidates} ({}{model_note}) working on task {}: {}",
+        slot.index,
+        slot.agent_kind,
+        data.id,
+        data.title.trim()
+    );
+    let _ = writeln!(
+        out,
+        "Isolated candidate worktree: {worktree_path} (branch {branch}, claim fencing {fencing})."
+    );
+    let _ = writeln!(
+        out,
+        "{QM_WORKER_TASK_ENV}={} is set. Work independently on your own branch; when finished, commit all changes cleanly and run `quartermaster-rs exec --receipt -- <test-cmd>` to record verifiable evidence.",
+        data.id
+    );
+    let _ = writeln!(
+        out,
+        "All candidates will be filtered by deterministic conformance gates and compared by an independent reviewer; only the winning candidate will be kept.\n"
+    );
+    if !data.description.trim().is_empty() {
+        let _ = writeln!(out, "## Description\n{}\n", data.description.trim());
+    }
+    if !data.criteria.criteria.is_empty() {
+        let _ = writeln!(out, "## Acceptance Criteria");
+        for item in &data.criteria.criteria {
+            let _ = writeln!(out, "- {item}");
+        }
+        out.push('\n');
+    }
+    if !data.notes.is_empty() {
+        let _ = writeln!(out, "## Recent Notes");
+        for note in &data.notes {
+            let _ = writeln!(out, "- ({}) {}", note.created_at, note.body.trim());
+        }
+    }
+    out
+}
+
+fn map_orchestrator_error(err: OrchestratorError) -> AssistantError {
+    match err {
+        OrchestratorError::Store(e) => AssistantError::from(e),
+        OrchestratorError::Herdr(HerdrError::InvalidInput(msg)) => {
+            AssistantError::InvalidInput(msg)
+        }
+        OrchestratorError::Herdr(e) => AssistantError::Unavailable(redact_secrets(&e.to_string())),
+    }
+}
+
 #[async_trait]
-impl CandidateChatDispatcher for StoreCandidateChatDispatcher {
+impl CandidateChatDispatcher for OrchestratorCandidateChatDispatcher {
     async fn dispatch_candidates(
         &self,
         req: &ChatCandidateDispatchRequest,
     ) -> Result<CandidateRun, AssistantError> {
-        let slots = resolve_candidate_slots(
-            req.candidate_count,
-            &self.default_agent,
-            self.default_model.as_deref(),
-            &req.candidate_agents,
-            &req.candidate_models,
-        )
-        .map_err(|e| AssistantError::InvalidInput(e.to_string()))?;
-
         let actor = if req.actor.trim().is_empty() {
             "operator".to_string()
         } else {
             req.actor.trim().to_string()
         };
 
-        let task = self.store.task_detail(&req.task_id, 1).await?;
-        let run = self
-            .store
-            .create_candidate_run(&CreateCandidateRunInput {
-                task_id: task.id.clone(),
-                candidate_count: slots.len(),
-                actor: actor.clone(),
-                now: None,
-            })
-            .await?;
+        let dispatch_req = MultiCandidateDispatchRequest {
+            task_id: req.task_id.clone(),
+            count: req.candidate_count,
+            agent_kind: None,
+            model: None,
+            candidate_agents: req.candidate_agents.clone(),
+            candidate_models: req.candidate_models.clone(),
+            focus: false,
+            actor: Some(actor),
+            ttl_seconds: None,
+            notes_limit: self.notes_limit,
+            readiness: self.readiness,
+            agy_settings_path: self.agy_settings_path.clone(),
+        };
 
-        for slot in &slots {
-            let agent_name = candidate_agent_name(&task.id, slot.index);
-            let branch =
-                candidate_branch_name(&self.branch_prefix, &task.id, &task.title, slot.index);
-            self.store
-                .record_candidate(&RecordCandidateInput {
-                    run_id: run.run_id.clone(),
-                    task_id: task.id.clone(),
-                    candidate_index: slot.index as i32,
-                    agent_name,
-                    agent_kind: slot.agent_kind.clone(),
-                    model: slot.model.clone(),
-                    workspace_id: String::new(),
-                    pane_id: String::new(),
-                    tab_id: None,
-                    worktree_path: String::new(),
-                    branch,
-                    head_sha: String::new(),
-                    state: CandidateState::Running,
-                    session_token_hash: None,
-                    actor: actor.clone(),
-                    now: None,
-                })
-                .await?;
+        let mut brief_fn = render_chat_candidate_brief;
+        let report = execute_multi_candidate_dispatch_with_clock(
+            &self.store,
+            &self.qm_config,
+            &self.worktree_root,
+            self.herdr.as_ref(),
+            self.worktrees.as_ref(),
+            Arc::clone(&self.clock),
+            &dispatch_req,
+            &mut brief_fn,
+        )
+        .await
+        .map_err(map_orchestrator_error)?;
+
+        if report.launched == 0 || report.run.state == CandidateRunState::Failed {
+            return Err(AssistantError::Unavailable(format!(
+                "failed to launch any candidates for {} (run {}, {} failed; run marked failed)",
+                report.run.task_id, report.run.run_id, report.failed
+            )));
         }
 
-        let refreshed = self.store.get_candidate_run(&run.run_id).await?;
-        Ok(refreshed)
+        Ok(report.run)
     }
 }
 
@@ -282,7 +376,7 @@ pub struct TurnCoordinator {
     policy_interceptor: ToolPolicyInterceptor,
     assembler: ContextAssembler,
     skill_loader: Arc<SkillLoader>,
-    candidate_dispatcher: Arc<dyn CandidateChatDispatcher>,
+    candidate_dispatcher: RwLock<Option<Arc<dyn CandidateChatDispatcher>>>,
     thread: DeskThread,
     clock: Arc<dyn Clock>,
     main: Mutex<MainLaneState>,
@@ -348,9 +442,28 @@ impl TurnCoordinator {
     pub async fn start_with_policy_and_clock(
         store: WriteStore,
         runner: Arc<dyn AssistantRunner>,
+        config: AssistantConfig,
+        policy_interceptor: ToolPolicyInterceptor,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Arc<Self>, AssistantError> {
+        Self::start_with_policy_clock_and_dispatcher(
+            store,
+            runner,
+            config,
+            policy_interceptor,
+            clock,
+            None,
+        )
+        .await
+    }
+
+    pub async fn start_with_policy_clock_and_dispatcher(
+        store: WriteStore,
+        runner: Arc<dyn AssistantRunner>,
         mut config: AssistantConfig,
         policy_interceptor: ToolPolicyInterceptor,
         clock: Arc<dyn Clock>,
+        candidate_dispatcher: Option<Arc<dyn CandidateChatDispatcher>>,
     ) -> Result<Arc<Self>, AssistantError> {
         config.parallel_lanes = AssistantConfig::clamp_parallel_lanes(config.parallel_lanes);
         let thread = store
@@ -360,8 +473,6 @@ impl TurnCoordinator {
         let assembler = ContextAssembler::new(config.context_budget_chars)
             .with_tier2_budget(config.tier2_budget_chars);
         let skill_loader = Arc::new(SkillLoader::from_optional_dir(config.skills_dir.as_deref()));
-        let candidate_dispatcher: Arc<dyn CandidateChatDispatcher> =
-            Arc::new(StoreCandidateChatDispatcher::new(store.clone()));
         let parallel_sem = Arc::new(Semaphore::new(config.parallel_lanes));
 
         let coord = Arc::new(Self {
@@ -371,7 +482,7 @@ impl TurnCoordinator {
             policy_interceptor,
             assembler,
             skill_loader,
-            candidate_dispatcher,
+            candidate_dispatcher: RwLock::new(candidate_dispatcher),
             main: Mutex::new(MainLaneState::new(thread.lane_epoch)),
             thread,
             clock,
@@ -417,20 +528,62 @@ impl TurnCoordinator {
         &self.skill_loader
     }
 
+    /// Installs or replaces the multi-candidate launcher used by chat fast-path
+    /// commands (`dispatch <task> --candidates N`, `/candidates <task> N`) and
+    /// `POST /v1/candidates/dispatch`.
+    pub fn set_candidate_dispatcher(&self, dispatcher: Arc<dyn CandidateChatDispatcher>) {
+        if let Ok(mut guard) = self.candidate_dispatcher.write() {
+            *guard = Some(dispatcher);
+        }
+    }
+
+    /// Removes any configured multi-candidate launcher so dispatch fails closed.
+    pub fn clear_candidate_dispatcher(&self) {
+        if let Ok(mut guard) = self.candidate_dispatcher.write() {
+            *guard = None;
+        }
+    }
+
     /// Dispatches a multi-candidate speculative workflow (`--candidates N`)
     /// from chat or the Desk API and broadcasts a `daemon_notice` stream event.
-    /// Never merges or sends anything externally.
+    /// Fails closed if no launcher is configured or if no candidates were
+    /// launched. Never merges or sends anything externally.
     pub async fn dispatch_candidates_from_chat(
         &self,
         req: &ChatCandidateDispatchRequest,
         lane: &str,
         input_id: Option<&str>,
     ) -> Result<CandidateRun, AssistantError> {
-        let run = self.candidate_dispatcher.dispatch_candidates(req).await?;
+        let dispatcher = self
+            .candidate_dispatcher
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .ok_or_else(|| {
+                AssistantError::Unavailable(
+                    "multi-candidate launcher is not configured on this Desk supervisor"
+                        .to_string(),
+                )
+            })?;
+        let run = dispatcher.dispatch_candidates(req).await?;
+        let launched_count = run
+            .candidates
+            .iter()
+            .filter(|c| c.state != CandidateState::Failed)
+            .count();
+        if run.state == CandidateRunState::Failed || launched_count == 0 {
+            return Err(AssistantError::Unavailable(format!(
+                "failed to launch any candidates for {} (run {}, state={})",
+                run.task_id,
+                run.run_id,
+                run.state.as_str()
+            )));
+        }
         let message = format!(
-            "Started multi-candidate run {} for {} ({} candidates, state={}).",
+            "Started multi-candidate run {} for {} ({}/{} launched, state={}).",
             run.run_id,
             run.task_id,
+            launched_count,
             run.candidate_count,
             run.state.as_str()
         );
@@ -448,6 +601,7 @@ impl TurnCoordinator {
                     "run_id": run.run_id,
                     "task_id": run.task_id,
                     "candidate_count": run.candidate_count,
+                    "launched_count": launched_count,
                     "message": message,
                 }),
             )
@@ -1118,23 +1272,36 @@ impl TurnCoordinator {
                     .await
                 {
                     Ok(run) => {
+                        let launched = run
+                            .candidates
+                            .iter()
+                            .filter(|c| c.state != CandidateState::Failed)
+                            .count();
+                        let failed = run
+                            .candidates
+                            .iter()
+                            .filter(|c| c.state == CandidateState::Failed)
+                            .count();
                         let mut lines = vec![format!(
-                            "Dispatched multi-candidate run {} for {} ({} candidates, state={}):",
+                            "Dispatched multi-candidate run {} for {} ({} launched, {} failed, state={}):",
                             run.run_id,
                             run.task_id,
-                            run.candidate_count,
+                            launched,
+                            failed,
                             run.state.as_str()
                         )];
                         for c in &run.candidates {
                             let model = c.model.as_deref().unwrap_or("default");
                             lines.push(format!(
-                                "- c{} {} [{}] {}/{} branch={}",
+                                "- c{} {} [{}] {}/{} branch={} pane={} worktree={}",
                                 c.candidate_index,
                                 c.candidate_id,
                                 c.state.as_str(),
                                 c.agent_kind,
                                 model,
-                                c.branch
+                                c.branch,
+                                c.pane_id,
+                                c.worktree_path
                             ));
                         }
                         lines.join("\n")
@@ -1387,6 +1554,7 @@ impl TurnCoordinator {
                     let mut main = self.main.lock().await;
                     std::mem::take(&mut main.steered_inputs)
                 };
+                let mut steered_delivered_untrusted = false;
                 for steered in steered_pending {
                     if reclaimed_texts.iter().any(|t| t == &steered.text_body) {
                         if let Ok((requeued, ev)) = self
@@ -1403,18 +1571,23 @@ impl TurnCoordinator {
                             let _ = self.stream_tx.send(ev);
                             self.main.lock().await.queue.push_front(requeued);
                         }
-                    } else if let Ok((_done, ev)) = self
-                        .store
-                        .set_desk_input_state(
-                            &steered.input_id,
-                            InputState::Completed,
-                            Some("main"),
-                            Some(&turn_id),
-                            None,
-                        )
-                        .await
-                    {
-                        let _ = self.stream_tx.send(ev);
+                    } else {
+                        if input_is_external_untrusted(&steered) {
+                            steered_delivered_untrusted = true;
+                        }
+                        if let Ok((_done, ev)) = self
+                            .store
+                            .set_desk_input_state(
+                                &steered.input_id,
+                                InputState::Completed,
+                                Some("main"),
+                                Some(&turn_id),
+                                None,
+                            )
+                            .await
+                        {
+                            let _ = self.stream_tx.send(ev);
+                        }
                     }
                 }
 
@@ -1442,11 +1615,16 @@ impl TurnCoordinator {
 
                 // Persist any coordinator-proposed ```quartermaster-memory blocks strictly
                 // as `pending` proposals in `qm.memory_proposals` (never active directly).
+                // Force `source_untrusted = true` when the turn's input came from automated
+                // or untrusted external ingress.
+                let force_untrusted =
+                    input_is_external_untrusted(&input) || steered_delivered_untrusted;
                 self.process_turn_memory_proposals(
                     &turn_id,
                     &input.input_id,
                     "main",
                     &outcome.assistant_text,
+                    force_untrusted,
                 )
                 .await;
 
@@ -1783,6 +1961,7 @@ impl TurnCoordinator {
                         &input.input_id,
                         &lane_name,
                         &outcome.assistant_text,
+                        input_is_external_untrusted(&input),
                     )
                     .await;
 
@@ -1957,6 +2136,7 @@ impl TurnCoordinator {
         input_id: &str,
         lane: &str,
         assistant_text: &str,
+        force_untrusted: bool,
     ) {
         let parsed = parse_memory_proposals(assistant_text);
         for bad in parsed.malformed {
@@ -1988,6 +2168,7 @@ impl TurnCoordinator {
             };
             let safe_summary = redact_secrets(&prop.summary);
             let safe_body = redact_secrets(&prop.body);
+            let source_untrusted = prop.source_untrusted || force_untrusted;
             if let Ok(created) = self
                 .store
                 .create_memory_proposal(&CreateMemoryProposalInput {
@@ -1998,7 +2179,7 @@ impl TurnCoordinator {
                     edges: prop.edges.clone(),
                     supersedes_id: prop.supersedes_id.clone(),
                     source_turn_id: Some(turn_id.to_string()),
-                    source_untrusted: prop.source_untrusted,
+                    source_untrusted,
                     actor: "assistant_coordinator".to_string(),
                     now: Some(self.clock.now()),
                 })
@@ -2160,6 +2341,15 @@ impl TurnCoordinator {
             observed_flags.push(notice);
         }
     }
+}
+
+fn input_is_external_untrusted(input: &DeskInput) -> bool {
+    input.source == InputSource::Automated
+        || input.text_body.contains("[external-untrusted")
+        || input
+            .reply_to
+            .as_ref()
+            .is_some_and(|r| r.excerpt.contains("[external-untrusted"))
 }
 
 fn build_tool_summary_json(

@@ -187,46 +187,10 @@ pub fn read_proc_start_time_ticks(pid: u32) -> Option<u64> {
     field.parse::<u64>().ok()
 }
 
-/// Redacts sensitive token shapes (`qm_sess_<hex>`, `Bearer <token>`) before
-/// text is persisted to `qm.desk_stream_events` or `qm.desk_turns`.
-pub fn redact_secrets(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if input[i..].starts_with("qm_sess_") {
-            let start = i + "qm_sess_".len();
-            let mut end = start;
-            while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
-                end += 1;
-            }
-            if end - start >= 16 {
-                out.push_str("[REDACTED_QM_SESSION_TOKEN]");
-                i = end;
-                continue;
-            }
-        }
-        if input[i..].starts_with("Bearer ") || input[i..].starts_with("bearer ") {
-            let start = i + 7;
-            let mut end = start;
-            while end < bytes.len()
-                && !bytes[end].is_ascii_whitespace()
-                && !matches!(bytes[end], b'"' | b'\'' | b',' | b'}' | b')')
-            {
-                end += 1;
-            }
-            if end - start >= 12 {
-                out.push_str("Bearer [REDACTED]");
-                i = end;
-                continue;
-            }
-        }
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
+/// Redacts sensitive token shapes (`qm_sess_<hex>`, `Bearer <token>`, and
+/// common provider token prefixes) before text is persisted to
+/// `qm.desk_stream_events` or `qm.desk_turns`.
+pub use qm_core::redact_secrets;
 
 #[cfg(test)]
 mod tests {

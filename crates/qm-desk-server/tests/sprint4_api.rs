@@ -18,23 +18,29 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{header, Method, Request, StatusCode};
 use qm_assistant::{
-    AssistantRunner, ConnectorRegistry, DraftExecutor, RunnerError, RunnerEvent, RunnerSessionInfo,
-    RunnerTurnOutcome, RunnerTurnRequest, TurnCoordinator,
+    AdmitMessageRequest, AssistantRunner, CandidateWorktreePreparer, ConnectorRegistry,
+    DraftExecutor, OrchestratorCandidateChatDispatcher, RunnerError, RunnerEvent,
+    RunnerSessionInfo, RunnerTurnOutcome, RunnerTurnRequest, TurnCoordinator,
 };
 use qm_core::{
-    AssistantConfig, CreateTaskInput, DraftConnector, PolicyClass, RecordCandidateGateInput,
-    RunnerKind, RunnerProcessFence, WatchOnTrigger, WatchProbeKind,
+    AssistantConfig, CreateTaskInput, DraftConnector, EvidenceArtifactKind, InputMode, InputSource,
+    PolicyClass, QmConfig, RecordCandidateGateInput, RecordEvidenceArtifactInput, RunnerKind,
+    RunnerProcessFence, WatchOnTrigger, WatchProbeKind,
 };
 use qm_desk_server::{
     build_router, AppState, AuthConfig, PasskeyManager, TailscalePeer, TailscaleWhoisVerifier,
     WebAuthnConfig,
+};
+use qm_herdr::{
+    AgentInfo, BoxFuture, HerdrBackend, HerdrError, OpenPaneRequest, OpenedPane, ReadinessPolicy,
+    RunningAgent, StartAgentRequest, StartedAgent, WorktreePrep,
 };
 use qm_orchestrator::run_offline_replay_eval;
 use qm_store::{
@@ -43,6 +49,7 @@ use qm_store::{
 };
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
+use tokio_postgres::NoTls;
 use tower::ServiceExt;
 
 static CLUSTER_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -471,6 +478,245 @@ async fn read_json(res: axum::response::Response) -> (StatusCode, Value) {
     (status, val)
 }
 
+async fn read_text(res: axum::response::Response) -> (StatusCode, String) {
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+// ---------------------------------------------------------------------------
+// Test Fakes for Multi-Candidate Orchestration (FakeHerdr + FakeWorktrees)
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct FakeHerdrState {
+    next_id: usize,
+    opened: Vec<OpenPaneRequest>,
+    started: Vec<StartAgentRequest>,
+    prompts: Vec<(String, String)>,
+    closed_panes: Vec<String>,
+    fail_open: Option<String>,
+    fail_start: Option<String>,
+}
+
+#[derive(Default, Clone)]
+struct FakeHerdrBackend {
+    state: Arc<StdMutex<FakeHerdrState>>,
+}
+
+impl FakeHerdrBackend {
+    fn set_fail_open(&self, msg: Option<&str>) {
+        self.state.lock().unwrap().fail_open = msg.map(ToString::to_string);
+    }
+
+    fn total_mutating_calls(&self) -> usize {
+        let st = self.state.lock().unwrap();
+        st.opened.len() + st.started.len() + st.prompts.len() + st.closed_panes.len()
+    }
+}
+
+impl HerdrBackend for FakeHerdrBackend {
+    fn find_running_agent<'a>(
+        &'a self,
+        _agent_name: &'a str,
+        _recorded_pane_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<RunningAgent>, HerdrError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn open_or_reuse_pane<'a>(
+        &'a self,
+        req: &'a OpenPaneRequest,
+    ) -> BoxFuture<'a, Result<OpenedPane, HerdrError>> {
+        let mut st = self.state.lock().unwrap();
+        if let Some(msg) = st.fail_open.clone() {
+            return Box::pin(async move {
+                Err(HerdrError::Rpc {
+                    method: "open_or_reuse_pane".into(),
+                    code: "unavailable".into(),
+                    message: msg,
+                })
+            });
+        }
+        st.next_id += 1;
+        let idx = st.next_id;
+        st.opened.push(req.clone());
+        let ws = format!("fake-ws-{idx}");
+        let pane = format!("fake-ws-{idx}:p1");
+        let tab = format!("fake-ws-{idx}:t1");
+        Box::pin(async move {
+            Ok(OpenedPane {
+                workspace_id: ws,
+                pane_id: pane,
+                tab_id: Some(tab),
+                reused_workspace: false,
+            })
+        })
+    }
+
+    fn start_agent<'a>(
+        &'a self,
+        req: &'a StartAgentRequest,
+    ) -> BoxFuture<'a, Result<StartedAgent, HerdrError>> {
+        let mut st = self.state.lock().unwrap();
+        if let Some(msg) = st.fail_start.clone() {
+            return Box::pin(async move {
+                Err(HerdrError::Rpc {
+                    method: "start_agent".into(),
+                    code: "unavailable".into(),
+                    message: msg,
+                })
+            });
+        }
+        st.started.push(req.clone());
+        let ws = req
+            .pane_id
+            .split(':')
+            .next()
+            .unwrap_or("fake-ws")
+            .to_string();
+        let name = req.agent_name.clone();
+        let kind = req.kind.clone();
+        let pane_id = req.pane_id.clone();
+        let argv = req.args.clone();
+        Box::pin(async move {
+            Ok(StartedAgent {
+                agent: AgentInfo {
+                    name: Some(name),
+                    agent: Some(kind),
+                    agent_status: "idle".to_string(),
+                    pane_id,
+                    tab_id: String::new(),
+                    workspace_id: ws,
+                    cwd: None,
+                    focused: false,
+                    state_change_seq: 1,
+                },
+                argv,
+            })
+        })
+    }
+
+    fn prompt_agent<'a>(
+        &'a self,
+        target: &'a str,
+        text: &'a str,
+    ) -> BoxFuture<'a, Result<(), HerdrError>> {
+        self.state
+            .lock()
+            .unwrap()
+            .prompts
+            .push((target.to_string(), text.to_string()));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn focus_dispatch<'a>(
+        &'a self,
+        _workspace_id: &'a str,
+        pane_id: &'a str,
+        _agent_name: &'a str,
+    ) -> BoxFuture<'a, Result<String, HerdrError>> {
+        let out = pane_id.to_string();
+        Box::pin(async move { Ok(out) })
+    }
+
+    fn close_pane<'a>(&'a self, pane_id: &'a str) -> BoxFuture<'a, Result<bool, HerdrError>> {
+        self.state
+            .lock()
+            .unwrap()
+            .closed_panes
+            .push(pane_id.to_string());
+        Box::pin(async { Ok(true) })
+    }
+}
+
+#[derive(Default)]
+struct FakeWorktreeState {
+    prepared: Vec<(String, usize, PathBuf, String)>,
+    removed: Vec<PathBuf>,
+    fail_msg: Option<String>,
+}
+
+#[derive(Default, Clone)]
+struct FakeCandidateWorktreePreparer {
+    state: Arc<StdMutex<FakeWorktreeState>>,
+}
+
+impl FakeCandidateWorktreePreparer {
+    fn set_fail(&self, msg: Option<&str>) {
+        self.state.lock().unwrap().fail_msg = msg.map(ToString::to_string);
+    }
+}
+
+impl CandidateWorktreePreparer for FakeCandidateWorktreePreparer {
+    fn prepare_candidate<'a>(
+        &'a self,
+        _repo_path: &'a Path,
+        worktree_root: &'a Path,
+        branch_prefix: &'a str,
+        _base_branch: &'a str,
+        task_id: &'a str,
+        _task_title: &'a str,
+        candidate_index: usize,
+    ) -> BoxFuture<'a, Result<WorktreePrep, HerdrError>> {
+        let mut st = self.state.lock().unwrap();
+        if let Some(msg) = st.fail_msg.clone() {
+            return Box::pin(async move {
+                Err(HerdrError::Rpc {
+                    method: "worktree.prepare".into(),
+                    code: "worktree_failed".into(),
+                    message: msg,
+                })
+            });
+        }
+        let path = worktree_root.join(format!("{task_id}-c{candidate_index}"));
+        let branch = format!("{branch_prefix}{task_id}-c{candidate_index}");
+        st.prepared.push((
+            task_id.to_string(),
+            candidate_index,
+            path.clone(),
+            branch.clone(),
+        ));
+        Box::pin(async move {
+            std::fs::create_dir_all(&path).map_err(|e| HerdrError::Rpc {
+                method: "worktree.mkdir".into(),
+                code: "io_error".into(),
+                message: e.to_string(),
+            })?;
+            Ok(WorktreePrep {
+                path,
+                branch,
+                reused: false,
+            })
+        })
+    }
+
+    fn remove_eliminated_candidate<'a>(
+        &'a self,
+        _repo_root: &'a Path,
+        worktree_path: &'a Path,
+        _branch: &'a str,
+        _base_branch: &'a str,
+    ) -> BoxFuture<'a, Result<(bool, bool), HerdrError>> {
+        self.state
+            .lock()
+            .unwrap()
+            .removed
+            .push(worktree_path.to_path_buf());
+        Box::pin(async { Ok((true, true)) })
+    }
+}
+
+fn fast_readiness() -> ReadinessPolicy {
+    ReadinessPolicy {
+        timeout: Duration::from_secs(2),
+        initial_backoff: Duration::from_millis(1),
+        max_backoff: Duration::from_millis(5),
+    }
+}
+
 #[tokio::test]
 async fn sprint4_end_to_end_memory_skills_traces_candidates_and_eval() {
     let Some(pg) = EphemeralPg::start("e2e", "sprint4_end_to_end") else {
@@ -519,6 +765,28 @@ async fn sprint4_end_to_end_memory_skills_traces_candidates_and_eval() {
     let coordinator = TurnCoordinator::start(writer.clone(), runner, asst_cfg)
         .await
         .unwrap();
+
+    // Configure orchestrator-backed multi-candidate dispatcher using fakes (never real Herdr/git).
+    let fake_repo = pg.root_dir.join("repo-demo");
+    let fake_wt_root = pg.root_dir.join("worktrees");
+    std::fs::create_dir_all(&fake_repo).unwrap();
+    std::fs::create_dir_all(&fake_wt_root).unwrap();
+    let mut qm_cfg = QmConfig::default();
+    qm_cfg
+        .repos
+        .insert("demo".to_string(), fake_repo.to_string_lossy().into_owned());
+    let fake_herdr = Arc::new(FakeHerdrBackend::default());
+    let fake_worktrees = Arc::new(FakeCandidateWorktreePreparer::default());
+    coordinator.set_candidate_dispatcher(Arc::new(
+        OrchestratorCandidateChatDispatcher::new(
+            writer.clone(),
+            qm_cfg,
+            fake_wt_root.clone(),
+            Arc::clone(&fake_herdr) as Arc<dyn HerdrBackend>,
+            Arc::clone(&fake_worktrees) as Arc<dyn CandidateWorktreePreparer>,
+        )
+        .with_readiness(fast_readiness()),
+    ));
 
     let draft_executor = Arc::new(DraftExecutor::new(
         writer.clone(),
@@ -785,6 +1053,7 @@ async fn sprint4_end_to_end_memory_skills_traces_candidates_and_eval() {
     let task = writer
         .create_task(&CreateTaskInput {
             title: "Sprint 4 candidate task".into(),
+            repo: Some("demo".into()),
             actor: "operator".into(),
             ..Default::default()
         })
@@ -901,29 +1170,47 @@ async fn sprint4_end_to_end_memory_skills_traces_candidates_and_eval() {
     assert_eq!(st, StatusCode::ACCEPTED);
     assert_eq!(cand_msg["fast_path"], true);
 
-    // Wait briefly for fast-path task to persist the candidate run.
-    let mut run_id = String::new();
-    for _ in 0..50 {
-        let (_, runs_val) = read_json(
-            app.clone()
-                .oneshot(authed_req(
-                    Method::GET,
-                    &format!("/v1/candidates?task_id={}", task.id),
-                    None,
-                    false,
-                ))
-                .await
-                .unwrap(),
-        )
-        .await;
-        if let Some(arr) = runs_val.as_array() {
-            if let Some(first) = arr.first() {
-                run_id = first["run_id"].as_str().unwrap().to_string();
-                break;
-            }
+    // Wait for the fast-path dispatch turn to finish launching all 3 candidates.
+    let mut cand_reply = String::new();
+    for _ in 0..100 {
+        let turns = writer
+            .list_recent_desk_turns(&coordinator.thread().thread_id, 10)
+            .await
+            .unwrap();
+        if let Some(t) = turns
+            .iter()
+            .find(|t| t.root_correlation_id == "inp-s4-cand-01" && !t.assistant_text.is_empty())
+        {
+            cand_reply = t.assistant_text.clone();
+            break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
     }
+    assert!(
+        cand_reply.contains("Dispatched multi-candidate run"),
+        "expected dispatched reply, got: {cand_reply}"
+    );
+    assert!(cand_reply.contains("pane=fake-ws-"));
+    assert!(cand_reply.contains("worktree="));
+
+    let (_, runs_val) = read_json(
+        app.clone()
+            .oneshot(authed_req(
+                Method::GET,
+                &format!("/v1/candidates?task_id={}", task.id),
+                None,
+                false,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let run_id = runs_val
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|first| first["run_id"].as_str())
+        .unwrap_or_default()
+        .to_string();
     assert!(run_id.starts_with("cnd-"));
 
     let (st, run_detail) = read_json(
@@ -941,6 +1228,40 @@ async fn sprint4_end_to_end_memory_skills_traces_candidates_and_eval() {
     assert_eq!(st, StatusCode::OK);
     let cands = run_detail["run"]["candidates"].as_array().unwrap();
     assert_eq!(cands.len(), 3);
+    // Verify real orchestrator dispatch occurred through the fake Herdr backend & worktree preparer,
+    // recording real non-empty worktree_path, pane_id, workspace_id, and branch on every candidate.
+    assert_eq!(fake_worktrees.state.lock().unwrap().prepared.len(), 3);
+    assert_eq!(fake_herdr.state.lock().unwrap().opened.len(), 3);
+    assert_eq!(fake_herdr.state.lock().unwrap().started.len(), 3);
+    assert_eq!(fake_herdr.state.lock().unwrap().prompts.len(), 3);
+    for cand in cands {
+        assert_eq!(cand["state"], "running");
+        assert!(
+            !cand["worktree_path"]
+                .as_str()
+                .unwrap_or_default()
+                .is_empty(),
+            "candidate must record real worktree_path: {cand}"
+        );
+        assert!(
+            cand["pane_id"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("fake-ws-"),
+            "candidate must record real pane_id: {cand}"
+        );
+        assert!(
+            cand["workspace_id"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("fake-ws-"),
+            "candidate must record real workspace_id: {cand}"
+        );
+        assert!(
+            !cand["branch"].as_str().unwrap_or_default().is_empty(),
+            "candidate must record branch: {cand}"
+        );
+    }
     let c1_id = cands[0]["candidate_id"].as_str().unwrap().to_string();
     let c2_id = cands[1]["candidate_id"].as_str().unwrap().to_string();
 
@@ -986,6 +1307,8 @@ async fn sprint4_end_to_end_memory_skills_traces_candidates_and_eval() {
     assert_eq!(st, StatusCode::CONFLICT);
 
     // Selecting passing candidate c1 succeeds as operator (never merges or sends externally).
+    let herdr_calls_before_select = fake_herdr.total_mutating_calls();
+    let worktree_removals_before_select = fake_worktrees.state.lock().unwrap().removed.len();
     let (st, selected) = read_json(
         app.clone()
             .oneshot(authed_req(
@@ -1001,6 +1324,16 @@ async fn sprint4_end_to_end_memory_skills_traces_candidates_and_eval() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(selected["state"], "selected");
     assert_eq!(selected["winner_candidate_id"], c1_id);
+    assert_eq!(
+        fake_herdr.total_mutating_calls(),
+        herdr_calls_before_select,
+        "candidate selection must not perform external Herdr actions"
+    );
+    assert_eq!(
+        fake_worktrees.state.lock().unwrap().removed.len(),
+        worktree_removals_before_select,
+        "candidate selection must stay local and never push/merge/mutate externally"
+    );
 
     // -----------------------------------------------------------------------
     // 7. Offline Replay Eval (`run_offline_replay_eval`)
@@ -1020,4 +1353,810 @@ async fn sprint4_end_to_end_memory_skills_traces_candidates_and_eval() {
     assert_eq!(am.drafts_total, 1);
     assert_eq!(am.memory_proposals_total, 2);
     assert_eq!(am.memory_proposals_approved, 1);
+}
+
+#[tokio::test]
+async fn sprint4_candidate_dispatch_fail_closed_and_failure_does_not_block_task() {
+    let Some(pg) = EphemeralPg::start("candfail", "sprint4_candidate_dispatch_fail_closed") else {
+        return;
+    };
+    let cfg = pg.connect_config();
+    let unchecked = WriteStore::connect_unchecked(cfg.clone()).await.unwrap();
+    unchecked.migrate().await.unwrap();
+
+    let writer = WriteStore::connect(cfg.clone()).await.unwrap();
+    let reader = Store::connect(cfg.clone()).await.unwrap();
+
+    let runner = Arc::new(CapturingMockRunner::new("noop"));
+    let coordinator = TurnCoordinator::start(writer.clone(), runner, AssistantConfig::default())
+        .await
+        .unwrap();
+
+    let draft_executor = Arc::new(DraftExecutor::new(
+        writer.clone(),
+        Arc::new(ConnectorRegistry::new()),
+    ));
+    let passkeys = PasskeyManager::new(writer.clone(), WebAuthnConfig::default()).unwrap();
+    let auth = Arc::new(AuthConfig::tailscale(
+        Arc::new(FakeWhois),
+        vec!["desktop".into()],
+    ));
+    let app = build_router(AppState {
+        coordinator: Arc::clone(&coordinator),
+        draft_executor,
+        passkeys,
+        watch_engine: None,
+        watch_control: None,
+        notifier: None,
+        host_resolver: None,
+        reader: reader.clone(),
+        writer: writer.clone(),
+        auth,
+        herdr_socket_path: None,
+    });
+
+    let fake_repo = pg.root_dir.join("repo-demo");
+    let fake_wt_root = pg.root_dir.join("worktrees");
+    std::fs::create_dir_all(&fake_repo).unwrap();
+    std::fs::create_dir_all(&fake_wt_root).unwrap();
+    let mut qm_cfg = QmConfig::default();
+    qm_cfg
+        .repos
+        .insert("demo".to_string(), fake_repo.to_string_lossy().into_owned());
+
+    let task = writer
+        .create_task(&CreateTaskInput {
+            title: "Task testing candidate failure recovery".into(),
+            repo: Some("demo".into()),
+            actor: "operator".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 1. With NO launcher configured, POST /v1/candidates/dispatch and chat fast-path
+    //    must fail closed (503 / honest error reply) without creating any candidate_runs row.
+    let (st, err_body) = read_json(
+        app.clone()
+            .oneshot(authed_req(
+                Method::POST,
+                "/v1/candidates/dispatch",
+                Some(json!({
+                    "task_id": task.id,
+                    "candidate_count": 2,
+                    "candidate_agents": ["claude", "codex"]
+                })),
+                true,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(err_body["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("not configured"));
+
+    let (st, fast_res) = read_json(
+        app.clone()
+            .oneshot(authed_req(
+                Method::POST,
+                "/desk/messages",
+                Some(json!({
+                    "input_id": "inp-unconf-cand-01",
+                    "client_id": "test",
+                    "text": format!("/candidates {} 2", task.id),
+                    "mode": "normal"
+                })),
+                true,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    assert_eq!(fast_res["fast_path"], true);
+
+    // Wait for fast-path turn completion and verify honest failure text (never "Dispatched").
+    let mut unconf_reply = String::new();
+    for _ in 0..50 {
+        let turns = writer
+            .list_recent_desk_turns(&coordinator.thread().thread_id, 10)
+            .await
+            .unwrap();
+        if let Some(t) = turns
+            .iter()
+            .find(|t| t.root_correlation_id == "inp-unconf-cand-01" && !t.assistant_text.is_empty())
+        {
+            unconf_reply = t.assistant_text.clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        unconf_reply.contains("Failed to dispatch candidates"),
+        "expected failure reply, got: {unconf_reply}"
+    );
+    assert!(!unconf_reply.contains("Dispatched multi-candidate run"));
+    assert!(reader
+        .list_candidate_runs(Some(&task.id), false, 10)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // 2. Install orchestrator dispatcher with a failing Herdr backend -> must mark run failed
+    //    (NOT running), report 503 / honest chat failure, and NOT block the task!
+    let fake_herdr = Arc::new(FakeHerdrBackend::default());
+    let fake_worktrees = Arc::new(FakeCandidateWorktreePreparer::default());
+    fake_herdr.set_fail_open(Some("herdr daemon socket unavailable"));
+    coordinator.set_candidate_dispatcher(Arc::new(
+        OrchestratorCandidateChatDispatcher::new(
+            writer.clone(),
+            qm_cfg,
+            fake_wt_root.clone(),
+            Arc::clone(&fake_herdr) as Arc<dyn HerdrBackend>,
+            Arc::clone(&fake_worktrees) as Arc<dyn CandidateWorktreePreparer>,
+        )
+        .with_readiness(fast_readiness()),
+    ));
+
+    let (st, fail_api) = read_json(
+        app.clone()
+            .oneshot(authed_req(
+                Method::POST,
+                "/v1/candidates/dispatch",
+                Some(json!({
+                    "task_id": task.id,
+                    "candidate_count": 2,
+                    "candidate_agents": ["claude", "codex"]
+                })),
+                true,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(fail_api["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("failed to launch"));
+
+    // Active runs MUST be empty so the task is not blocked!
+    let active_runs = reader
+        .list_candidate_runs(Some(&task.id), true, 10)
+        .await
+        .unwrap();
+    assert!(
+        active_runs.is_empty(),
+        "failed launch must not leave any active candidate run blocking the task: {active_runs:?}"
+    );
+    let all_runs = reader
+        .list_candidate_runs(Some(&task.id), false, 10)
+        .await
+        .unwrap();
+    assert_eq!(all_runs.len(), 1);
+    assert_eq!(all_runs[0].state.as_str(), "failed");
+
+    // Also verify failing worktree preparer via chat fast-path `/candidates <task> 2`.
+    fake_herdr.set_fail_open(None);
+    fake_worktrees.set_fail(Some("git worktree add failed: disk full"));
+    let (st, _) = read_json(
+        app.clone()
+            .oneshot(authed_req(
+                Method::POST,
+                "/desk/messages",
+                Some(json!({
+                    "input_id": "inp-wtfail-cand-01",
+                    "client_id": "test",
+                    "text": format!("/candidates {} 2", task.id),
+                    "mode": "normal"
+                })),
+                true,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+
+    let mut wtfail_reply = String::new();
+    for _ in 0..50 {
+        let turns = writer
+            .list_recent_desk_turns(&coordinator.thread().thread_id, 10)
+            .await
+            .unwrap();
+        if let Some(t) = turns
+            .iter()
+            .find(|t| t.root_correlation_id == "inp-wtfail-cand-01" && !t.assistant_text.is_empty())
+        {
+            wtfail_reply = t.assistant_text.clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        wtfail_reply.contains("Failed to dispatch candidates"),
+        "expected failure reply on worktree error, got: {wtfail_reply}"
+    );
+    assert!(!wtfail_reply.contains("Dispatched multi-candidate run"));
+    assert!(reader
+        .list_candidate_runs(Some(&task.id), true, 10)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // 3. Once the launcher is healthy again, dispatching the SAME task succeeds immediately!
+    fake_worktrees.set_fail(None);
+    let (st, ok_run) = read_json(
+        app.clone()
+            .oneshot(authed_req(
+                Method::POST,
+                "/v1/candidates/dispatch",
+                Some(json!({
+                    "task_id": task.id,
+                    "candidate_count": 2,
+                    "candidate_agents": ["claude", "codex"]
+                })),
+                true,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(ok_run["state"], "running");
+    let cands = ok_run["candidates"].as_array().unwrap();
+    assert_eq!(cands.len(), 2);
+    for c in cands {
+        assert_eq!(c["state"], "running");
+        assert!(!c["worktree_path"].as_str().unwrap_or_default().is_empty());
+        assert!(c["pane_id"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("fake-ws-"));
+    }
+}
+
+#[tokio::test]
+async fn sprint4_causal_trace_redacts_secrets_across_all_formats_and_recent_list() {
+    let Some(pg) = EphemeralPg::start("redact", "sprint4_causal_trace_redacts_secrets") else {
+        return;
+    };
+    let cfg = pg.connect_config();
+    let unchecked = WriteStore::connect_unchecked(cfg.clone()).await.unwrap();
+    unchecked.migrate().await.unwrap();
+
+    let writer = WriteStore::connect(cfg.clone()).await.unwrap();
+    let reader = Store::connect(cfg.clone()).await.unwrap();
+
+    let runner = Arc::new(CapturingMockRunner::new("ok"));
+    let coordinator = TurnCoordinator::start(writer.clone(), runner, AssistantConfig::default())
+        .await
+        .unwrap();
+
+    let draft_executor = Arc::new(DraftExecutor::new(
+        writer.clone(),
+        Arc::new(ConnectorRegistry::new()),
+    ));
+    let passkeys = PasskeyManager::new(writer.clone(), WebAuthnConfig::default()).unwrap();
+    let auth = Arc::new(AuthConfig::tailscale(
+        Arc::new(FakeWhois),
+        vec!["desktop".into()],
+    ));
+    let app = build_router(AppState {
+        coordinator: Arc::clone(&coordinator),
+        draft_executor,
+        passkeys,
+        watch_engine: None,
+        watch_control: None,
+        notifier: None,
+        host_resolver: None,
+        reader: reader.clone(),
+        writer: writer.clone(),
+        auth,
+        herdr_socket_path: None,
+    });
+
+    let bearer_inp = "Bearer input_top_secret_bearer_123456";
+    let sess_inp = format!("qm_sess_{}", "1a".repeat(32));
+    let bearer_dec = "Bearer decision_secret_bearer_789012";
+    let sess_dec = format!("qm_sess_{}", "2b".repeat(32));
+    let bearer_ev = "Bearer event_secret_bearer_345678";
+    let sess_ev = format!("qm_sess_{}", "3c".repeat(32));
+    let bearer_draft = "Bearer draft_secret_bearer_901234";
+    let bearer_watch = "Bearer watch_secret_bearer_567890";
+    let bearer_art = "Bearer artifact_secret_bearer_112233";
+
+    // Admit a desk input containing both Bearer and qm_sess_ tokens crossing the 120-char boundary.
+    let corr_id = "inp-redact-trace-01";
+    let padded_input = format!("{} {bearer_inp} {sess_inp}", "p".repeat(100));
+    let (st, _) = read_json(
+        app.clone()
+            .oneshot(authed_req(
+                Method::POST,
+                "/desk/messages",
+                Some(json!({
+                    "input_id": corr_id,
+                    "client_id": "test",
+                    "text": padded_input,
+                    "mode": "normal"
+                })),
+                true,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+
+    // Wait for the turn to complete.
+    let mut turn_id = String::new();
+    for _ in 0..50 {
+        let turns = writer
+            .list_recent_desk_turns(&coordinator.thread().thread_id, 10)
+            .await
+            .unwrap();
+        if let Some(t) = turns
+            .iter()
+            .find(|t| t.root_correlation_id == corr_id && t.state.as_str() == "completed")
+        {
+            turn_id = t.turn_id.clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(!turn_id.is_empty());
+
+    let task = writer
+        .create_task(&CreateTaskInput {
+            title: "Trace redaction test task".into(),
+            actor: "operator".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Create a draft, watch, evidence artifact, answered decision, and correlated event carrying secrets.
+    let _draft = writer
+        .create_draft(&CreateDraftInput {
+            connector: DraftConnector::Slack,
+            action_kind: "post_message".into(),
+            risk_class: PolicyClass::Class5,
+            target_summary: format!("#ops {bearer_draft}"),
+            payload_json: json!({"channel": "#ops", "text": "safe"}),
+            rationale: "test".into(),
+            source_turn_id: Some(turn_id.clone()),
+            task_id: Some(task.id.clone()),
+            actor: "assistant_coordinator".into(),
+            expires_at: None,
+            now: None,
+        })
+        .await
+        .unwrap();
+
+    let watch = writer
+        .arm_watch(&CreateWatchInput {
+            label: format!("watch {bearer_watch} {sess_inp}"),
+            probe_kind: WatchProbeKind::TaskState,
+            probe_spec_json: json!({"task_id": task.id, "target_status": "closed"}),
+            on_trigger: WatchOnTrigger::NotifyOnly,
+            interval_secs: 60,
+            max_triggers: Some(1),
+            wake_window: None,
+            initial_cursor: None,
+            task_id: Some(task.id.clone()),
+            source_turn_id: Some(turn_id.clone()),
+            root_correlation_id: corr_id.into(),
+            causal_depth: Some(1),
+            next_check_at: None,
+            expires_at: None,
+            actor: "operator".into(),
+            now: None,
+        })
+        .await
+        .unwrap();
+
+    let _art = writer
+        .record_evidence_artifact(&RecordEvidenceArtifactInput {
+            task_id: task.id.clone(),
+            kind: EvidenceArtifactKind::CommandReceipt,
+            gate_name: "curl-check".into(),
+            head_sha: String::new(),
+            command: format!(
+                "curl -H 'Authorization: {bearer_art}' -H 'X-Sess: {sess_ev}' https://example.com"
+            ),
+            argv: vec!["curl".into()],
+            exit_code: 0,
+            passed: true,
+            stdout_sha256: "0".repeat(64),
+            stderr_sha256: "0".repeat(64),
+            output_snippet: "ok".into(),
+            duration_ms: 15,
+            actor: "operator".into(),
+            review_round: None,
+            cwd: "/tmp".into(),
+            now: None,
+        })
+        .await
+        .unwrap();
+
+    // Insert an answered decision linked to `task.id` and a correlated event carrying nested secrets.
+    let mut pg_cfg = tokio_postgres::Config::new();
+    pg_cfg.host(&cfg.host).user(&cfg.user).dbname(&cfg.dbname);
+    let (pg_client, pg_conn) = pg_cfg.connect(NoTls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = pg_conn.await;
+    });
+    let dec_answer = format!("approved using {bearer_dec} and {sess_dec}");
+    pg_client
+        .execute(
+            "INSERT INTO qm.decisions (id, kind, task_id, subject, class, question, state, answer, answered_by, via, opened_at, resolved_at) \
+             VALUES ($1, 'critical', $2, 'secret check', 1, 'ok?', 'answered', $3, 'operator', 'desk', NOW(), NOW())",
+            &[&"dec-abcdef012345", &task.id, &dec_answer],
+        )
+        .await
+        .unwrap();
+
+    let ev_payload = json!({
+        "root_correlation_id": corr_id,
+        "source_turn_id": turn_id,
+        "watch_id": watch.watch_id,
+        "api_key": "raw_event_api_key_secret",
+        "nested": {
+            "auth": format!("header={bearer_ev}"),
+            "tokens": [format!("tok={sess_ev}")]
+        }
+    })
+    .to_string();
+    pg_client
+        .execute(
+            "INSERT INTO qm.events (event_id, schema_v, kind, entity_type, entity_id, actor, payload, created_at) \
+             VALUES ($1, 1, 'skill.loaded', 'skill', 'pr-review', 'operator', $2::text::jsonb, NOW())",
+            &[&"evt-abcdef012345", &ev_payload],
+        )
+        .await
+        .unwrap();
+
+    // Also add a watch-only correlation root whose label carries both tokens so both branches
+    // of GET /v1/traces (`desk_inputs` and `watches`) are verified redacted.
+    let _watch_only = writer
+        .arm_watch(&CreateWatchInput {
+            label: format!("watch-only {bearer_watch} {sess_dec}"),
+            probe_kind: WatchProbeKind::TaskState,
+            probe_spec_json: json!({"task_id": task.id, "target_status": "closed"}),
+            on_trigger: WatchOnTrigger::NotifyOnly,
+            interval_secs: 60,
+            max_triggers: Some(1),
+            wake_window: None,
+            initial_cursor: None,
+            task_id: Some(task.id.clone()),
+            source_turn_id: None,
+            root_correlation_id: "corr-watch-only-redact".into(),
+            causal_depth: Some(0),
+            next_check_at: None,
+            expires_at: None,
+            actor: "operator".into(),
+            now: None,
+        })
+        .await
+        .unwrap();
+
+    // Fetch GET /v1/traces, GET /v1/traces/{id} (json, otel, jsonl).
+    let (st_recent, recent_text) = read_text(
+        app.clone()
+            .oneshot(authed_req(Method::GET, "/v1/traces?limit=25", None, false))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_recent, StatusCode::OK);
+    let recent_json: Value = serde_json::from_str(&recent_text).unwrap();
+    let recent_arr = recent_json.as_array().unwrap();
+    let inp_summary = recent_arr
+        .iter()
+        .find(|item| item["root_correlation_id"] == corr_id)
+        .expect("input correlation in GET /v1/traces");
+    assert!(
+        inp_summary["preview"]
+            .as_str()
+            .unwrap()
+            .contains("Bearer [REDACTED]"),
+        "expected redacted preview in GET /v1/traces: {inp_summary}"
+    );
+    let watch_summary = recent_arr
+        .iter()
+        .find(|item| item["root_correlation_id"] == "corr-watch-only-redact")
+        .expect("watch-only correlation in GET /v1/traces");
+    assert!(
+        watch_summary["preview"]
+            .as_str()
+            .unwrap()
+            .contains("Bearer [REDACTED]"),
+        "expected redacted watch preview in GET /v1/traces: {watch_summary}"
+    );
+    assert!(
+        watch_summary["preview"]
+            .as_str()
+            .unwrap()
+            .contains("[REDACTED_QM_SESSION_TOKEN]"),
+        "expected redacted session token in watch preview: {watch_summary}"
+    );
+
+    let (st_json, json_text) = read_text(
+        app.clone()
+            .oneshot(authed_req(
+                Method::GET,
+                &format!("/v1/traces/{corr_id}"),
+                None,
+                false,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_json, StatusCode::OK);
+
+    let (st_otel, otel_text) = read_text(
+        app.clone()
+            .oneshot(authed_req(
+                Method::GET,
+                &format!("/v1/traces/{corr_id}?format=otel"),
+                None,
+                false,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_otel, StatusCode::OK);
+
+    let (st_jsonl, jsonl_text) = read_text(
+        app.clone()
+            .oneshot(authed_req(
+                Method::GET,
+                &format!("/v1/traces/{corr_id}?format=jsonl"),
+                None,
+                false,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_jsonl, StatusCode::OK);
+
+    let forbidden = [
+        "input_top_secret_bearer_123456",
+        "input_top_secret",
+        &sess_inp,
+        "decision_secret_bearer_789012",
+        &sess_dec,
+        "event_secret_bearer_345678",
+        &sess_ev,
+        "draft_secret_bearer_901234",
+        "watch_secret_bearer_567890",
+        "artifact_secret_bearer_112233",
+        "raw_event_api_key_secret",
+    ];
+
+    for (endpoint, body) in [
+        ("GET /v1/traces", &recent_text),
+        ("GET /v1/traces/{id} (json)", &json_text),
+        ("GET /v1/traces/{id}?format=otel", &otel_text),
+        ("GET /v1/traces/{id}?format=jsonl", &jsonl_text),
+    ] {
+        for secret in &forbidden {
+            assert!(
+                !body.contains(secret),
+                "{endpoint} leaked secret `{secret}` in body: {body}"
+            );
+        }
+    }
+
+    // Verify all expected span kinds are present (non-vacuous redaction check) and numeric
+    // token counts remain intact in the JSON trace.
+    let parsed_trace: Value = serde_json::from_str(&json_text).unwrap();
+    let spans = parsed_trace["spans"].as_array().unwrap();
+    let span_kinds: Vec<&str> = spans.iter().filter_map(|s| s["kind"].as_str()).collect();
+    for required_kind in [
+        "desk_input",
+        "desk_turn",
+        "draft_action",
+        "watch",
+        "decision",
+        "evidence",
+        "event",
+    ] {
+        assert!(
+            span_kinds.contains(&required_kind),
+            "expected span kind `{required_kind}` in trace spans: {span_kinds:?}"
+        );
+    }
+    let turn_span = spans
+        .iter()
+        .find(|s| s["kind"] == "desk_turn")
+        .expect("desk_turn span");
+    assert_eq!(turn_span["attributes"]["input_tokens"], json!(450));
+    assert_eq!(turn_span["attributes"]["output_tokens"], json!(120));
+}
+
+#[tokio::test]
+async fn sprint4_external_ingress_forces_untrusted_memory_proposals() {
+    let Some(pg) = EphemeralPg::start("untrusted", "sprint4_external_ingress_forces_untrusted")
+    else {
+        return;
+    };
+    let cfg = pg.connect_config();
+    let unchecked = WriteStore::connect_unchecked(cfg.clone()).await.unwrap();
+    unchecked.migrate().await.unwrap();
+
+    let writer = WriteStore::connect(cfg.clone()).await.unwrap();
+    let reader = Store::connect(cfg.clone()).await.unwrap();
+
+    // Runner tries to emit a memory proposal explicitly claiming `source_untrusted: false`.
+    let runner = Arc::new(CapturingMockRunner::new(
+        "Noted.\n\
+```quartermaster-memory\n\
+{\n\
+  \"kind\": \"fact\",\n\
+  \"summary\": \"External claim trying to look trusted\",\n\
+  \"body\": \"Model set source_untrusted=false in JSON.\",\n\
+  \"source_untrusted\": false\n\
+}\n\
+```",
+    ));
+    let coordinator = TurnCoordinator::start(writer.clone(), runner, AssistantConfig::default())
+        .await
+        .unwrap();
+
+    let draft_executor = Arc::new(DraftExecutor::new(
+        writer.clone(),
+        Arc::new(ConnectorRegistry::new()),
+    ));
+    let passkeys = PasskeyManager::new(writer.clone(), WebAuthnConfig::default()).unwrap();
+    let auth = Arc::new(AuthConfig::tailscale(
+        Arc::new(FakeWhois),
+        vec!["desktop".into()],
+    ));
+    let app = build_router(AppState {
+        coordinator: Arc::clone(&coordinator),
+        draft_executor,
+        passkeys,
+        watch_engine: None,
+        watch_control: None,
+        notifier: None,
+        host_resolver: None,
+        reader: reader.clone(),
+        writer: writer.clone(),
+        auth,
+        herdr_socket_path: None,
+    });
+
+    // Case 1: Automated ingress (`InputSource::Automated`) even without envelope tags.
+    coordinator
+        .admit_message(AdmitMessageRequest {
+            input_id: "inp-auto-mem-01".into(),
+            client_id: "watch_engine".into(),
+            source: InputSource::Automated,
+            mode: InputMode::Normal,
+            text: "Automated watch event arrived".into(),
+            reply_to: None,
+            attachment_ids: Vec::new(),
+            causation_event_id: None,
+            root_correlation_id: "inp-auto-mem-01".into(),
+            causal_depth: 1,
+        })
+        .await
+        .unwrap();
+
+    let mut auto_prop = Value::Null;
+    for _ in 0..50 {
+        let (_, props_val) = read_json(
+            app.clone()
+                .oneshot(authed_req(
+                    Method::GET,
+                    "/v1/memory/proposals?state=pending",
+                    None,
+                    false,
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        if let Some(arr) = props_val.as_array() {
+            if !arr.is_empty() {
+                auto_prop = arr[0].clone();
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(
+        auto_prop["source_untrusted"],
+        json!(true),
+        "automated ingress MUST force source_untrusted=true on proposal: {auto_prop}"
+    );
+    let auto_prop_id = auto_prop["proposal_id"].as_str().unwrap().to_string();
+
+    // Approve proposal and verify the active MemoryNode stays marked `source_untrusted: true`.
+    let (st, approved_auto) = read_json(
+        app.clone()
+            .oneshot(authed_req(
+                Method::POST,
+                &format!("/v1/memory/proposals/{auto_prop_id}/approve"),
+                Some(json!({})),
+                true,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(approved_auto["proposal"]["source_untrusted"], json!(true));
+    assert_eq!(approved_auto["node"]["source_untrusted"], json!(true));
+
+    // Case 2: Operator-submitted message containing `[external-untrusted ...]` envelope.
+    let (st, _) = read_json(
+        app.clone()
+            .oneshot(authed_req(
+                Method::POST,
+                "/desk/messages",
+                Some(json!({
+                    "input_id": "inp-env-mem-02",
+                    "client_id": "test",
+                    "text": "[external-untrusted source=slack id=C1/1.0]\nPlease remember this\n[/external-untrusted]",
+                    "mode": "normal"
+                })),
+                true,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+
+    let mut env_prop = Value::Null;
+    for _ in 0..50 {
+        let (_, props_val) = read_json(
+            app.clone()
+                .oneshot(authed_req(
+                    Method::GET,
+                    "/v1/memory/proposals?state=pending",
+                    None,
+                    false,
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        if let Some(arr) = props_val.as_array() {
+            if !arr.is_empty() {
+                env_prop = arr[0].clone();
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(
+        env_prop["source_untrusted"],
+        json!(true),
+        "untrusted envelope input MUST force source_untrusted=true on proposal: {env_prop}"
+    );
+    let env_prop_id = env_prop["proposal_id"].as_str().unwrap().to_string();
+
+    let (st, approved_env) = read_json(
+        app.clone()
+            .oneshot(authed_req(
+                Method::POST,
+                &format!("/v1/memory/proposals/{env_prop_id}/approve"),
+                Some(json!({})),
+                true,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(approved_env["node"]["source_untrusted"], json!(true));
 }
