@@ -8,6 +8,7 @@
 //! build-from-anywhere release flow. The store-behaviour and import
 //! integration tests carry the safety instead.
 
+pub mod assistant;
 pub mod candidates;
 pub mod cleanup;
 pub mod close;
@@ -27,6 +28,10 @@ pub mod submit;
 pub mod trace;
 pub mod write;
 
+pub use assistant::{
+    AdmitDeskInputRequest, AdmitDeskInputResult, CompleteDeskTurnRequest, CompleteDeskTurnResult,
+    ReconcileDeskInputResult, StartDeskTurnRequest, StartDeskTurnResult, StreamSnapshotData,
+};
 pub use cleanup::CleanupSweepLock;
 pub use config::{
     check_config, default_config_path, default_schedules_dir, default_state_dir, expand_home,

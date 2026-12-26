@@ -30,6 +30,7 @@ pub enum SessionRole {
     Worker,
     Reviewer,
     Operator,
+    AssistantCoordinator,
 }
 
 impl SessionRole {
@@ -38,6 +39,7 @@ impl SessionRole {
             Self::Worker => "worker",
             Self::Reviewer => "reviewer",
             Self::Operator => "operator",
+            Self::AssistantCoordinator => "assistant_coordinator",
         }
     }
 
@@ -46,8 +48,9 @@ impl SessionRole {
             "worker" => Ok(Self::Worker),
             "reviewer" => Ok(Self::Reviewer),
             "operator" => Ok(Self::Operator),
+            "assistant_coordinator" => Ok(Self::AssistantCoordinator),
             other => Err(DomainError::InvalidInput(format!(
-                "invalid session_role {other:?}; must be one of worker, reviewer, operator"
+                "invalid session_role {other:?}; must be one of worker, reviewer, operator, assistant_coordinator"
             ))),
         }
     }
@@ -120,7 +123,7 @@ pub fn authorize_attest_with_session(
         .map_err(DomainError::InvalidInput)?;
     if let Some(sess) = session {
         match sess.role {
-            SessionRole::Worker | SessionRole::Reviewer => {
+            SessionRole::Worker | SessionRole::Reviewer | SessionRole::AssistantCoordinator => {
                 return Err(DomainError::InvalidInput(format!(
                     "attestation refused: {} session token (dispatch {} on task {}) cannot attest task {task_id}; attestation is operator-only",
                     sess.role.as_str(),
@@ -143,7 +146,7 @@ pub fn authorize_operator_close_with_session(
 ) -> Result<(), DomainError> {
     if let Some(sess) = session {
         match sess.role {
-            SessionRole::Worker | SessionRole::Reviewer => {
+            SessionRole::Worker | SessionRole::Reviewer | SessionRole::AssistantCoordinator => {
                 return Err(DomainError::InvalidInput(format!(
                     "operator close refused: {} session token (dispatch {} on task {}) cannot run operator close on {task_id}",
                     sess.role.as_str(),
@@ -175,10 +178,12 @@ pub fn authorize_review_action_with_session(
 ) -> Result<String, DomainError> {
     let effective_actor = if let Some(sess) = session {
         match sess.role {
-            SessionRole::Worker => {
+            SessionRole::Worker | SessionRole::AssistantCoordinator => {
                 return Err(DomainError::InvalidInput(format!(
-                    "self-review refused: worker session token (dispatch {} on task {}) cannot perform review actions on {task_id}",
-                    sess.dispatch_event_id, sess.task_id
+                    "self-review refused: {} session token (dispatch {} on task {}) cannot perform review actions on {task_id}",
+                    sess.role.as_str(),
+                    sess.dispatch_event_id,
+                    sess.task_id
                 )));
             }
             SessionRole::Reviewer => {
@@ -221,10 +226,12 @@ pub fn authorize_submit_with_session(
 ) -> Result<(), DomainError> {
     if let Some(sess) = session {
         match sess.role {
-            SessionRole::Reviewer => {
+            SessionRole::Reviewer | SessionRole::AssistantCoordinator => {
                 return Err(DomainError::InvalidInput(format!(
-                    "submit refused: reviewer session token (dispatch {} on task {}) cannot submit work for {task_id}",
-                    sess.dispatch_event_id, sess.task_id
+                    "submit refused: {} session token (dispatch {} on task {}) cannot submit work for {task_id}",
+                    sess.role.as_str(),
+                    sess.dispatch_event_id,
+                    sess.task_id
                 )));
             }
             SessionRole::Worker => {

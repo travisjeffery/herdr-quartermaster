@@ -1,0 +1,16 @@
+{
+  "name": "Quartermaster Desk",
+  "short_name": "QM Desk",
+  "start_url": "/desk",
+  "scope": "/desk",
+  "display": "standalone",
+  "background_color": "#0e1116",
+  "theme_color": "#0e1116",
+  "icons": [
+    {
+      "src": "/desk/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

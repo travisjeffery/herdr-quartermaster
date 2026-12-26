@@ -233,7 +233,7 @@ async fn migration_0003_backfills_all_five_projections_and_verifies_parity() {
         .await
         .expect("connect writer");
     let status = writer.migrate().await.expect("apply migrations");
-    assert_eq!(status.versions, vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(status.versions, vec![1, 2, 3, 4, 5, 6, 7]);
     assert_eq!(status.max_version, CURRENT_SCHEMA_VERSION);
 
     let reader = Store::connect(cfg).await.expect("connect reader");

@@ -50,6 +50,40 @@ pub struct QmConfig {
     pub schedules: BTreeMap<String, ScheduleConfig>,
     #[serde(default)]
     pub review_gates: BTreeMap<String, ReviewGateSection>,
+    #[serde(default)]
+    pub desk: Option<DeskSection>,
+    #[serde(default)]
+    pub assistant: Option<AssistantSection>,
+}
+
+/// `[desk]` section of `config.toml` (lenient).
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DeskSection {
+    #[serde(default)]
+    pub bind: Option<String>,
+    #[serde(default)]
+    pub socket_path: Option<String>,
+    #[serde(default)]
+    pub tailscaled_socket: Option<String>,
+    #[serde(default)]
+    pub allowed_devices: Vec<String>,
+}
+
+/// `[assistant]` section of `config.toml` (lenient).
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct AssistantSection {
+    #[serde(default)]
+    pub runner: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub disposable_sessions: Option<bool>,
+    #[serde(default)]
+    pub parallel_lanes: Option<usize>,
+    #[serde(default)]
+    pub rotate_threshold_tokens: Option<u64>,
+    #[serde(default)]
+    pub context_budget_chars: Option<usize>,
 }
 
 /// One deterministic pre-review command gate configured under
@@ -504,6 +538,60 @@ impl QmConfig {
             }
         }
         validate_agent_kind(&self.default_worker_agent())
+    }
+
+    /// Resolves effective assistant runtime configuration from `[desk]` and
+    /// `[assistant]` config sections, applying Sprint 1 defaults.
+    pub fn assistant_config(&self) -> Result<crate::assistant::AssistantConfig, DomainError> {
+        let mut cfg = crate::assistant::AssistantConfig::default();
+        if let Some(a) = &self.assistant {
+            if let Some(runner) = a.runner.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let parsed = crate::assistant::RunnerKind::parse(runner)?;
+                if !parsed.is_model_runner() {
+                    return Err(DomainError::InvalidInput(format!(
+                        "[assistant].runner must be agy or pi, got {parsed}"
+                    )));
+                }
+                cfg.runner = parsed;
+            }
+            if let Some(model) = a.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                cfg.model = model.to_string();
+            }
+            if let Some(disposable) = a.disposable_sessions {
+                cfg.disposable_sessions = disposable;
+            }
+            if let Some(lanes) = a.parallel_lanes {
+                cfg.parallel_lanes = crate::assistant::AssistantConfig::clamp_parallel_lanes(lanes);
+            }
+            if let Some(tokens) = a.rotate_threshold_tokens {
+                cfg.rotate_threshold_tokens = tokens.max(1_000);
+            }
+            if let Some(budget) = a.context_budget_chars {
+                cfg.context_budget_chars = budget.max(2_000);
+            }
+        }
+        if let Some(d) = &self.desk {
+            if let Some(bind) = d.bind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                cfg.bind_addr = bind.to_string();
+            }
+            if let Some(sock) = d
+                .tailscaled_socket
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cfg.tailscaled_socket = sock.to_string();
+            }
+            if !d.allowed_devices.is_empty() {
+                cfg.allowed_devices = d
+                    .allowed_devices
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+        }
+        Ok(cfg)
     }
 
     /// Resolves an optional model override across CLI > schedule > role.

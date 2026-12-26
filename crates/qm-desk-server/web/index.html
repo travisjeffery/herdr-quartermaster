@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Quartermaster Desk</title>
+  <link rel="manifest" href="/desk/manifest.webmanifest">
+  <link rel="icon" href="/desk/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/desk/app.css" nonce="{{NONCE}}">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot" id="conn-dot" title="Stream status"></span>
+      <strong>Quartermaster Desk</strong>
+      <span class="pill" id="runner-pill">agy</span>
+      <span class="pill" id="lane-pill">idle</span>
+    </div>
+    <div class="actions">
+      <button id="rotate-btn" type="button" class="btn secondary">Rotate Session</button>
+    </div>
+  </header>
+
+  <nav class="mobile-tabs" aria-label="Views">
+    <button type="button" class="tab active" data-tab="chat">Chat</button>
+    <button type="button" class="tab" data-tab="queue">Queue</button>
+    <button type="button" class="tab" data-tab="detail">Detail</button>
+  </nav>
+
+  <main class="layout" data-active-tab="chat">
+    <section class="pane pane-queue" id="pane-queue">
+      <div class="pane-head">
+        <h2>Queue</h2>
+        <button type="button" id="refresh-queue-btn" class="btn small secondary">Refresh</button>
+      </div>
+      <div class="section-label">Open Decisions (<span id="decisions-count">0</span>)</div>
+      <ul class="item-list" id="decisions-list"></ul>
+      <div class="section-label">Active Workers (<span id="workers-count">0</span>)</div>
+      <ul class="item-list" id="workers-list"></ul>
+      <div class="section-label">Ready Tasks — TaskDag (<span id="ready-count">0</span>)</div>
+      <ul class="item-list" id="ready-list"></ul>
+    </section>
+
+    <section class="pane pane-detail" id="pane-detail">
+      <div class="pane-head">
+        <h2>Detail</h2>
+      </div>
+      <div id="detail-body" class="detail-body">
+        <p class="muted">Select a task or open decision from the Queue to inspect details.</p>
+      </div>
+    </section>
+
+    <section class="pane pane-chat" id="pane-chat">
+      <div class="pane-head">
+        <h2>Chat</h2>
+        <span class="muted" id="cursor-label">cursor: —</span>
+      </div>
+
+      <div id="uncertain-banner" class="uncertain-banner hidden"></div>
+
+      <div id="chat-feed" class="chat-feed" aria-live="polite"></div>
+
+      <div id="working-indicator" class="working-indicator hidden">
+        <details>
+          <summary id="working-summary">Working...</summary>
+          <pre id="working-log"></pre>
+        </details>
+      </div>
+
+      <form id="chat-form" class="composer">
+        <div id="reply-chip" class="reply-chip hidden">
+          <span id="reply-chip-text"></span>
+          <button type="button" id="clear-reply-btn" class="btn tiny secondary">×</button>
+        </div>
+        <textarea id="chat-input" rows="3" placeholder="Message assistant… (Enter to send, Shift+Enter for newline)"></textarea>
+        <div class="composer-bar">
+          <label class="toggle">
+            <input type="checkbox" id="parallel-toggle">
+            <span>/parallel lane</span>
+          </label>
+          <button type="submit" id="send-btn" class="btn primary">Send</button>
+        </div>
+      </form>
+    </section>
+  </main>
+
+  <script src="/desk/model.js" nonce="{{NONCE}}"></script>
+  <script src="/desk/app.js" nonce="{{NONCE}}"></script>
+</body>
+</html>
