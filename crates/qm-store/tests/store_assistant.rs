@@ -5,7 +5,7 @@
 //! directory so these tests ALWAYS run during `cargo test --workspace` without
 //! ever touching the live `/run/user/1000/qm-pg` cluster.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -19,16 +19,209 @@ use tokio_postgres::{Config as PgConfig, NoTls};
 
 static CLUSTER_SEQ: AtomicU64 = AtomicU64::new(1);
 
+struct PgBinaries {
+    initdb: PathBuf,
+    pg_ctl: PathBuf,
+    createdb: PathBuf,
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn absolutize(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        path
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path
+    }
+}
+
+fn path_dirs() -> Vec<PathBuf> {
+    std::env::var_os("PATH")
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default()
+}
+
+fn find_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    dirs.iter().find_map(|dir| {
+        let cand = absolutize(dir.join(name));
+        is_executable_file(&cand).then_some(cand)
+    })
+}
+
+fn binaries_in_dir(dir: &Path) -> Option<PgBinaries> {
+    let initdb = absolutize(dir.join("initdb"));
+    let pg_ctl = absolutize(dir.join("pg_ctl"));
+    let createdb = absolutize(dir.join("createdb"));
+    if is_executable_file(&initdb) && is_executable_file(&pg_ctl) && is_executable_file(&createdb) {
+        Some(PgBinaries {
+            initdb,
+            pg_ctl,
+            createdb,
+        })
+    } else {
+        None
+    }
+}
+
+fn versioned_bin_dirs(parent: &Path, prefix: &str) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(Vec<u64>, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            let ver_str = name.strip_prefix(prefix)?;
+            if ver_str.is_empty() {
+                return None;
+            }
+            let ver: Option<Vec<u64>> = ver_str.split('.').map(|p| p.parse::<u64>().ok()).collect();
+            let ver = ver?;
+            let bin_dir = entry.path().join("bin");
+            bin_dir.is_dir().then_some((ver, bin_dir))
+        })
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.into_iter().map(|(_, dir)| dir).collect()
+}
+
+fn common_pg_bin_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    dirs.extend(versioned_bin_dirs(Path::new("/usr/lib/postgresql"), ""));
+    dirs.extend(versioned_bin_dirs(Path::new("/usr"), "pgsql-"));
+    dirs.push(PathBuf::from("/usr/local/pgsql/bin"));
+    dirs.extend(versioned_bin_dirs(
+        Path::new("/opt/homebrew/opt"),
+        "postgresql@",
+    ));
+    dirs.push(PathBuf::from("/opt/homebrew/opt/postgresql/bin"));
+    dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    dirs.extend(versioned_bin_dirs(
+        Path::new("/usr/local/opt"),
+        "postgresql@",
+    ));
+    dirs.push(PathBuf::from("/usr/local/opt/postgresql/bin"));
+    dirs.push(PathBuf::from("/usr/local/bin"));
+    dirs
+}
+
+fn pg_config_bindirs(path_entries: &[PathBuf], common_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut pg_configs = Vec::new();
+    if let Some(p) = find_in_dirs("pg_config", path_entries) {
+        pg_configs.push(p);
+    }
+    for dir in common_dirs {
+        let cand = absolutize(dir.join("pg_config"));
+        if is_executable_file(&cand) && !pg_configs.contains(&cand) {
+            pg_configs.push(cand);
+        }
+    }
+    let mut bindirs = Vec::new();
+    for pg_config in pg_configs {
+        let Ok(out) = Command::new(&pg_config).arg("--bindir").output() else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if dir.is_empty() {
+            continue;
+        }
+        let dir = absolutize(PathBuf::from(dir));
+        if dir.is_dir() && !bindirs.contains(&dir) {
+            bindirs.push(dir);
+        }
+    }
+    bindirs
+}
+
+fn find_pg_binaries() -> Option<PgBinaries> {
+    let path_entries = path_dirs();
+
+    // 1. Bare names on PATH (prefer siblings of initdb when present).
+    if let Some(initdb) = find_in_dirs("initdb", &path_entries) {
+        if let Some(parent) = initdb.parent() {
+            if let Some(bins) = binaries_in_dir(parent) {
+                return Some(bins);
+            }
+        }
+        if let (Some(pg_ctl), Some(createdb)) = (
+            find_in_dirs("pg_ctl", &path_entries),
+            find_in_dirs("createdb", &path_entries),
+        ) {
+            return Some(PgBinaries {
+                initdb,
+                pg_ctl,
+                createdb,
+            });
+        }
+    }
+
+    // 2. `pg_config --bindir` (pg_config on PATH or under common install paths).
+    let common_dirs = common_pg_bin_dirs();
+    let config_dirs = pg_config_bindirs(&path_entries, &common_dirs);
+    for dir in &config_dirs {
+        if let Some(bins) = binaries_in_dir(dir) {
+            return Some(bins);
+        }
+    }
+
+    // 3. Common install paths (highest version first).
+    for dir in &common_dirs {
+        if let Some(bins) = binaries_in_dir(dir) {
+            return Some(bins);
+        }
+    }
+
+    // 4. Fallback if binaries are split across candidate directories.
+    let all_dirs: Vec<PathBuf> = path_entries
+        .into_iter()
+        .chain(config_dirs)
+        .chain(common_dirs)
+        .collect();
+    Some(PgBinaries {
+        initdb: find_in_dirs("initdb", &all_dirs)?,
+        pg_ctl: find_in_dirs("pg_ctl", &all_dirs)?,
+        createdb: find_in_dirs("createdb", &all_dirs)?,
+    })
+}
+
 struct EphemeralPgCluster {
     root_dir: PathBuf,
     pgdata: PathBuf,
     socket_dir: PathBuf,
+    pg_ctl: PathBuf,
     user: String,
     dbname: String,
 }
 
 impl EphemeralPgCluster {
-    fn start(tag: &str) -> Self {
+    fn start(tag: &str, test_name: &str) -> Option<Self> {
+        let Some(bins) = find_pg_binaries() else {
+            eprintln!("skipping {test_name}: PostgreSQL initdb/pg_ctl/createdb not found");
+            return None;
+        };
+
         let seq = CLUSTER_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let root_dir = std::env::temp_dir().join(format!("qm-s1-pg-{tag}-{pid}-{seq}"));
@@ -51,7 +244,7 @@ impl EphemeralPgCluster {
             .unwrap_or_else(|| "tj".to_string());
         let dbname = format!("qm_s1_test_{seq}");
 
-        let init = Command::new("initdb")
+        let init = Command::new(&bins.initdb)
             .args([
                 "-D",
                 pgdata.to_str().unwrap(),
@@ -62,7 +255,7 @@ impl EphemeralPgCluster {
                 "--encoding=UTF8",
             ])
             .output()
-            .expect("spawn initdb");
+            .unwrap_or_else(|e| panic!("spawn initdb ({}): {e}", bins.initdb.display()));
         assert!(
             init.status.success(),
             "initdb failed: {}",
@@ -73,7 +266,7 @@ impl EphemeralPgCluster {
             "-k {} -h '' -F -c listen_addresses='' -c fsync=off -c synchronous_commit=off",
             socket_dir.display()
         );
-        let start = Command::new("pg_ctl")
+        let start = Command::new(&bins.pg_ctl)
             .args([
                 "-D",
                 pgdata.to_str().unwrap(),
@@ -85,7 +278,7 @@ impl EphemeralPgCluster {
                 "start",
             ])
             .output()
-            .expect("spawn pg_ctl start");
+            .unwrap_or_else(|e| panic!("spawn pg_ctl start ({}): {e}", bins.pg_ctl.display()));
         assert!(
             start.status.success(),
             "pg_ctl start failed: {}\nlog: {}",
@@ -93,23 +286,32 @@ impl EphemeralPgCluster {
             std::fs::read_to_string(&log_file).unwrap_or_default()
         );
 
-        let createdb = Command::new("createdb")
-            .args(["-h", socket_dir.to_str().unwrap(), "-U", &user, &dbname])
+        let cluster = Self {
+            root_dir,
+            pgdata,
+            socket_dir,
+            pg_ctl: bins.pg_ctl,
+            user,
+            dbname,
+        };
+
+        let createdb = Command::new(&bins.createdb)
+            .args([
+                "-h",
+                cluster.socket_dir.to_str().unwrap(),
+                "-U",
+                &cluster.user,
+                &cluster.dbname,
+            ])
             .output()
-            .expect("spawn createdb");
+            .unwrap_or_else(|e| panic!("spawn createdb ({}): {e}", bins.createdb.display()));
         assert!(
             createdb.status.success(),
             "createdb failed: {}",
             String::from_utf8_lossy(&createdb.stderr)
         );
 
-        Self {
-            root_dir,
-            pgdata,
-            socket_dir,
-            user,
-            dbname,
-        }
+        Some(cluster)
     }
 
     fn connect_config(&self) -> ConnectConfig {
@@ -136,7 +338,7 @@ impl EphemeralPgCluster {
 
 impl Drop for EphemeralPgCluster {
     fn drop(&mut self) {
-        let _ = Command::new("pg_ctl")
+        let _ = Command::new(&self.pg_ctl)
             .args([
                 "-D",
                 self.pgdata.to_str().unwrap(),
@@ -151,7 +353,12 @@ impl Drop for EphemeralPgCluster {
 
 #[tokio::test]
 async fn migration_0007_fresh_upgrade_from_v6_checksum_and_no_desk_foldback_table() {
-    let cluster = EphemeralPgCluster::start("mig0007");
+    let Some(cluster) = EphemeralPgCluster::start(
+        "mig0007",
+        "migration_0007_fresh_upgrade_from_v6_checksum_and_no_desk_foldback_table",
+    ) else {
+        return;
+    };
     let cfg = cluster.connect_config();
     let admin = cluster.admin_client().await;
 
@@ -243,7 +450,12 @@ async fn migration_0007_fresh_upgrade_from_v6_checksum_and_no_desk_foldback_tabl
 
 #[tokio::test]
 async fn assistant_store_idempotency_conflict_turns_carry_foldbacks_and_uncertain_reconcile() {
-    let cluster = EphemeralPgCluster::start("asst");
+    let Some(cluster) = EphemeralPgCluster::start(
+        "asst",
+        "assistant_store_idempotency_conflict_turns_carry_foldbacks_and_uncertain_reconcile",
+    ) else {
+        return;
+    };
     let cfg = cluster.connect_config();
 
     let unchecked = WriteStore::connect_unchecked(cfg.clone()).await.unwrap();
