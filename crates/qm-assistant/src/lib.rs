@@ -18,11 +18,14 @@
 pub mod connectors;
 pub mod context;
 pub mod draft_executor;
+pub mod notify;
 pub mod policy;
+pub mod probes;
 pub mod runner;
 pub mod runner_agy;
 pub mod runner_pi;
 pub mod turn_loop;
+pub mod watch_engine;
 
 pub use connectors::{
     is_forbidden_upstream, validate_allowed_upstream, CommandOutput, CommandRunner,
@@ -35,10 +38,20 @@ pub use connectors::{
 };
 pub use context::{AssembledContext, ContextAssembler, ContextInputs, SettledDecisionSummary};
 pub use draft_executor::{DraftExecutionResult, DraftExecutor, DraftReconcileResult};
+pub use notify::{
+    encrypt_web_push_aes128gcm, CurlWebPushTransport, DeliveryOutcome, DesktopNotifier,
+    NotificationDispatcher, NotificationDispatcherConfig, NotifyFlushReport,
+    PreparedWebPushRequest, VapidKeyPair, WebPushNotifier, WebPushTransport,
+};
 pub use policy::{
     detect_observed_external_write_tool, parse_draft_proposals, redact_json_secrets, DraftProposal,
     InterceptedToolCall, MalformedDraftProposal, ObservedExternalWriteFlag, ParsedDraftProposals,
     ToolPolicyInterceptor, DRAFT_PROPOSAL_FENCE_TAG,
+};
+pub use probes::{
+    CommandHttpTransport, CronRoutineProbe, GhPrProbe, GhReleaseProbe, GhRunProbe, GmailQueryProbe,
+    HttpProbe, HttpResponse, HttpTransport, LinearIssueProbe, ProbeRegistry, ProbeResult,
+    SlackThreadProbe, TaskStateProbe, WatchProbe,
 };
 pub use runner::{
     read_proc_start_time_ticks, redact_secrets, AssistantRunner, RunnerError, RunnerEvent,
@@ -48,4 +61,7 @@ pub use runner_agy::{AgyRunnerConfig, AgyStreamRunner};
 pub use runner_pi::{PiRpcRunner, PiRunnerConfig, DEFAULT_PI_EXCLUDED_TOOLS};
 pub use turn_loop::{
     AdmitMessageRequest, AdmitMessageResult, AssistantError, DeskStatus, TurnCoordinator,
+};
+pub use watch_engine::{
+    WatchControlHandle, WatchControlHint, WatchEngine, WatchEngineConfig, WatchPassReport,
 };

@@ -19,6 +19,10 @@
   document.querySelectorAll(".mobile-tabs .tab").forEach((btn) => {
     btn.addEventListener("click", () => {
       const tab = btn.getAttribute("data-tab");
+      if (tab === "watches") {
+        showWatchesPanel();
+        return;
+      }
       document.querySelector(".layout").setAttribute("data-active-tab", tab);
       document.querySelectorAll(".mobile-tabs .tab").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
@@ -215,8 +219,51 @@
     } catch (_) {}
   }
 
+  function formatCountdown(isoTs) {
+    if (!isoTs) return "—";
+    const diffSec = Math.round((Date.parse(isoTs) - Date.now()) / 1000);
+    if (Number.isNaN(diffSec)) return isoTs;
+    if (diffSec <= 0) return "due now";
+    if (diffSec < 60) return diffSec + "s";
+    if (diffSec < 3600) return Math.floor(diffSec / 60) + "m " + (diffSec % 60) + "s";
+    const h = Math.floor(diffSec / 3600);
+    const m = Math.floor((diffSec % 3600) / 60);
+    return h + "h " + m + "m";
+  }
+
+  function renderWatchesList(watches) {
+    const items = watches || [];
+    $("watches-count").textContent = String(items.length);
+    $("watches-list").innerHTML = items
+      .map((w) => {
+        const ttl = w.expires_at ? " · TTL " + formatCountdown(w.expires_at) : "";
+        return (
+          '<li data-watch="' + M.escapeHtml(w.watch_id) + '">' +
+          '<div class="badge-row">' +
+          '<span class="badge target">' + M.escapeHtml(w.probe_kind) + "</span>" +
+          '<span class="badge">' + M.escapeHtml(w.state) + "</span>" +
+          "</div>" +
+          "<strong>" + M.escapeHtml(w.label) + "</strong>" +
+          '<div class="item-meta">next ' + M.escapeHtml(formatCountdown(w.next_check_at)) + M.escapeHtml(ttl) + "</div>" +
+          "</li>"
+        );
+      })
+      .join("");
+    $("watches-list").querySelectorAll("li").forEach((li) => {
+      li.addEventListener("click", () => loadWatchDetail(li.getAttribute("data-watch")));
+    });
+  }
+
+  async function refreshWatches() {
+    try {
+      const watches = await apiJson("/v1/watches?limit=50");
+      renderWatchesList(watches);
+    } catch (_) {}
+  }
+
   function renderQueue(snap) {
     renderDraftsList(snap.pending_drafts || []);
+    renderWatchesList(snap.active_watches || []);
 
     const decs = snap.open_decisions || [];
     $("decisions-count").textContent = String(decs.length);
@@ -662,6 +709,321 @@
       submitChat();
     }
   });
+  async function showWatchesPanel() {
+    document.querySelector(".layout").setAttribute("data-active-tab", "detail");
+    const box = $("detail-body");
+    box.innerHTML = '<p class="muted">Loading watches &amp; routines…</p>';
+    try {
+      const watches = await apiJson("/v1/watches?include_terminal=true&limit=100");
+      renderWatchesList(watches.filter((w) => !["triggered", "expired", "canceled"].includes(w.state)));
+      const rows = watches
+        .map((w) => {
+          const isTerminal = ["triggered", "expired", "canceled"].includes(w.state);
+          const pauseOrResume = w.state === "paused"
+            ? '<button type="button" class="btn small secondary w-act" data-act="resume" data-id="' + M.escapeHtml(w.watch_id) + '">Resume</button>'
+            : '<button type="button" class="btn small secondary w-act" data-act="pause" data-id="' + M.escapeHtml(w.watch_id) + '">Pause</button>';
+          return (
+            '<div class="detail-card">' +
+            '<div class="badge-row">' +
+            '<span class="badge target">' + M.escapeHtml(w.probe_kind) + "</span>" +
+            '<span class="badge">' + M.escapeHtml(w.state) + "</span>" +
+            '<span class="badge">triggers: ' + w.trigger_count + (w.max_triggers != null ? "/" + w.max_triggers : "") + "</span>" +
+            "</div>" +
+            '<h3><a href="#" class="watch-open-link" data-id="' + M.escapeHtml(w.watch_id) + '">' + M.escapeHtml(w.label) + "</a></h3>" +
+            '<div class="item-meta">ID: ' + M.escapeHtml(w.watch_id) +
+            " · Next check: " + M.escapeHtml(formatCountdown(w.next_check_at)) +
+            (w.expires_at ? " · Expires: " + M.escapeHtml(formatCountdown(w.expires_at)) : "") +
+            (w.snoozed_until ? " · Snoozed until: " + M.escapeHtml(w.snoozed_until) : "") +
+            "</div>" +
+            (isTerminal ? "" :
+              '<div class="approve-bar">' +
+              '<button type="button" class="btn small primary w-act" data-act="check" data-id="' + M.escapeHtml(w.watch_id) + '">Force Check</button>' +
+              pauseOrResume +
+              '<button type="button" class="btn small danger w-act" data-act="cancel" data-id="' + M.escapeHtml(w.watch_id) + '">Cancel</button>' +
+              "</div>") +
+            "</div>"
+          );
+        })
+        .join("");
+
+      box.innerHTML =
+        '<div class="detail-card">' +
+        "<h3>Watches &amp; Routines</h3>" +
+        '<p class="muted">Active read-only probes and cron routines driven by LISTEN qm_events + min-heap deadlines.</p>' +
+        '<div class="watch-form">' +
+        '<input id="new-watch-label" class="draft-editor" placeholder="Label (e.g. PR #42 CI)">' +
+        '<div class="approve-bar">' +
+        '<select id="new-watch-kind" class="draft-editor" style="width:auto">' +
+        '<option value="gh_pr">gh_pr</option><option value="gh_run">gh_run</option><option value="gh_release">gh_release</option>' +
+        '<option value="slack_thread">slack_thread</option><option value="linear_issue">linear_issue</option>' +
+        '<option value="gmail_query">gmail_query</option><option value="http">http</option>' +
+        '<option value="task_state">task_state</option><option value="cron_routine">cron_routine</option>' +
+        "</select>" +
+        '<input id="new-watch-interval" class="draft-editor" style="width:90px" type="number" min="30" value="300" title="Interval seconds">' +
+        '<input id="new-watch-ttl" class="draft-editor" style="width:110px" placeholder="TTL (e.g. 2h)">' +
+        "</div>" +
+        '<textarea id="new-watch-spec" rows="3" class="draft-editor" placeholder=\'{"repo":"owner/repo","pr":42}\'></textarea>' +
+        '<div class="approve-bar"><button type="button" id="arm-watch-btn" class="btn primary">Arm Watch</button></div>' +
+        "</div></div>" +
+        (rows || '<p class="muted">No watches configured yet.</p>');
+
+      $("arm-watch-btn").addEventListener("click", async () => {
+        try {
+          const label = $("new-watch-label").value.trim();
+          const probe_kind = $("new-watch-kind").value;
+          const interval_secs = parseInt($("new-watch-interval").value, 10) || 300;
+          const expires_at = $("new-watch-ttl").value.trim() || null;
+          const probe_spec_json = JSON.parse($("new-watch-spec").value || "{}");
+          await apiJson("/v1/watches", {
+            method: "POST",
+            body: JSON.stringify({ label, probe_kind, probe_spec_json, interval_secs, expires_at })
+          });
+          showWatchesPanel();
+        } catch (e) {
+          alert("Arm watch failed: " + e.message);
+        }
+      });
+
+      box.querySelectorAll(".watch-open-link").forEach((a) => {
+        a.addEventListener("click", (e) => {
+          e.preventDefault();
+          loadWatchDetail(a.getAttribute("data-id"));
+        });
+      });
+
+      box.querySelectorAll(".w-act").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const id = btn.getAttribute("data-id");
+          const act = btn.getAttribute("data-act");
+          try {
+            await apiJson("/v1/watches/" + encodeURIComponent(id) + "/" + act, {
+              method: "POST",
+              body: "{}"
+            });
+            showWatchesPanel();
+          } catch (e) {
+            alert("Watch " + act + " failed: " + e.message);
+          }
+        });
+      });
+    } catch (e) {
+      box.innerHTML = '<div class="detail-card"><p class="muted">Error: ' + M.escapeHtml(e.message) + "</p></div>";
+    }
+  }
+
+  async function loadWatchDetail(watchId) {
+    document.querySelector(".layout").setAttribute("data-active-tab", "detail");
+    const box = $("detail-body");
+    box.innerHTML = '<p class="muted">Loading watch ' + M.escapeHtml(watchId) + "…</p>";
+    try {
+      const data = await apiJson("/v1/watches/" + encodeURIComponent(watchId));
+      const w = data.watch;
+      const evals = data.evaluations || [];
+      const evalHtml = evals.length === 0
+        ? '<p class="muted">No evaluations recorded yet.</p>'
+        : evals
+            .map((ev) => {
+              const artBtn = ev.artifact_id
+                ? ' <button type="button" class="badge receipt watch-art-btn" data-art="' + M.escapeHtml(ev.artifact_id) + '">' + M.escapeHtml(ev.artifact_id) + "</button>"
+                : "";
+              return (
+                '<div class="note-item">' +
+                '<div class="badge-row"><span class="badge">' + M.escapeHtml(ev.outcome) + "</span>" +
+                '<span class="muted">' + M.escapeHtml(ev.evaluated_at) + " (" + ev.duration_ms + "ms)</span>" +
+                artBtn + "</div>" +
+                '<pre class="draft-editor">' + M.escapeHtml(JSON.stringify(ev.evidence_json, null, 2)) + "</pre>" +
+                "</div>"
+              );
+            })
+            .join("");
+      const isTerminal = ["triggered", "expired", "canceled"].includes(w.state);
+      box.innerHTML =
+        '<div class="detail-card">' +
+        '<div class="badge-row">' +
+        '<span class="badge target">' + M.escapeHtml(w.probe_kind) + "</span>" +
+        '<span class="badge">' + M.escapeHtml(w.state) + "</span>" +
+        '<span class="badge">' + M.escapeHtml(w.on_trigger) + "</span>" +
+        "</div>" +
+        "<h3>" + M.escapeHtml(w.label) + "</h3>" +
+        '<div class="item-meta">ID: ' + M.escapeHtml(w.watch_id) +
+        " · Next: " + M.escapeHtml(formatCountdown(w.next_check_at)) + " (" + M.escapeHtml(w.next_check_at) + ")" +
+        (w.expires_at ? " · TTL: " + M.escapeHtml(formatCountdown(w.expires_at)) : "") +
+        "</div>" +
+        '<pre class="draft-editor">' + M.escapeHtml(JSON.stringify(w.probe_spec_json, null, 2)) + "</pre>" +
+        (isTerminal ? "" :
+          '<div class="approve-bar">' +
+          '<button type="button" id="wd-check" class="btn primary">Force Check</button>' +
+          (w.state === "paused"
+            ? '<button type="button" id="wd-resume" class="btn secondary">Resume</button>'
+            : '<button type="button" id="wd-pause" class="btn secondary">Pause</button>') +
+          '<button type="button" id="wd-cancel" class="btn danger">Cancel</button>' +
+          "</div>") +
+        '<pre id="watch-receipt-view" class="draft-editor hidden"></pre>' +
+        "</div>" +
+        '<div class="detail-card"><h3>Recent Evaluations</h3>' + evalHtml + "</div>";
+
+      if ($("wd-check")) {
+        $("wd-check").addEventListener("click", async () => {
+          try {
+            await apiJson("/v1/watches/" + encodeURIComponent(w.watch_id) + "/check", { method: "POST", body: "{}" });
+            loadWatchDetail(w.watch_id);
+            refreshWatches();
+          } catch (e) { alert("Check failed: " + e.message); }
+        });
+      }
+      if ($("wd-pause")) {
+        $("wd-pause").addEventListener("click", async () => {
+          await apiJson("/v1/watches/" + encodeURIComponent(w.watch_id) + "/pause", { method: "POST", body: "{}" });
+          loadWatchDetail(w.watch_id);
+          refreshWatches();
+        });
+      }
+      if ($("wd-resume")) {
+        $("wd-resume").addEventListener("click", async () => {
+          await apiJson("/v1/watches/" + encodeURIComponent(w.watch_id) + "/resume", { method: "POST", body: "{}" });
+          loadWatchDetail(w.watch_id);
+          refreshWatches();
+        });
+      }
+      if ($("wd-cancel")) {
+        $("wd-cancel").addEventListener("click", async () => {
+          await apiJson("/v1/watches/" + encodeURIComponent(w.watch_id) + "/cancel", { method: "POST", body: "{}" });
+          loadWatchDetail(w.watch_id);
+          refreshWatches();
+        });
+      }
+      box.querySelectorAll(".watch-art-btn").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            const art = await apiJson("/v1/artifacts/" + encodeURIComponent(btn.getAttribute("data-art")));
+            const pre = $("watch-receipt-view");
+            pre.classList.remove("hidden");
+            pre.textContent = JSON.stringify(art, null, 2);
+          } catch (e) { alert("Load receipt failed: " + e.message); }
+        });
+      });
+    } catch (e) {
+      box.innerHTML = '<div class="detail-card"><p class="muted">Error: ' + M.escapeHtml(e.message) + "</p></div>";
+    }
+  }
+
+  async function showSettingsPanel() {
+    document.querySelector(".layout").setAttribute("data-active-tab", "detail");
+    const box = $("detail-body");
+    box.innerHTML = '<p class="muted">Loading notification settings…</p>';
+    try {
+      const data = await apiJson("/v1/notifications?limit=25");
+      const subs = data.subscriptions || [];
+      const eps = data.episodes || [];
+      const vapidKey = data.vapid_public_key || "";
+      const qh = data.quiet_hours
+        ? data.quiet_hours.start + "–" + data.quiet_hours.end + " (" + data.quiet_hours.tz + ")"
+        : "Disabled";
+      const savedSubId = localStorage.getItem("qm_desk_push_sub_id") || "";
+
+      const subsHtml = subs.length === 0
+        ? '<p class="muted">No Web Push devices subscribed.</p>'
+        : subs
+            .map((s) =>
+              '<div class="note-item"><strong>' + M.escapeHtml(s.device_name) + "</strong> (" + M.escapeHtml(s.endpoint_host) + ") " +
+              '<button type="button" class="btn tiny danger unsub-btn" data-id="' + M.escapeHtml(s.sub_id) + '">Remove</button></div>'
+            )
+            .join("");
+
+      const epsHtml = eps.length === 0
+        ? '<p class="muted">No notification episodes recorded.</p>'
+        : eps
+            .map((ep) =>
+              '<div class="note-item"><span class="badge">' + M.escapeHtml(ep.state) + "</span> " +
+              '<span class="badge">' + M.escapeHtml(ep.category) + "</span> " +
+              "<strong>" + M.escapeHtml(ep.title) + "</strong>" +
+              '<div class="item-meta">' + M.escapeHtml(ep.episode_id) + " · attempts=" + ep.attempts + " · " + M.escapeHtml(ep.created_at) + "</div></div>"
+            )
+            .join("");
+
+      box.innerHTML =
+        '<div class="detail-card">' +
+        "<h3>Settings &amp; Push Notifications</h3>" +
+        '<p class="muted">Quiet Hours: <strong>' + M.escapeHtml(qh) + "</strong></p>" +
+        '<label class="toggle" style="margin:8px 0">' +
+        '<input type="checkbox" id="push-opt-in-toggle"' + (savedSubId ? " checked" : "") + ">" +
+        "<span>Enable Web Push notifications on this device</span>" +
+        "</label>" +
+        '<div class="approve-bar">' +
+        '<button type="button" id="test-notify-btn" class="btn secondary">Send Test Notification</button>' +
+        "</div>" +
+        (vapidKey ? "" : '<p class="muted">Server VAPID key not configured yet; desktop notify-send remains available.</p>') +
+        "</div>" +
+        '<div class="detail-card"><h3>Subscribed Devices</h3>' + subsHtml + "</div>" +
+        '<div class="detail-card"><h3>Recent Notification Episodes</h3>' + epsHtml + "</div>";
+
+      $("push-opt-in-toggle").addEventListener("change", async (e) => {
+        const enabled = e.target.checked;
+        try {
+          if (enabled) {
+            if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
+              throw new Error("Web Push is not supported in this browser");
+            }
+            if (!vapidKey) {
+              throw new Error("Server VAPID public key is not configured");
+            }
+            const perm = await Notification.requestPermission();
+            if (perm !== "granted") throw new Error("Notification permission denied");
+            const reg = await navigator.serviceWorker.register("/desk/sw.js", { scope: "/desk" });
+            const sub = await reg.pushManager.subscribe({
+              userVisibleOnly: true,
+              applicationServerKey: new Uint8Array(b64urlToBuf(vapidKey))
+            });
+            const subJson = sub.toJSON();
+            const created = await apiJson("/v1/push/subscribe", {
+              method: "POST",
+              body: JSON.stringify({
+                device_name: navigator.platform || "desk-pwa",
+                endpoint: subJson.endpoint,
+                keys: subJson.keys
+              })
+            });
+            localStorage.setItem("qm_desk_push_sub_id", created.sub_id);
+          } else {
+            const existingId = localStorage.getItem("qm_desk_push_sub_id");
+            if (existingId) {
+              await apiJson("/v1/push/subscribe/" + encodeURIComponent(existingId), { method: "DELETE" });
+              localStorage.removeItem("qm_desk_push_sub_id");
+            }
+          }
+          showSettingsPanel();
+        } catch (err) {
+          e.target.checked = !enabled;
+          alert("Push toggle failed: " + err.message);
+        }
+      });
+
+      $("test-notify-btn").addEventListener("click", async () => {
+        try {
+          await apiJson("/v1/notifications/test", { method: "POST", body: "{}" });
+          showSettingsPanel();
+        } catch (err) {
+          alert("Test notification failed: " + err.message);
+        }
+      });
+
+      box.querySelectorAll(".unsub-btn").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const sid = btn.getAttribute("data-id");
+          await apiJson("/v1/push/subscribe/" + encodeURIComponent(sid), { method: "DELETE" });
+          if (localStorage.getItem("qm_desk_push_sub_id") === sid) {
+            localStorage.removeItem("qm_desk_push_sub_id");
+          }
+          showSettingsPanel();
+        });
+      });
+    } catch (e) {
+      box.innerHTML = '<div class="detail-card"><p class="muted">Error: ' + M.escapeHtml(e.message) + "</p></div>";
+    }
+  }
+
+  $("watches-tab-btn").addEventListener("click", () => showWatchesPanel());
+  $("settings-btn").addEventListener("click", () => showSettingsPanel());
   $("passkey-btn").addEventListener("click", () => showPasskeyPanel());
   $("rotate-btn").addEventListener("click", async () => {
     try {

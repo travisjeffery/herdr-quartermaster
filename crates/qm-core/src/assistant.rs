@@ -1765,6 +1765,22 @@ pub struct AssistantConfig {
     pub gws_bin: String,
     #[serde(default = "default_gh_bin")]
     pub gh_bin: String,
+    #[serde(default = "default_watch_concurrency")]
+    pub watch_concurrency: usize,
+    #[serde(default = "default_watch_probe_timeout_secs")]
+    pub watch_probe_timeout_secs: u64,
+    #[serde(default = "default_notify_cooldown_secs")]
+    pub notify_cooldown_secs: u64,
+    #[serde(default)]
+    pub quiet_hours: Option<crate::watches::QuietHoursConfig>,
+    #[serde(default = "default_notify_send_bin")]
+    pub notify_send_bin: String,
+    #[serde(default)]
+    pub vapid_public_key: Option<String>,
+    #[serde(default)]
+    pub vapid_private_key_file: Option<String>,
+    #[serde(default)]
+    pub vapid_subject: Option<String>,
 }
 
 fn default_passkey_threshold() -> u8 {
@@ -1795,6 +1811,22 @@ fn default_gh_bin() -> String {
     "gh".to_string()
 }
 
+fn default_watch_concurrency() -> usize {
+    crate::watches::DEFAULT_WATCH_CONCURRENCY
+}
+
+fn default_watch_probe_timeout_secs() -> u64 {
+    crate::watches::DEFAULT_WATCH_PROBE_TIMEOUT_SECS
+}
+
+fn default_notify_cooldown_secs() -> u64 {
+    crate::watches::DEFAULT_NOTIFY_COOLDOWN_SECS
+}
+
+fn default_notify_send_bin() -> String {
+    "notify-send".to_string()
+}
+
 impl Default for AssistantConfig {
     fn default() -> Self {
         Self {
@@ -1817,6 +1849,14 @@ impl Default for AssistantConfig {
             email_adapter: default_email_adapter(),
             gws_bin: default_gws_bin(),
             gh_bin: default_gh_bin(),
+            watch_concurrency: default_watch_concurrency(),
+            watch_probe_timeout_secs: default_watch_probe_timeout_secs(),
+            notify_cooldown_secs: default_notify_cooldown_secs(),
+            quiet_hours: None,
+            notify_send_bin: default_notify_send_bin(),
+            vapid_public_key: None,
+            vapid_private_key_file: None,
+            vapid_subject: None,
         }
     }
 }

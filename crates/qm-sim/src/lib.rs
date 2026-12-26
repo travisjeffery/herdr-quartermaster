@@ -15,6 +15,7 @@ pub mod herdr;
 pub mod ids;
 pub mod rng;
 pub mod store;
+pub mod watch_world;
 pub mod world;
 
 pub use assistant_world::{SimAssistantAction, SimAssistantWorld};
@@ -28,4 +29,5 @@ pub use store::{
     SimCleanupProj, SimDispatch, SimEvent, SimReviewLoop, SimReviewRound, SimStore, SimTask,
     SimVerificationProj,
 };
+pub use watch_world::{SimAutomatedWake, SimDeliveredNotification, SimWatchAction, SimWatchWorld};
 pub use world::{SimAction, SimWorld};

@@ -137,6 +137,9 @@ body { display: flex; flex-direction: column; overflow: hidden; }
 }
 .btn.danger { background: var(--danger); color: #200505; }
 .btn.ok { background: var(--ok); color: #042116; }
+.watch-open-link { color: var(--text); text-decoration: none; }
+.watch-open-link:hover { color: var(--accent); text-decoration: underline; }
+.watch-form { margin-top: 8px; }
 
 @media (max-width: 900px) {
   .mobile-tabs { display: flex; }

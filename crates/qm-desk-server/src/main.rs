@@ -10,10 +10,14 @@ use std::sync::Arc;
 use axum::extract::Request;
 use clap::Parser;
 use qm_assistant::{
-    AgyRunnerConfig, AgyStreamRunner, AssistantRunner, ConnectorRegistry, DraftExecutor,
-    DryRunEmailAdapter, EmailAdapter, GithubConnector, GithubConnectorConfig, GmailConnector,
-    GwsEmailAdapter, GwsEmailConfig, LinearConnector, McpMuxClient, McpMuxConfig, NotionConnector,
-    PiRpcRunner, PiRunnerConfig, SlackConnector, ToolPolicyInterceptor, TurnCoordinator,
+    AgyRunnerConfig, AgyStreamRunner, AssistantRunner, CommandHttpTransport, ConnectorRegistry,
+    CronRoutineProbe, CurlWebPushTransport, DesktopNotifier, DraftExecutor, DryRunEmailAdapter,
+    EmailAdapter, GhPrProbe, GhReleaseProbe, GhRunProbe, GithubConnector, GithubConnectorConfig,
+    GmailConnector, GmailQueryProbe, GwsEmailAdapter, GwsEmailConfig, HttpProbe, LinearConnector,
+    LinearIssueProbe, McpMuxClient, McpMuxConfig, NotificationDispatcher,
+    NotificationDispatcherConfig, NotionConnector, PiRpcRunner, PiRunnerConfig, ProbeRegistry,
+    SlackConnector, SlackThreadProbe, TaskStateProbe, ToolPolicyInterceptor, TurnCoordinator,
+    VapidKeyPair, WatchEngine, WatchEngineConfig, WebPushNotifier,
 };
 use qm_core::{RunnerKind, DEFAULT_DESK_BIND};
 use qm_desk_server::{
@@ -205,10 +209,73 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     );
     let herdr_socket_path = qm_cfg.herdr_socket.as_deref().map(PathBuf::from);
 
+    // Build Sprint 3 read-only probe registry (reusing allowlisted mcp-mux client; admitter refused).
+    let mut probes = ProbeRegistry::new();
+    probes.register(Arc::new(GhPrProbe::new(asst_cfg.gh_bin.clone())));
+    probes.register(Arc::new(GhRunProbe::new(asst_cfg.gh_bin.clone())));
+    probes.register(Arc::new(GhReleaseProbe::new(asst_cfg.gh_bin.clone())));
+    probes.register(Arc::new(SlackThreadProbe::new(Arc::clone(&mcp_client))));
+    probes.register(Arc::new(LinearIssueProbe::new(Arc::clone(&mcp_client))));
+    probes.register(Arc::new(GmailQueryProbe::new(asst_cfg.gws_bin.clone())));
+    probes.register(Arc::new(HttpProbe::new(Arc::new(
+        CommandHttpTransport::default(),
+    ))));
+    probes.register(Arc::new(TaskStateProbe::new(writer.clone())));
+    probes.register(Arc::new(CronRoutineProbe));
+
+    // Build coalesced desktop + Web Push notifier.
+    let vapid_subject = asst_cfg
+        .vapid_subject
+        .clone()
+        .unwrap_or_else(|| format!("mailto:desk@{}", asst_cfg.webauthn_rp_id));
+    let vapid = asst_cfg
+        .vapid_private_key_file
+        .as_deref()
+        .and_then(|p| VapidKeyPair::from_pem_file(&PathBuf::from(p), vapid_subject.clone()).ok());
+    let desktop_notifier = DesktopNotifier::new(
+        asst_cfg.notify_send_bin.clone(),
+        asst_cfg.webauthn_rp_origin.clone(),
+    );
+    let web_push_notifier = WebPushNotifier::new(vapid, Arc::new(CurlWebPushTransport::default()));
+    let notifier = Arc::new(NotificationDispatcher::new(
+        writer.clone(),
+        desktop_notifier,
+        web_push_notifier,
+        NotificationDispatcherConfig {
+            cooldown_secs: asst_cfg.notify_cooldown_secs,
+            quiet_hours: asst_cfg.quiet_hours.clone(),
+            ..Default::default()
+        },
+    ));
+
+    // Build & spawn unified Watch/Routine/Ingress control loop under the single-supervisor lock.
+    let watch_engine = Arc::new(WatchEngine::new(
+        writer.clone(),
+        Arc::new(probes),
+        Arc::clone(&notifier),
+        Arc::clone(&coordinator),
+        WatchEngineConfig {
+            concurrency: asst_cfg.watch_concurrency,
+            probe_timeout: std::time::Duration::from_secs(asst_cfg.watch_probe_timeout_secs),
+            ..Default::default()
+        },
+    ));
+    let (watch_control, watch_control_rx) = WatchEngine::control_channel();
+    let (watch_shutdown_tx, watch_shutdown_rx) = tokio::sync::watch::channel(false);
+    let watch_loop_handle = {
+        let engine = Arc::clone(&watch_engine);
+        tokio::spawn(async move {
+            engine.run_loop(watch_control_rx, watch_shutdown_rx).await;
+        })
+    };
+
     let app = build_router(AppState {
         coordinator,
         draft_executor,
         passkeys,
+        watch_engine: Some(watch_engine),
+        watch_control: Some(watch_control),
+        notifier: Some(notifier),
         reader,
         writer,
         auth,
@@ -251,6 +318,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     .with_graceful_shutdown(shutdown_signal())
     .await;
 
+    let _ = watch_shutdown_tx.send(true);
+    let _ = watch_loop_handle.await;
     unix_handle.abort();
     let _ = std::fs::remove_file(&socket_path);
     supervisor_lock.release().await;

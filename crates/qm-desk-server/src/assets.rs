@@ -4,6 +4,7 @@ pub const INDEX_HTML_TEMPLATE: &str = include_str!("../web/index.html");
 pub const APP_CSS: &str = include_str!("../web/app.css");
 pub const MODEL_JS: &str = include_str!("../web/model.js");
 pub const APP_JS: &str = include_str!("../web/app.js");
+pub const SW_JS: &str = include_str!("../web/sw.js");
 pub const MANIFEST_JSON: &str = include_str!("../web/manifest.webmanifest");
 pub const ICON_SVG: &str = include_str!("../web/icon.svg");
 
@@ -24,6 +25,7 @@ pub fn build_csp_header(nonce: &str) -> String {
     format!(
         "default-src 'none'; \
          script-src 'nonce-{nonce}'; \
+         worker-src 'self'; \
          style-src 'nonce-{nonce}'; \
          img-src 'self' data:; \
          connect-src 'self'; \

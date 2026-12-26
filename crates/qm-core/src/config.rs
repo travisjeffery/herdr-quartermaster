@@ -119,6 +119,22 @@ pub struct AssistantSection {
     pub gws_bin: Option<String>,
     #[serde(default)]
     pub gh_bin: Option<String>,
+    #[serde(default)]
+    pub watch_concurrency: Option<usize>,
+    #[serde(default)]
+    pub watch_probe_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub notify_cooldown_secs: Option<u64>,
+    #[serde(default)]
+    pub quiet_hours: Option<crate::watches::QuietHoursConfig>,
+    #[serde(default)]
+    pub notify_send_bin: Option<String>,
+    #[serde(default)]
+    pub vapid_public_key: Option<String>,
+    #[serde(default)]
+    pub vapid_private_key_file: Option<String>,
+    #[serde(default)]
+    pub vapid_subject: Option<String>,
 }
 
 /// One deterministic pre-review command gate configured under
@@ -638,6 +654,52 @@ impl QmConfig {
             }
             if let Some(gh) = a.gh_bin.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 cfg.gh_bin = gh.to_string();
+            }
+            if let Some(wc) = a.watch_concurrency {
+                cfg.watch_concurrency = wc.clamp(1, crate::watches::MAX_WATCH_CONCURRENCY);
+            }
+            if let Some(wt) = a.watch_probe_timeout_secs {
+                cfg.watch_probe_timeout_secs =
+                    wt.clamp(1, crate::watches::MAX_WATCH_PROBE_TIMEOUT_SECS);
+            }
+            if let Some(cd) = a.notify_cooldown_secs {
+                cfg.notify_cooldown_secs = cd;
+            }
+            if let Some(ref qh) = a.quiet_hours {
+                qh.validate()?;
+                cfg.quiet_hours = Some(qh.clone());
+            }
+            if let Some(nb) = a
+                .notify_send_bin
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cfg.notify_send_bin = nb.to_string();
+            }
+            if let Some(vpub) = a
+                .vapid_public_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cfg.vapid_public_key = Some(vpub.to_string());
+            }
+            if let Some(vpriv) = a
+                .vapid_private_key_file
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cfg.vapid_private_key_file = Some(vpriv.to_string());
+            }
+            if let Some(vsub) = a
+                .vapid_subject
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cfg.vapid_subject = Some(vsub.to_string());
             }
         }
         if let Some(d) = &self.desk {

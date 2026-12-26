@@ -10,15 +10,23 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware;
 use axum::response::sse::{Event, Sse};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::stream::Stream;
-use qm_assistant::{AdmitMessageRequest, AssistantError, DraftExecutor, TurnCoordinator};
-use qm_core::{
-    AnswerDecisionInput, DraftConnector, DraftReconcileOutcome, DraftState, InputMode, InputSource,
-    ReconcileAction, ReplyToRef, SessionRole, StreamCursor, DEFAULT_STREAM_CATCHUP_LIMIT,
+use qm_assistant::{
+    AdmitMessageRequest, AssistantError, DraftExecutor, NotificationDispatcher, TurnCoordinator,
+    WatchControlHandle, WatchEngine,
 };
-use qm_store::{ApproveDraftInput, DraftListFilter, EditDraftInput, Store, StoreError, WriteStore};
+use qm_core::{
+    parse_timestamp_or_duration, AnswerDecisionInput, DraftConnector, DraftReconcileOutcome,
+    DraftState, InputMode, InputSource, NotificationState, PushSubscriptionSummary,
+    ReconcileAction, ReplyToRef, SessionRole, StreamCursor, WakeWindow, WatchOnTrigger,
+    WatchProbeKind, WatchState, DEFAULT_STREAM_CATCHUP_LIMIT, DEFAULT_WATCH_INTERVAL_SECS,
+};
+use qm_store::{
+    ApproveDraftInput, CreateWatchInput, DraftListFilter, EditDraftInput, Store, StoreError,
+    UpsertPushSubscriptionInput, WatchListFilter, WriteStore,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
@@ -26,7 +34,7 @@ use tower_http::limit::RequestBodyLimitLayer;
 
 use crate::assets::{
     build_csp_header, generate_csp_nonce, render_index_html, APP_CSS, APP_JS, ICON_SVG,
-    MANIFEST_JSON, MODEL_JS,
+    MANIFEST_JSON, MODEL_JS, SW_JS,
 };
 use crate::auth::{tailscale_auth_middleware, AuthConfig, TailscalePeer};
 use crate::webauthn::{PasskeyError, PasskeyManager};
@@ -54,6 +62,9 @@ pub struct AppState {
     pub coordinator: Arc<TurnCoordinator>,
     pub draft_executor: Arc<DraftExecutor>,
     pub passkeys: Arc<PasskeyManager>,
+    pub watch_engine: Option<Arc<WatchEngine>>,
+    pub watch_control: Option<WatchControlHandle>,
+    pub notifier: Option<Arc<NotificationDispatcher>>,
     pub reader: Store,
     pub writer: WriteStore,
     pub auth: Arc<AuthConfig>,
@@ -68,6 +79,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/desk/app.css", get(get_app_css))
         .route("/desk/model.js", get(get_model_js))
         .route("/desk/app.js", get(get_app_js))
+        .route("/desk/sw.js", get(get_sw_js))
         .route("/desk/manifest.webmanifest", get(get_manifest))
         .route("/desk/icon.svg", get(get_icon_svg))
         .route("/desk/status", get(get_status))
@@ -96,6 +108,16 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/drafts/{id}/reject", post(post_draft_reject))
         .route("/v1/drafts/{id}/reconcile", post(post_draft_reconcile))
         .route("/v1/artifacts/{id}", get(get_artifact))
+        .route("/v1/watches", get(get_watches).post(post_watch))
+        .route("/v1/watches/{id}", get(get_watch_detail))
+        .route("/v1/watches/{id}/check", post(post_watch_check))
+        .route("/v1/watches/{id}/pause", post(post_watch_pause))
+        .route("/v1/watches/{id}/resume", post(post_watch_resume))
+        .route("/v1/watches/{id}/cancel", post(post_watch_cancel))
+        .route("/v1/notifications", get(get_notifications))
+        .route("/v1/notifications/test", post(post_notifications_test))
+        .route("/v1/push/subscribe", post(post_push_subscribe))
+        .route("/v1/push/subscribe/{id}", delete(delete_push_subscribe))
         .layer(RequestBodyLimitLayer::new(MAX_REQUEST_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             auth_cfg,
@@ -196,6 +218,25 @@ async fn get_app_js() -> Response {
     static_asset("application/javascript; charset=utf-8", APP_JS)
 }
 
+async fn get_sw_js() -> Response {
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (
+                header::HeaderName::from_static("service-worker-allowed"),
+                "/desk",
+            ),
+        ],
+        SW_JS,
+    )
+        .into_response()
+}
+
 async fn get_manifest() -> Response {
     static_asset("application/manifest+json; charset=utf-8", MANIFEST_JSON)
 }
@@ -271,6 +312,15 @@ async fn get_snapshot(State(state): State<AppState>, Query(q): Query<SnapshotQue
             v
         })
         .collect();
+    let active_watches = state
+        .reader
+        .list_watches(&WatchListFilter {
+            include_terminal: false,
+            limit: 50,
+            ..Default::default()
+        })
+        .await
+        .unwrap_or_default();
 
     (
         StatusCode::OK,
@@ -283,6 +333,7 @@ async fn get_snapshot(State(state): State<AppState>, Query(q): Query<SnapshotQue
             "events": snap.events,
             "uncertain_inputs": snap.uncertain_inputs,
             "pending_drafts": pending_drafts_view,
+            "active_watches": active_watches,
             "ready_tasks": ready_tasks,
             "active_workers": active_workers,
             "open_decisions": open_decisions,
@@ -1205,4 +1256,431 @@ fn resolve_operator_actor(explicit: &str, peer: Option<&TailscalePeer>) -> Strin
         }
     }
     "operator".to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Sprint 3: Watches & Routines API (`/v1/watches*`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct WatchesQuery {
+    state: Option<String>,
+    probe_kind: Option<String>,
+    include_terminal: Option<bool>,
+    limit: Option<i64>,
+}
+
+async fn get_watches(State(state): State<AppState>, Query(q): Query<WatchesQuery>) -> Response {
+    let parsed_state = match q.state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => match WatchState::parse(raw) {
+            Ok(s) => Some(s),
+            Err(e) => return error_response(StatusCode::BAD_REQUEST, e.to_string()),
+        },
+        None => None,
+    };
+    let parsed_kind = match q
+        .probe_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match WatchProbeKind::parse(raw) {
+            Ok(k) => Some(k),
+            Err(e) => return error_response(StatusCode::BAD_REQUEST, e.to_string()),
+        },
+        None => None,
+    };
+    let filter = WatchListFilter {
+        state: parsed_state,
+        probe_kind: parsed_kind,
+        include_terminal: q.include_terminal.unwrap_or(false),
+        limit: q.limit.unwrap_or(100),
+    };
+    match state.reader.list_watches(&filter).await {
+        Ok(list) => (StatusCode::OK, Json(list)).into_response(),
+        Err(e) => map_store_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateWatchBody {
+    label: String,
+    probe_kind: String,
+    probe_spec_json: Value,
+    #[serde(default)]
+    on_trigger: Option<String>,
+    #[serde(default)]
+    interval_secs: Option<i32>,
+    #[serde(default)]
+    max_triggers: Option<i32>,
+    #[serde(default)]
+    wake_window: Option<WakeWindow>,
+    #[serde(default)]
+    initial_cursor: Option<Value>,
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    source_turn_id: Option<String>,
+    #[serde(default)]
+    root_correlation_id: Option<String>,
+    #[serde(default)]
+    expires_at: Option<String>,
+}
+
+async fn post_watch(
+    State(state): State<AppState>,
+    peer: Option<Extension<TailscalePeer>>,
+    Json(body): Json<CreateWatchBody>,
+) -> Response {
+    let probe_kind = match WatchProbeKind::parse(&body.probe_kind) {
+        Ok(k) => k,
+        Err(e) => return error_response(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let on_trigger = match body
+        .on_trigger
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match WatchOnTrigger::parse(raw) {
+            Ok(o) => o,
+            Err(e) => return error_response(StatusCode::BAD_REQUEST, e.to_string()),
+        },
+        None => WatchOnTrigger::WakeAssistant,
+    };
+    let now = std::time::SystemTime::now();
+    let expires_at = match body
+        .expires_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match parse_timestamp_or_duration(raw, now) {
+            Ok(ts) => Some(ts),
+            Err(e) => return error_response(StatusCode::BAD_REQUEST, e),
+        },
+        None => None,
+    };
+    let actor = resolve_operator_actor("", peer.as_ref().map(|p| &p.0));
+
+    match state
+        .writer
+        .arm_watch(&CreateWatchInput {
+            label: body.label,
+            probe_kind,
+            probe_spec_json: body.probe_spec_json,
+            on_trigger,
+            interval_secs: body.interval_secs.unwrap_or(DEFAULT_WATCH_INTERVAL_SECS),
+            max_triggers: body.max_triggers,
+            wake_window: body.wake_window,
+            initial_cursor: body.initial_cursor,
+            task_id: body.task_id,
+            source_turn_id: body.source_turn_id,
+            root_correlation_id: body.root_correlation_id.unwrap_or_default(),
+            next_check_at: None,
+            expires_at,
+            actor,
+            now: Some(now),
+        })
+        .await
+    {
+        Ok(watch) => {
+            if let Some(ctrl) = &state.watch_control {
+                ctrl.wake_now();
+            }
+            (StatusCode::CREATED, Json(watch)).into_response()
+        }
+        Err(e) => map_store_err(e),
+    }
+}
+
+async fn get_watch_detail(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let watch = match state.reader.get_watch(&id).await {
+        Ok(w) => w,
+        Err(e) => return map_store_err(e),
+    };
+    let evaluations = state
+        .reader
+        .list_watch_evaluations(&watch.watch_id, 20)
+        .await
+        .unwrap_or_default();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "watch": watch,
+            "evaluations": evaluations,
+        })),
+    )
+        .into_response()
+}
+
+async fn post_watch_check(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    if let Some(ctrl) = &state.watch_control {
+        match ctrl.force_check(id.clone()).await {
+            Ok(res) => {
+                return (
+                    StatusCode::OK,
+                    Json(json!({
+                        "watch": res.watch,
+                        "evaluation": res.evaluation,
+                        "emit_trigger": res.emit_trigger,
+                        "trigger_event_id": res.trigger_event_id,
+                    })),
+                )
+                    .into_response();
+            }
+            Err(e) => return error_response(StatusCode::CONFLICT, e),
+        }
+    }
+    if let Some(engine) = &state.watch_engine {
+        match engine.force_check_watch(&id).await {
+            Ok(res) => {
+                return (
+                    StatusCode::OK,
+                    Json(json!({
+                        "watch": res.watch,
+                        "evaluation": res.evaluation,
+                        "emit_trigger": res.emit_trigger,
+                        "trigger_event_id": res.trigger_event_id,
+                    })),
+                )
+                    .into_response();
+            }
+            Err(e) => return error_response(StatusCode::CONFLICT, e),
+        }
+    }
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "watch engine is not configured on this server",
+    )
+}
+
+async fn post_watch_pause(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    peer: Option<Extension<TailscalePeer>>,
+) -> Response {
+    let actor = resolve_operator_actor("", peer.as_ref().map(|p| &p.0));
+    match state.writer.pause_watch(&id, &actor, None).await {
+        Ok(w) => (StatusCode::OK, Json(w)).into_response(),
+        Err(e) => map_store_err(e),
+    }
+}
+
+async fn post_watch_resume(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    peer: Option<Extension<TailscalePeer>>,
+) -> Response {
+    let actor = resolve_operator_actor("", peer.as_ref().map(|p| &p.0));
+    match state.writer.resume_watch(&id, None, &actor, None).await {
+        Ok(w) => {
+            if let Some(ctrl) = &state.watch_control {
+                ctrl.wake_now();
+            }
+            (StatusCode::OK, Json(w)).into_response()
+        }
+        Err(e) => map_store_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct CancelWatchBody {
+    #[serde(default)]
+    reason: String,
+}
+
+async fn post_watch_cancel(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    peer: Option<Extension<TailscalePeer>>,
+    body: Option<Json<CancelWatchBody>>,
+) -> Response {
+    let actor = resolve_operator_actor("", peer.as_ref().map(|p| &p.0));
+    let reason = body.map(|b| b.0.reason).unwrap_or_default();
+    match state.writer.cancel_watch(&id, &reason, &actor, None).await {
+        Ok(w) => (StatusCode::OK, Json(w)).into_response(),
+        Err(e) => map_store_err(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sprint 3: Coalesced Notifications & Web Push API (`/v1/notifications`, `/v1/push/*`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct NotificationsQuery {
+    state: Option<String>,
+    limit: Option<i64>,
+}
+
+async fn get_notifications(
+    State(state): State<AppState>,
+    Query(q): Query<NotificationsQuery>,
+) -> Response {
+    let parsed_state = match q.state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => match NotificationState::parse(raw) {
+            Ok(s) => Some(s),
+            Err(e) => return error_response(StatusCode::BAD_REQUEST, e.to_string()),
+        },
+        None => None,
+    };
+    let episodes = match state
+        .reader
+        .list_notifications(parsed_state, q.limit.unwrap_or(50))
+        .await
+    {
+        Ok(list) => list,
+        Err(e) => return map_store_err(e),
+    };
+    let subs: Vec<PushSubscriptionSummary> = state
+        .reader
+        .list_push_subscriptions()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(PushSubscriptionSummary::from)
+        .collect();
+    let vapid_public_key = state
+        .notifier
+        .as_ref()
+        .and_then(|n| n.vapid_public_key())
+        .map(ToString::to_string);
+    let quiet_hours = state
+        .notifier
+        .as_ref()
+        .and_then(|n| n.quiet_hours())
+        .cloned();
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "episodes": episodes,
+            "subscriptions": subs,
+            "vapid_public_key": vapid_public_key,
+            "quiet_hours": quiet_hours,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct PushSubscribeBody {
+    #[serde(default)]
+    device_name: String,
+    endpoint: String,
+    #[serde(default)]
+    p256dh: String,
+    #[serde(default)]
+    auth_secret: String,
+    #[serde(default)]
+    keys: Option<PushSubscribeKeys>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PushSubscribeKeys {
+    #[serde(default)]
+    p256dh: String,
+    #[serde(default)]
+    auth: String,
+}
+
+async fn post_push_subscribe(
+    State(state): State<AppState>,
+    peer: Option<Extension<TailscalePeer>>,
+    Json(body): Json<PushSubscribeBody>,
+) -> Response {
+    let device_name = if body.device_name.trim().is_empty() {
+        peer.as_ref()
+            .map(|p| p.0.device_name.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "desk-pwa".to_string())
+    } else {
+        body.device_name
+    };
+    let p256dh = if !body.p256dh.trim().is_empty() {
+        body.p256dh
+    } else {
+        body.keys
+            .as_ref()
+            .map(|k| k.p256dh.clone())
+            .unwrap_or_default()
+    };
+    let auth_secret = if !body.auth_secret.trim().is_empty() {
+        body.auth_secret
+    } else {
+        body.keys
+            .as_ref()
+            .map(|k| k.auth.clone())
+            .unwrap_or_default()
+    };
+
+    match state
+        .writer
+        .upsert_push_subscription(&UpsertPushSubscriptionInput {
+            device_name,
+            endpoint: body.endpoint,
+            p256dh,
+            auth_secret,
+            now: None,
+        })
+        .await
+    {
+        Ok(sub) => {
+            // Never return p256dh/auth_secret in HTTP response!
+            let summary = PushSubscriptionSummary::from(&sub);
+            (StatusCode::CREATED, Json(summary)).into_response()
+        }
+        Err(e) => map_store_err(e),
+    }
+}
+
+async fn delete_push_subscribe(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.writer.delete_push_subscription(&id).await {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(json!({ "deleted": true, "sub_id": id })),
+        )
+            .into_response(),
+        Ok(false) => error_response(
+            StatusCode::NOT_FOUND,
+            format!("subscription {id} not found"),
+        ),
+        Err(e) => map_store_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct TestNotificationBody {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    body: String,
+}
+
+async fn post_notifications_test(
+    State(state): State<AppState>,
+    body: Option<Json<TestNotificationBody>>,
+) -> Response {
+    let Some(notifier) = &state.notifier else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "notification dispatcher is not configured",
+        );
+    };
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let title = if req.title.trim().is_empty() {
+        "Quartermaster Desk Test"
+    } else {
+        req.title.trim()
+    };
+    let msg = if req.body.trim().is_empty() {
+        "Push & desktop notifications are active."
+    } else {
+        req.body.trim()
+    };
+    match notifier.dispatch_test(title, msg).await {
+        Ok(ep) => (StatusCode::OK, Json(ep)).into_response(),
+        Err(e) => map_store_err(e),
+    }
 }

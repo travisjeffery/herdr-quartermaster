@@ -30,6 +30,7 @@ pub mod submit;
 pub mod telemetry;
 pub mod time;
 pub mod trace;
+pub mod watches;
 
 pub use assistant::{
     admit_input, compute_input_payload_sha256, is_valid_input_id, is_valid_stream_id,
@@ -245,4 +246,25 @@ pub use trace::{
     render_trace_jsonl, render_trace_otel_json, replay_task_metrics, AgentModelRoi,
     ReplayEvalReport, RepoEvalSummary, SpanStatus, TaskReplayMetrics, TaskTrace, TaskTraceInput,
     TraceSpan, TraceTaskInfo,
+};
+pub use watches::{
+    arm_watch, coalesce_notification_batch, compute_watch_backoff_secs, detect_notification,
+    evaluate_wake_storm, format_ingress_envelopes, is_valid_episode_id, is_valid_push_sub_id,
+    is_valid_watch_id, require_episode_id, require_push_sub_id, require_watch_id,
+    transition_notification, transition_watch, wrap_external_untrusted, ArmWatchCommand,
+    CoalescedNotificationBatch, CronExpr, DetectNotificationCommand, ExternalIngressEnvelope,
+    NotificationAggregate, NotificationCategory, NotificationCommand, NotificationEpisode,
+    NotificationState, NotificationTransition, NotificationUrgency, PushSubscriptionRecord,
+    PushSubscriptionSummary, QuietHoursConfig, WakeStormDecision, WakeWindow, WatchAggregate,
+    WatchCommand, WatchEvalOutcome, WatchEvaluationRecord, WatchOnTrigger, WatchProbeKind,
+    WatchRecord, WatchState, WatchTransition, DEFAULT_NOTIFY_COOLDOWN_SECS,
+    DEFAULT_WATCH_CONCURRENCY, DEFAULT_WATCH_INTERVAL_SECS, DEFAULT_WATCH_PROBE_TIMEOUT_SECS,
+    EVENT_NOTIFICATION_CANCELED, EVENT_NOTIFICATION_DETECTED, EVENT_NOTIFICATION_FAILED,
+    EVENT_NOTIFICATION_HELD_QUIET, EVENT_NOTIFICATION_SUBMITTED, EVENT_NOTIFICATION_SUPERSEDED,
+    EVENT_NOTIFICATION_UNKNOWN, EVENT_WATCH_ARMED, EVENT_WATCH_CANCELED, EVENT_WATCH_ERROR,
+    EVENT_WATCH_EXPIRED, EVENT_WATCH_PAUSED, EVENT_WATCH_RESUMED, EVENT_WATCH_SNOOZED,
+    EVENT_WATCH_TRIGGERED, EVENT_WATCH_WAKE_STORM_BLOCKED, MAX_CAUSAL_DEPTH,
+    MAX_COALESCED_NOTIFY_ITEMS, MAX_NOTIFY_RETRIES, MAX_WAKES_PER_ROOT, MAX_WATCH_BACKOFF_SECS,
+    MAX_WATCH_CONCURRENCY, MAX_WATCH_LABEL_BYTES, MAX_WATCH_PROBE_TIMEOUT_SECS,
+    MIN_WATCH_INTERVAL_SECS, WAKE_STORM_WINDOW_SECS, WATCH_FAILURE_ALERT_THRESHOLD,
 };
